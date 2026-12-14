@@ -4,8 +4,8 @@ Status: **bukti L0/L1 saja.** Dokumen ini mencatat audit dan perbaikan tooling r
 
 Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") baru selesai **sebagian**:
 
-- **Sudah:** Windows PowerShell 5.1 tanpa switch opt-in: run non-elevated (oleh agen) dan satu run elevated (oleh pemilik host, §5).
-- **Belum:** ketiga switch opt-in dan PowerShell 7 (lihat §6).
+- **Sudah:** Windows PowerShell 5.1: run non-elevated (oleh agen), dan dua run elevated oleh pemilik host — tanpa opt-in, dan dengan ketiga switch opt-in (§5).
+- **Belum:** PowerShell 7 (lihat §6).
 
 ## 1. Lingkungan
 
@@ -272,10 +272,22 @@ Nilai digest evidence sengaja tidak dicantumkan. File evidence tetap privat di `
 - `summary`: **PASS**, `evidence_kind=host-collected`. `baseline` (dijalankan agen; keluaran tanpa nilai): exit 0, "syntax-valid; scope and hardware success not evaluated".
 - Satu-satunya perbedaan dengan run non-elevated: `wmi.tpm.properties` berubah dari `error` (AccessDenied) menjadi `observed`. Path `unavailable` dan `unsupported` sama persis, termasuk tiga jalur opt-in yang tetap `unsupported` karena switch-nya tidak dipakai.
 
+**Run elevated + ketiga switch opt-in oleh pemilik host.** Pemilik host mengulang perintah terdokumentasi dengan `-OutputPath .\lab-output\baseline.optin.json -IncludeFirmwareTableApi -IncludeTpmPublic -IncludeTpmCertificateMetadata`, elevated. Yang dilaporkan hanya baris status dan keluaran `summary`.
+
+- Selesai normal: `collection_complete=true`, `elevated=true`, tanpa baris `Aborted sections`.
+- 74 observasi: **observed 51, unavailable 14, unsupported 9, error 0, absent 0**.
+- sha256 sumber di evidence (`b90c2fa1…`) sama dengan digest gate; ketiga switch opt-in `true`.
+- `summary`: **PASS**, `evidence_kind=host-collected`.
+- Perbedaan dengan run elevated tanpa opt-in — tepat tiga jalur opt-in berpindah dari `unsupported`:
+  - `raw.smbios.rsmb_crosscheck` → **observed**: tabel SMBIOS dari `GetSystemFirmwareTable('RSMB')` cocok dengan tabel WMI (note kosong, tanpa flag selisih). Blok C# `FirmwareTable` berjalan di hardware nyata.
+  - `tpm.ek.rsa_public` → **observed**: EK publik RSA dibaca via `PCP_EKPUB` (bagian publik saja). Blok C# `TpmPublic` berjalan di hardware nyata.
+  - `tpm.cert.metadata` → **unavailable** ("Query returned no value"): host ini tidak memuat sertifikat EK, jadi proyeksi field sertifikat (perbaikan A8/B4) belum teruji dengan sertifikat nyata. Jalur ini gagal-aman ke `unavailable`, bukan `error` atau dump objek.
+- Jadi ketiga blok C# opt-in kini sudah dikompilasi **dan** berjalan sekali di hardware nyata (sebelumnya hanya diuji kompilasi, dan `CheckRsaPublic` dengan data sintetis). Asumsi read-only P/Invoke tetap review manual.
+
 ## 6. Batas dan yang belum diuji
 
 - **PowerShell 7 belum diuji** (`pwsh` tidak terpasang). Collector dan gate menolak runtime selain Windows PowerShell 5.1 Desktop sampai audit PS 7 dilakukan. Aturan C# khusus PS 7 di gate berdasarkan spesifikasi, bukan uji.
-- **Ketiga switch opt-in belum dijalankan.** Ketiganya adalah `-IncludeFirmwareTableApi`, `-IncludeTpmPublic`, dan `-IncludeTpmCertificateMetadata`. Blok C#-nya hanya diuji kompilasi dan, untuk `CheckRsaPublic`, dengan data sintetis. Run elevated tanpa opt-in sudah dijalankan sekali oleh pemilik host (§5); agen sendiri tidak menjalankan run elevated.
+- **Ketiga switch opt-in sudah dijalankan sekali** oleh pemilik host, elevated (§5): `raw.smbios.rsmb_crosscheck` dan `tpm.ek.rsa_public` → `observed`; `tpm.cert.metadata` → `unavailable` (host ini tanpa sertifikat EK, jadi jalur proyeksi field sertifikat belum teruji dengan data nyata). Blok C#-nya kini sudah berjalan sekali di hardware nyata selain diuji kompilasi; asumsi read-only P/Invoke tetap review manual. Agen tidak menjalankan run elevated.
 - **Aturan struktural baru di gate belum diserang secara independen.** Aturan itu adalah allowlist tipe node, larangan pipeline, dan pin SHA-256 C#. Putaran serangan kedua tidak berjalan (§3.4), jadi cakupannya saat ini adalah 153 mutan, korpus 116 sampel lama, dan pembacaan kode.
 - **Gate adalah bukti statis.** Gate tidak membuktikan perilaku fungsi native atau provider CIM saat runtime; asumsi read-only P/Invoke (`GetSystemFirmwareTable`, `NCrypt*`) tetap review manual.
 - **Pengaman jaringan terbatas.** Penolakan UNC/drive jaringan tidak mendeteksi junction/symlink lokal yang menunjuk ke share.

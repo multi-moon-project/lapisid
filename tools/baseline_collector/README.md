@@ -10,8 +10,8 @@ Yang **tidak** dilakukan collector:
 Run default hanya menulis file evidence `-OutputPath`, beserta foldernya bila belum ada. Dua switch yang memakai `Add-Type` (`-IncludeFirmwareTableApi`, `-IncludeTpmPublic`) juga membuat compiler C# menulis lalu menghapus file sementara di `%TEMP%`, berisi sumber C# yang sudah direview dan assembly-nya, tanpa data host.
 
 **Status audit** (2026-12-14, [docs/10](../../docs/10-windows-runtime-audit-2026-12-14.md)):
-- **Sudah:** dijalankan pada Windows PowerShell 5.1 nyata tanpa switch opt-in (bukti L1): non-elevated, dan satu run elevated oleh pemilik host (0 `error`).
-- **Belum diaudit:** ketiga switch opt-in dan PowerShell 7.
+- **Sudah:** dijalankan pada Windows PowerShell 5.1 nyata (bukti L1): non-elevated (agen), dan dua run elevated oleh pemilik host — tanpa opt-in (0 `error`) dan dengan ketiga switch opt-in.
+- **Belum diaudit:** PowerShell 7.
 
 ## Menjalankan
 

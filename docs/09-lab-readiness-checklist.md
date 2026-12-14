@@ -86,7 +86,7 @@ Semua langkah di bawah read-only dan tidak menyentuh boot chain.
    ```
    Ada dua jenis run:
    - **Non-elevated** (PowerShell biasa): sudah diaudit ([10](10-windows-runtime-audit-2026-12-14.md) §5). Yang diharapkan: `wmi.tpm.properties` = `error` (AccessDenied), baris lain `observed`, `unavailable`, atau `unsupported`.
-   - **Elevated** ("Run as Administrator"): baseline lengkap. Sudah dijalankan sekali oleh pemilik host tanpa opt-in ([10](10-windows-runtime-audit-2026-12-14.md) §5): `wmi.tpm.properties` = `observed`, 0 `error`. Laporkan run berikutnya juga dengan status saja.
+   - **Elevated** ("Run as Administrator"): baseline lengkap. Sudah dijalankan pemilik host dua kali ([10](10-windows-runtime-audit-2026-12-14.md) §5) — tanpa opt-in (`wmi.tpm.properties` = `observed`, 0 `error`) dan dengan ketiga switch opt-in (`rsmb_crosscheck`/`tpm.ek.rsa_public` = `observed`, `tpm.cert.metadata` = `unavailable`). Laporkan run berikutnya juga dengan status saja.
 
    Collector menolak, dengan pesan eksplisit:
    - ConstrainedLanguage;
@@ -95,7 +95,7 @@ Semua langkah di bawah read-only dan tidak menyentuh boot chain.
    - path di dalam repo di luar `lab-output\`;
    - file yang sudah ada, kecuali diberi `-Force`.
 
-   Switch opt-in **belum diaudit runtime**; pakai hanya bila diperlukan:
+   Switch opt-in sudah dijalankan sekali oleh pemilik host (elevated, [10](10-windows-runtime-audit-2026-12-14.md) §5); pakai bila diperlukan:
    - `-IncludeFirmwareTableApi`: cross-check tabel SMBIOS lewat RSMB.
    - `-IncludeTpmPublic`: EK publik via `PCP_EKPUB`.
    - `-IncludeTpmCertificateMetadata`: metadata sertifikat EK; butuh elevated.
@@ -138,4 +138,4 @@ Tingkat bukti ([06](06-test-plan.md) §Tingkat bukti):
 
 Boot normal dan recovery sama-sama harus diverifikasi di lab sebelum mengklaim deployment/boot/rollback.
 
-Audit runtime collector sudah dilakukan untuk Windows PowerShell 5.1 non-elevated tanpa switch opt-in ([10](10-windows-runtime-audit-2026-12-14.md)), dan satu run elevated tanpa opt-in sudah dijalankan pemilik host. Ketiga switch opt-in dan PowerShell 7 **belum diaudit**; keduanya disyaratkan sebelum baseline produksi. Gate statis `audit-collector-readonly.ps1` tidak menggantikan audit runtime.
+Audit runtime collector sudah dilakukan untuk Windows PowerShell 5.1 non-elevated tanpa switch opt-in ([10](10-windows-runtime-audit-2026-12-14.md)), ditambah dua run elevated oleh pemilik host (tanpa opt-in dan dengan ketiga switch opt-in). PowerShell 7 **belum diaudit** dan tetap disyaratkan sebelum baseline produksi. Gate statis `audit-collector-readonly.ps1` tidak menggantikan audit runtime.
