@@ -45,11 +45,39 @@ Tidak boleh melaporkan L3/L4 dari test L0/L1.
 ## Klasifikasi output collector
 
 - `observed`: query sukses memberi nilai. Nilai perangkat asli tetap file privat.
-- `unavailable`: sumber tidak ada pada perangkat/versi API; bukan sukses mediators.
+- `unavailable`: sumber terbaca tetapi tidak memberi nilai (kosong, tidak ada item, atau sentinel seperti UUID semua-00/FF); bukan sukses mediator.
 - `unsupported`: query/protokol belum diimplementasi pada collector.
-- `error`: exception/permission problem, disertai pesan aman tanpa secret.
+- `error`: exception/permission problem, disertai pesan aman tanpa secret (hanya tipe exception dan kode).
+- `absent`: struktur yang diharapkan tidak ada di sumber, misalnya tabel SMBIOS tanpa Type 1.
 
-Properti read-only collector dijaga oleh gate statis `tools/audit-collector-readonly.ps1` (parser AST PowerShell, fail-closed, kompatibel PS 5.1/7): gate gagal bila ada cmdlet/anggota/P-Invoke yang bukan read-only. Ini bukti statis (L0/L1); audit runtime pada Windows nyata tetap disyaratkan sebelum baseline produksi.
+Setiap path tercatat tepat satu kali, dan nilai kosong tidak pernah berstatus `observed`.
+
+Properti read-only collector dijaga oleh gate statis `tools/audit-collector-readonly.ps1`. Gate memakai parser AST PowerShell dan tidak menjalankan target.
+
+Gate bersifat **allowlist** yang diturunkan dari collector yang sudah direview. Yang harus tercantum di allowlist:
+- perintah lengkap dengan nama modul, beserta parameternya;
+- query CIM (namespace, kelas, filter);
+- tipe .NET;
+- pemanggilan member statis dan instance, dengan argumen path dipin;
+- target assignment dan pin `PSModulePath`;
+- jenis statement/ekspresi (tipe node AST) yang dipakai collector;
+- DLL, `extern`, dan identifier C# tertanam, ditambah SHA-256 teks setiap blok C# yang sudah direview.
+
+Pipeline yang meneruskan input ke perintah ditolak, karena parameter yang terikat dari input pipeline tidak terlihat oleh pin. Redirection, invocation dinamis non-literal, serta `using`/`#requires` yang memuat kode juga ditolak.
+
+Kode exit:
+- selain yang di allowlist = pelanggaran (exit 2);
+- error parse = exit 3;
+- runtime tidak didukung atau target tidak ditemukan = exit 1, tanpa verdict.
+
+Diverifikasi di Windows PowerShell 5.1 pada 2026-12-14:
+- PASS pada collector v0.2.1 (sha256 LF-normalised `25453797…`), dan sebelumnya juga pada v0.2.0 (`b90c2fa1…`);
+- 180 mutan `tests/powershell/Test-ReadOnlyGate.ps1` ditolak dengan alasan yang ditargetkan (188 cek total). Termasuk di dalamnya penolakan `pwsh`, aturan struktural guard runtime-engine PS7-05 beserta perbaikan review-nya, serta aturan `#Requires` (tanpa klausa lain) dan urutan pre-flight dari perbaikan A-3 (lihat `docs/10` §3.5);
+- 117 sampel negatif sintetis parse-only ditolak (exit 2 = 111, exit 3 = 6, tanpa crash).
+
+PowerShell 7 sudah diaudit dan sengaja ditolak ([10](10-windows-runtime-audit-2026-12-14.md) §3.5); gate dan collector menolak runtime selain Windows PowerShell 5.1 Desktop. Ini bukti statis (L0/L1): gate tidak membuktikan perilaku fungsi native atau provider CIM saat runtime.
+
+Audit runtime Windows PowerShell 5.1 non-elevated sudah dilakukan ([10](10-windows-runtime-audit-2026-12-14.md)), juga dengan collector v0.2.1. Pemilik host menambah dua run elevated: tanpa opt-in (0 `error`) dan dengan ketiga switch opt-in. Keduanya dijalankan dengan v0.2.0, lalu diulang dengan v0.2.1 dengan hasil per status/path identik. PowerShell 7 sudah diaudit dan sengaja ditolak ([10](10-windows-runtime-audit-2026-12-14.md) §3.5), jadi baseline produksi tetap dijalankan di Windows PowerShell 5.1.
 
 Differential checker membandingkan path dan surface yang sama pada baseline dan active, serta membedakan `same`, `changed`, `unavailable` dan `inconsistent`. Profile logis tidak pernah dipakai sebagai pengganti nilai pengukuran hardware. Kebocoran sengaja (`same_physical`) harus gagal walau expected profile valid. Missing path gagal closed tanpa autofill.
 

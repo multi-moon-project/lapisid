@@ -21,6 +21,37 @@ Windows Boot Manager --> existing Windows x64 installation
 
 Identitas fisik tetap di perangkat. Hanya jawaban pada jalur yang telah dipetakan yang diberi nilai logis. Memori hypervisor menyimpan profil dalam representasi internal dan tidak dimasukkan ke memory payload/log yang dapat dibaca Windows. Boot variable untuk provisioning berisi blob terproteksi dan bukan secret cleartext repository.
 
+## Runtime stack sasaran (ring layering)
+
+Diagram aktivasi di atas menunjukkan urutan boot. Diagram ini menunjukkan susunan ring saat sistem berjalan pada host yang memakai VBS:
+
+```text
+LapisID VMM (ring -1, akar)         <- mediasi command hardware mentah (NVMe, SMBIOS, TPM, NIC) hanya pada jalur yang dipetakan
+    ^ nested virtualization
+Hyper-V / VBS (root partition)      <- tetap aktif; LapisID menyajikannya sebagai tamu nested
+    |
+Windows kernel (ring 0)
+    |
+Driver pendamping LapisID (ring 0)  <- VERIFIER konsistensi, fail-closed (bukan penulis/hook)
+```
+
+### Nested virtualization (Hyper-V/VBS)
+
+Windows dengan VBS/HVCI aktif **sudah** berjalan di atas hypervisor Hyper-V (Windows menjadi root partition). Agar LapisID berada di ring -1 di bawahnya, LapisID harus mendukung **nested virtualization**: Hyper-V/VBS tetap berjalan, tetapi sebagai tamu nested di atas LapisID. Untuk host ber-VBS ini syarat keras, bukan opsional.
+
+Ini **bukan** "memakai Hyper-V sebagai pengganti arsitektur" (dilarang `PROJECT_BRIEF`): LapisID tetap satu-satunya mediator identitas di ring -1; Hyper-V/VBS tidak dimediasi dan tidak dijadikan sumber identitas. Mematikan VBS bukan alternatif yang diterima — itu mengubah postur keamanan host dan terdeteksi.
+
+### Driver pendamping ring 0 — verifier, bukan penulis
+
+Sebagian jalur query Windows (mis. kelas WMI, nilai registry) perlu dipastikan konsisten dengan identitas logis yang disajikan di ring -1. Komponen ring 0 untuk itu dibatasi keras:
+
+- **Hanya baca-dan-verifikasi.** Driver membaca apa yang dilaporkan Windows untuk identitas yang masuk scope, membandingkannya dengan nilai logis yang dimaksud, lalu **fail-closed** (hentikan/alarm yang tercatat) bila tidak cocok. Ketidakcocokan adalah temuan kompatibilitas, bukan sesuatu yang diam-diam diperbaiki.
+- **Tidak pernah menulis ulang atau meng-hook.** Driver tidak menulis atau menambal nilai WMI/registry, tidak memasang hook pada query WMI/registry/API, dan tidak menjadi sumber identitas kedua. Menulis ulang identitas di ring 0 melanggar batas keras `PROJECT_BRIEF` (tidak ada hook aplikasi, anti-stealth, satu sumber logis) dan akan mengubah proyek menjadi "HWID spoofer" yang justru ditolak.
+- **Satu sumber logis tetap ring -1.** Bila mediasi ring -1 benar dan lengkap untuk identitas hardware yang masuk scope, WMI/registry mestinya sudah konsisten tanpa ditulis ulang. Identifier yang hanya ada di level OS (tanpa sumber hardware) berada **di luar scope** proyek ini (lihat [03](03-identity-matrix.md)) — itu bukan alasan menambah penulisan ulang.
+- **Auditable.** Driver harus ditandatangani, read-back-nya tercatat, dan hasilnya masuk ke bukti yang sama seperti collector. Ia komponen penjaga/diagnostik, bukan mekanisme penyamaran.
+
+Status: **desain saja.** Belum ada driver yang ditulis; tahap ini diblokir hardware (#3/#4/#5) dan tidak ada yang berjalan sekarang.
+
 ## Komponen
 
 | Komponen | Tanggung jawab | Status |
@@ -35,6 +66,7 @@ Identitas fisik tetap di perangkat. Hanya jawaban pada jalur yang telah dipetaka
 | TPM mediator | Audited command classes, EK material lab, properti dan certificate policy. | Coverage/design saja. |
 | Storage mediator | Controller-specific request/DMA/completion correlation. | Menunggu controller lab; coverage template. |
 | USB/NIC/GPU | Kelas-perangkat/protocol scoped mediation dan compatibility test. | Inventaris/desain, belum mediator. |
+| Driver pendamping ring 0 | Verifier konsistensi WMI/registry, fail-closed; tidak menulis ulang atau hook (lihat §Runtime stack sasaran). | Desain saja. |
 
 ## Policy fail-closed
 

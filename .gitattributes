@@ -1,0 +1,4 @@
+# Store text files with LF line endings in the repository; Windows checkouts follow core.autocrlf.
+* text=auto
+# POSIX shell scripts keep LF in every checkout: a strict sh (dash) fails on CRLF.
+*.sh text eol=lf

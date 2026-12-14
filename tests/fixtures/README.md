@@ -3,15 +3,23 @@
 Semua serial, UUID, MAC dan public key di direktori ini dibuat khusus untuk LAB, bukan hasil `ioreg`, PowerShell atau inventory host. Nilai fisik yang dipakai negative test adalah konstruksi `LAB-PHYSICAL-*`, bukan identitas perangkat nyata.
 
 - `lab-profile.json`: validasi skema/policy profil; public EK test material tidak memiliki private key atau sertifikat OEM.
-- `baseline.example.json`: JSON selaras envelope baseline, sengaja berisi label sintetis.
-- `negative-leak.example.json`: matching baseline/active menyertakan `relation=same_physical` untuk membuktikan leak detector gagal eksplisit.
+- `baseline.example.json`: JSON selaras envelope baseline, sengaja berisi label sintetis (`sensitivity=synthetic-public`, `source=synthetic-fixture`). EK ditulis dalam format collector (base64 `BCRYPT_RSAKEY_BLOB` `RSA1`) dari varian deterministik kunci profil, bukan kunci yang dapat dipakai.
+- `negative-leak.example.json`: evidence active yang baris `nic.permanent`-nya diberi `relation=same_physical` (dengan `note`) untuk membuktikan leak detector gagal eksplisit.
 
-Regenerate hanya untuk memperbarui fixture testing, bukan untuk setiap boot/perangkat:
+Kedua file example **diturunkan secara deterministik** dari `lab-profile.json` yang sudah di-commit (`synthetic_case` / `negative_leak_case` di `tools/lapisid_diff.py`), ditulis UTF-8 dengan LF. Unit test `test_committed_fixtures_match_generator` memastikan isinya sama persis dengan keluaran kode. Untuk memperbaruinya tanpa mengubah profil:
 
-```sh
-python3 tools/generate_lab_fixture.py "$PWD/tests/fixtures"
+```powershell
+python tools\generate_lab_fixture.py tests\fixtures --from-profile tests\fixtures\lab-profile.json
 ```
+
+Tanpa `--from-profile`, generator membuat profil **baru** dengan kunci dan identitas acak (dan menimpa `lab-profile.json`) — lakukan hanya bila memang ingin mengganti seluruh set fixture, bukan untuk setiap boot/perangkat:
+
+```powershell
+python tools\generate_lab_fixture.py tests\fixtures
+```
+
+(macOS/Linux: ganti `python` dengan `python3` dan `\` dengan `/`.) Generator membutuhkan paket `cryptography`.
 
 Private RSA dibuang dari memori setelah public PEM diekspor. Tidak ada private key production. Profile production harus disimpan dalam authenticated device-bound envelope di luar jangkauan Windows, bukan JSON publik seperti ini.
 
-Semua file `sensitivity=synthetic-public`. Checker CLI menolak memakainya sebagai verdict hardware kecuali `--allow-fixtures`, dan laporannya tetap `synthetic-only`.
+Semua file `sensitivity=synthetic-public`. Checker CLI hanya menghitung evidence sebagai host-collected bila `sensitivity=host-private`, `platform=windows-x64`, `collector.name=lapisid-read-only-baseline` dan tidak ada `source` berawalan `synthetic`; fixture ini tidak memenuhinya, sehingga `compare`/`persistence` menolaknya kecuali `--allow-fixtures`, dan laporannya tetap `synthetic-only`.

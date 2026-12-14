@@ -58,7 +58,7 @@
     },
     {
       "path": "tpm.ek.rsa_public",
-      "value": "LAB-SYNTHETIC-BASELINE-PUBLIC-KEY-NOT-FOR-CRYPTO",
+      "value": "UlNBMQAIAAADAAAAAAEAAAAAAAAAAAAAAQABvlT9iUU3O4TFBeYbNWC6mScJLX/YosBDGW04AYlCSunOHfXrHYHhUJ+HgeMi3nMZ9APT2YNqVvsGrNFUuGeHOCVxIuX34U+qYmVEhK5kYQZbLKXxDAPROm4yGtdqNs10nYWe9OsxVtXAJSz3I70EuUvCUAEdeYzy3+t/tDHjz76HjdhE5I6TXlR0TKG3TwDMh4ZPOntXSQEUznlvnu8gwX7vcJjmwuQ7b3MQmfLKzJSocQ54FhtbnPZ2wkucEc0ZkRH3eW5rKR08wcgEvKAoaktTxXaCPVf0BKF2C23yUZnG0+zEjYxWhTFye35qlTdh6qVjUHT+IgOdL8iH7RfCtQ==",
       "group": "tpm.ek.rsa_public",
       "source": "synthetic-fixture",
       "status": "observed"
