@@ -14,6 +14,7 @@
   - Windows 11 menyalakan memory integrity, dan karena itu VBS, secara bawaan pada instalasi bersih bila hardware memenuhi syarat.
   - Keputusannya masih menunggu pemilik.
 - **Sumber:** riset web read-only oleh 2 agen. Sumbernya halaman Microsoft (spesifikasi Windows 11, persyaratan hardware minimum Windows 10, pengaktifan HVCI oleh OEM, akhir dukungan Windows 10), panduan RAID vendor, dan tabel dukungan namespace dari komunitas. Klaim yang belum dipastikan sumber resmi ditulis sebagai kemungkinan, misalnya bahwa mengembalikan mode RAID memulihkan boot disk utama.
+- **3.4 dipecah:** USB installer Windows, yang juga berisi alat perbaikan Windows, harus dibuat selagi disk utama masih terpasang. Karena itu K4 diputuskan sebelum 3.4. Media boot UEFI shell menjadi tugas baru 3.13 dan baru dibutuhkan sebelum #5.
 - Tetap L0/L1: belum ada yang dipasang atau di-boot.
 
 ## 2026-12-14 — Checkpoint CP-1: rencana tugas berikutnya
