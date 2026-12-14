@@ -10,6 +10,13 @@
 #define LAPISID_CPUID_GNU_ASM 1
 #endif
 
+/* Test hook: tools/test-native-msvc-target.sh defines this, so its build
+ * fails if the MSVC target ever stops selecting the __cpuidex path. */
+#if defined(LAPISID_TEST_REQUIRE_MSVC_CPUID) && \
+    !defined(LAPISID_CPUID_MSVC_INTRINSIC)
+#error "LAPISID_TEST_REQUIRE_MSVC_CPUID: this build does not use the MSVC __cpuidex path"
+#endif
+
 void lapisid_cpuid_policy_reset(void)
 {
     /* No cached hardware identity. Brand mediation is a later, audited phase. */

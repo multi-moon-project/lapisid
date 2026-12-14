@@ -149,6 +149,7 @@ Mediator baru boleh ditulis setelah gate #5 lulus. Urutan dan cakupannya diputus
 | H5 | [docs/10](docs/10-windows-runtime-audit-2026-12-14.md) §5: judul baris "116 sampel negatif lama" berbeda dengan 117 file yang ada sekarang | agen | belum |
 | H6 | *(Opsional)* Perhalus kalimat tentang putaran serangan kedua yang dihentikan pemeriksaan keamanan platform ([docs/10](docs/10-windows-runtime-audit-2026-12-14.md) §3.4, PROGRESS) | agen | belum |
 | H7 | *(Opsional)* Uji API Python 3.9 dengan interpreter 3.9. Sekarang baru grammar-nya yang diperiksa. | agen | belum |
+| H8 | Perbaikan kode C dari sapuan review #5.5/#5.9: SMBIOS Type 1 (UUID sentinel, handle cadangan, Wake-up Type, tidak menulis saat gagal), status `lapisid_checksum8`, prototipe dan `-Wmissing-prototypes`, pengaman cabang MSVC | agen | selesai (PROGRESS 2026-12-14, "#H8") |
 
 ## 3. Panduan memilih SSD lab (#3.5)
 

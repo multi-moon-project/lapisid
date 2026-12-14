@@ -7,9 +7,13 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-clang}
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/lapisid-native.XXXXXX")
 trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
-"$CC" -std=c11 -Wall -Wextra -Werror -Wconversion -Wpedantic -O1 \
+"$CC" -std=c11 -Wall -Wextra -Werror -Wconversion -Wpedantic \
+    -Wmissing-prototypes -O1 \
     "$ROOT/tests/unit/test_native.c" \
     "$ROOT/src/vmm/core/vmm_core.c" \
+    "$ROOT/src/vmm/vmx/vmx_backend.c" \
+    "$ROOT/src/vmm/svm/svm_backend.c" \
+    "$ROOT/src/vmm/ept_npt/memory_isolation.c" \
     "$ROOT/src/vmm/vmexit/dispatch_policy.c" \
     "$ROOT/src/tpm/identity_mediator/tpm_command_policy.c" \
     "$ROOT/src/devices/storage/nvme/request_gate.c" \

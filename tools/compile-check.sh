@@ -4,7 +4,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-clang}
 "$CC" -target x86_64-unknown-windows-msvc -ffreestanding -fsyntax-only \
-    -Wall -Wextra -Werror -Wconversion \
+    -Wall -Wextra -Werror -Wconversion -Wmissing-prototypes \
     "$ROOT/src/boot/uefi_loader/uefi_loader.c" \
     "$ROOT/src/vmm/core/vmm_core.c" \
     "$ROOT/src/vmm/vmx/vmx_backend.c" \

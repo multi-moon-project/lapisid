@@ -88,7 +88,7 @@ Logical identifiers dibuat oleh provisioning yang terkontrol menggunakan randomn
 
 1. Petakan 32-bit entry point `_SM_`, 64-bit `_SM3_`, structure table, `GetSystemFirmwareTable('RSMB')` dan firmware namespace yang tersedia.
 2. Bangun Type 0/1/2/3/4 terpisah, index string satu-based, double-NUL termination, structure/table length dan checksum 8-bit.
-3. UUID internal disimpan sebagai bytes RFC 4122. Representasi little-endian hanya mengubah field pertama saat serialisasi SMBIOS yang relevan; tidak mem-bulk-reverse 16 byte.
+3. UUID internal disimpan sebagai bytes RFC 4122. Saat serialisasi SMBIOS, urutan byte tiga field pertama (time_low, time_mid, time_hi_and_version) dibalik menjadi little-endian, sedangkan 8 byte terakhir tidak diubah (DSP0134 §7.2.1). 16 byte tidak di-bulk-reverse. UUID semua-00h dan semua-FFh bukan identitas dan ditolak.
 4. Redirect entry point dan seluruh alias/table mapping melalui EPT/NPT; raw scan tidak boleh menemukan nilai fisik yang tertinggal di entry point lama.
 5. OEM strings dan Type 11 diperiksa; extra tables memerlukan policy. Type 4 display/name dibedakan dari CPUID feature/topology.
 

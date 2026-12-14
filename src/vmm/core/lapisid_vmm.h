@@ -25,7 +25,15 @@ typedef struct {
     int ept_npt_ready;
 } lapisid_boot_requirements;
 
-/* Never called implicitly by tooling. Returns BOOT_NOT_AVAILABLE in skeleton. */
+/* Never called implicitly by tooling. Never returns OK in the skeleton:
+ * INVALID_ARGUMENT for NULL, AUDIT_REQUIRED for incomplete requirements,
+ * UNSUPPORTED for an unknown backend, otherwise BOOT_NOT_AVAILABLE. */
 lapisid_status lapisid_vmm_activate(const lapisid_boot_requirements *requirements);
+
+/* Stage stubs: each returns LAPISID_STATUS_NOT_INITIALIZED and touches no
+ * processor, MSR or memory state. */
+lapisid_status lapisid_vmx_backend_status(void);
+lapisid_status lapisid_svm_backend_status(void);
+lapisid_status lapisid_memory_isolation_status(void);
 
 #endif

@@ -5,6 +5,8 @@
 # with the MSVC target, not cl.exe. The test program needs a C runtime, so CC
 # must be a Clang whose default target is MinGW-w64 (for example WinLibs).
 # Starts no hypervisor; executes CPUID leaf 0 in user mode, prints no values.
+# LAPISID_TEST_REQUIRE_MSVC_CPUID makes the build fail if cpuid_policy.c does
+# not take the __cpuidex path, so the script cannot pass on the wrong branch.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-clang}
@@ -17,6 +19,9 @@ trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
 # Same sources as tools/test-native.sh; keep the two lists in step.
 for src in \
     vmm/core/vmm_core.c \
+    vmm/vmx/vmx_backend.c \
+    vmm/svm/svm_backend.c \
+    vmm/ept_npt/memory_isolation.c \
     vmm/vmexit/dispatch_policy.c \
     tpm/identity_mediator/tpm_command_policy.c \
     devices/storage/nvme/request_gate.c \
@@ -25,10 +30,12 @@ for src in \
     boot/uefi_loader/uefi_loader.c
 do
     "$CC" --target=x86_64-pc-windows-msvc -ffreestanding -fno-autolink \
-        -std=c11 -Wall -Wextra -Werror -Wconversion -Wpedantic -O1 \
+        -std=c11 -Wall -Wextra -Werror -Wconversion -Wpedantic \
+        -Wmissing-prototypes -DLAPISID_TEST_REQUIRE_MSVC_CPUID -O1 \
         -c "$ROOT/src/$src" -o "$BUILD_DIR/$(basename "$src" .c).obj"
 done
-"$CC" -std=c11 -Wall -Wextra -Werror -Wconversion -Wpedantic -O1 \
+"$CC" -std=c11 -Wall -Wextra -Werror -Wconversion -Wpedantic \
+    -Wmissing-prototypes -O1 \
     "$ROOT/tests/unit/test_native.c" "$BUILD_DIR"/*.obj \
     -o "$BUILD_DIR/test_native_msvc_target.exe"
 "$BUILD_DIR/test_native_msvc_target.exe"

@@ -32,41 +32,162 @@ static int test_uuid(void)
     REQUIRE(lapisid_smbios_uuid_bytes("00112233-4455-6677-8899-aabbccddeefg", output) == LAPISID_SMBIOS_INVALID);
     REQUIRE(lapisid_smbios_uuid_bytes("short", output) == LAPISID_SMBIOS_INVALID);
     REQUIRE(lapisid_smbios_uuid_bytes("00112233-4455-6677-8899-aabbccddeeff0", output) == LAPISID_SMBIOS_INVALID);
+    REQUIRE(lapisid_smbios_uuid_bytes((const char *)0, output) == LAPISID_SMBIOS_INVALID);
+    /* DSP0134 7.2.1 sentinels (all 00h; all FFh in either case) are not
+     * identities. A rejected call leaves output as it was. */
+    REQUIRE(lapisid_smbios_uuid_bytes("00000000-0000-0000-0000-000000000000", output) == LAPISID_SMBIOS_INVALID);
+    REQUIRE(lapisid_smbios_uuid_bytes("ffffffff-ffff-ffff-ffff-ffffffffffff", output) == LAPISID_SMBIOS_INVALID);
+    REQUIRE(lapisid_smbios_uuid_bytes("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF", output) == LAPISID_SMBIOS_INVALID);
+    REQUIRE(memcmp(output, expected, sizeof(expected)) == 0);
+    REQUIRE(lapisid_smbios_uuid_bytes("ffffffff-ffff-ffff-ffff-fffffffffffe", output) == LAPISID_SMBIOS_OK);
     {
         static const uint8_t sample[2] = {0xff, 0x02};
         static const uint8_t zero_sum[2] = {0x5f, 0xa1};
-        REQUIRE(lapisid_checksum8(sample, sizeof(sample)) == 0xff);
-        REQUIRE(lapisid_checksum8(zero_sum, sizeof(zero_sum)) == 0);
+        uint8_t checksum = 0xa5;
+        REQUIRE(lapisid_checksum8(sample, sizeof(sample), &checksum) == LAPISID_SMBIOS_OK);
+        REQUIRE(checksum == 0xff);
+        REQUIRE(lapisid_checksum8(zero_sum, sizeof(zero_sum), &checksum) == LAPISID_SMBIOS_OK);
+        REQUIRE(checksum == 0);
+        /* No checksum is invented for missing input. */
+        checksum = 0xa5;
+        REQUIRE(lapisid_checksum8((const uint8_t *)0, 2, &checksum) == LAPISID_SMBIOS_INVALID);
+        REQUIRE(checksum == 0);
+        checksum = 0xa5;
+        REQUIRE(lapisid_checksum8(sample, 0, &checksum) == LAPISID_SMBIOS_INVALID);
+        REQUIRE(checksum == 0);
+        REQUIRE(lapisid_checksum8(sample, sizeof(sample), (uint8_t *)0) == LAPISID_SMBIOS_INVALID);
     }
     return 0;
+}
+
+static const char lab_uuid[] = "00112233-4455-6677-8899-aabbccddeeff";
+
+static int all_bytes_are(const uint8_t *buffer, size_t size, uint8_t value)
+{
+    size_t index;
+    for (index = 0; index < size; ++index)
+        if (buffer[index] != value)
+            return 0;
+    return 1;
 }
 
 static int test_type1(void)
 {
     uint8_t output[256];
     size_t written = 0;
-    size_t serial_offset;
+    size_t string_offset;
+    size_t needed;
     memset(output, 0xa5, sizeof(output));
-    REQUIRE(lapisid_smbios_type1_build(output, sizeof(output), &written, 0x1234u,
-        "LAB-VENDOR", "LAB-PRODUCT", "LAB-V1", "LAB-SERIAL",
-        "00112233-4455-6677-8899-aabbccddeeff") == LAPISID_SMBIOS_OK);
+    REQUIRE(lapisid_smbios_type1_build(output, sizeof(output), &written, 0x1234u, 0x06u,
+        "LAB-VENDOR", "LAB-PRODUCT", "LAB-V1", "LAB-SERIAL", lab_uuid) == LAPISID_SMBIOS_OK);
     REQUIRE(output[0] == 1 && output[1] == LAPISID_SMBIOS_TYPE1_FORMATTED_LENGTH);
     REQUIRE(output[2] == 0x34 && output[3] == 0x12);
     REQUIRE(output[4] == 1 && output[5] == 2 && output[6] == 3 && output[7] == 4);
     REQUIRE(output[8] == 0x33 && output[9] == 0x22 &&
             output[14] == 0x77 && output[15] == 0x66 && output[23] == 0xff);
-    REQUIRE(output[24] == 0 && output[25] == 0 && output[26] == 0);
-    serial_offset = LAPISID_SMBIOS_TYPE1_FORMATTED_LENGTH +
-                    sizeof("LAB-VENDOR") + sizeof("LAB-PRODUCT") + sizeof("LAB-V1");
-    REQUIRE(serial_offset + sizeof("LAB-SERIAL") + 1 == written);
-    REQUIRE(strcmp((const char *)(output + serial_offset), "LAB-SERIAL") == 0);
-    REQUIRE(output[serial_offset + sizeof("LAB-SERIAL")] == 0);
-    REQUIRE(lapisid_smbios_type1_build(output, LAPISID_SMBIOS_TYPE1_FORMATTED_LENGTH,
-        &written, 0, "A", "B", "C", "D", "00112233-4455-6677-8899-aabbccddeeff") == LAPISID_SMBIOS_TOO_SMALL);
+    /* 18h Wake-up Type is passed through; 19h SKU Number and 1Ah Family
+     * reference no string (0). */
+    REQUIRE(output[24] == 0x06 && output[25] == 0 && output[26] == 0);
+    /* String set: strings 1-4 in order, each NUL-terminated, then one NUL. */
+    string_offset = LAPISID_SMBIOS_TYPE1_FORMATTED_LENGTH;
+    REQUIRE(strcmp((const char *)(output + string_offset), "LAB-VENDOR") == 0);
+    string_offset += sizeof("LAB-VENDOR");
+    REQUIRE(strcmp((const char *)(output + string_offset), "LAB-PRODUCT") == 0);
+    string_offset += sizeof("LAB-PRODUCT");
+    REQUIRE(strcmp((const char *)(output + string_offset), "LAB-V1") == 0);
+    string_offset += sizeof("LAB-V1");
+    REQUIRE(strcmp((const char *)(output + string_offset), "LAB-SERIAL") == 0);
+    string_offset += sizeof("LAB-SERIAL");
+    REQUIRE(output[string_offset] == 0 && string_offset + 1 == written);
+    REQUIRE(all_bytes_are(output + written, sizeof(output) - written, 0xa5));
+    /* Exactly enough room works; one byte less is TOO_SMALL. */
+    needed = written;
+    REQUIRE(lapisid_smbios_type1_build(output, needed, &written, 0x1234u, 0x06u,
+        "LAB-VENDOR", "LAB-PRODUCT", "LAB-V1", "LAB-SERIAL", lab_uuid) == LAPISID_SMBIOS_OK);
+    REQUIRE(written == needed);
+    REQUIRE(lapisid_smbios_type1_build(output, needed - 1, &written, 0x1234u, 0x06u,
+        "LAB-VENDOR", "LAB-PRODUCT", "LAB-V1", "LAB-SERIAL", lab_uuid) == LAPISID_SMBIOS_TOO_SMALL);
     REQUIRE(written == 0);
-    REQUIRE(lapisid_smbios_type1_build(output, sizeof(output), &written, 0,
-        "A", "B", "C", "D", "bad") == LAPISID_SMBIOS_INVALID);
+    return 0;
+}
+
+static int test_type1_rejects_without_writing(void)
+{
+    char long64[65];
+    char long65[66];
+    uint8_t output[256];
+    size_t written;
+    size_t index;
+    memset(long64, 'X', 64);
+    long64[64] = '\0';
+    memset(long65, 'X', 65);
+    long65[65] = '\0';
+    {
+        const struct {
+            size_t capacity;
+            uint16_t handle;
+            uint8_t wake_up_type;
+            const char *manufacturer;
+            const char *product;
+            const char *uuid;
+            lapisid_smbios_status expected;
+        } cases[] = {
+            /* Accepted boundaries. */
+            {256, 0xFEFFu, 0x01u, "A", "B", lab_uuid, LAPISID_SMBIOS_OK},
+            {256, 0x0000u, 0x03u, long64, "B", lab_uuid, LAPISID_SMBIOS_OK},
+            {256, 0x0000u, 0x08u, "A", "B", "00000000-0000-0000-0000-000000000001", LAPISID_SMBIOS_OK},
+            /* Too small, including room for only part of the string set. */
+            {LAPISID_SMBIOS_TYPE1_FORMATTED_LENGTH, 0, 0x06u, "A", "B", lab_uuid, LAPISID_SMBIOS_TOO_SMALL},
+            {30, 0, 0x06u, "A", "B", lab_uuid, LAPISID_SMBIOS_TOO_SMALL},
+            /* Reserved handles, DSP0134 6.1.2. */
+            {256, 0xFF00u, 0x06u, "A", "B", lab_uuid, LAPISID_SMBIOS_INVALID},
+            {256, 0xFFFEu, 0x06u, "A", "B", lab_uuid, LAPISID_SMBIOS_INVALID},
+            {256, 0xFFFFu, 0x06u, "A", "B", lab_uuid, LAPISID_SMBIOS_INVALID},
+            /* Wake-up Type: Reserved, Unknown, undefined. */
+            {256, 0, 0x00u, "A", "B", lab_uuid, LAPISID_SMBIOS_INVALID},
+            {256, 0, 0x02u, "A", "B", lab_uuid, LAPISID_SMBIOS_INVALID},
+            {256, 0, 0x09u, "A", "B", lab_uuid, LAPISID_SMBIOS_INVALID},
+            {256, 0, 0xFFu, "A", "B", lab_uuid, LAPISID_SMBIOS_INVALID},
+            /* Strings. */
+            {256, 0, 0x06u, "", "B", lab_uuid, LAPISID_SMBIOS_INVALID},
+            {256, 0, 0x06u, long65, "B", lab_uuid, LAPISID_SMBIOS_INVALID},
+            {256, 0, 0x06u, "A", (const char *)0, lab_uuid, LAPISID_SMBIOS_INVALID},
+            /* UUID. */
+            {256, 0, 0x06u, "A", "B", "bad", LAPISID_SMBIOS_INVALID},
+            {256, 0, 0x06u, "A", "B", (const char *)0, LAPISID_SMBIOS_INVALID},
+            {256, 0, 0x06u, "A", "B", "00000000-0000-0000-0000-000000000000", LAPISID_SMBIOS_INVALID},
+            {256, 0, 0x06u, "A", "B", "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF", LAPISID_SMBIOS_INVALID}
+        };
+        for (index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+            lapisid_smbios_status status;
+            memset(output, 0xa5, sizeof(output));
+            written = 77;
+            status = lapisid_smbios_type1_build(output, cases[index].capacity, &written,
+                cases[index].handle, cases[index].wake_up_type, cases[index].manufacturer,
+                cases[index].product, "C", "D", cases[index].uuid);
+            if (status != cases[index].expected) {
+                (void)fprintf(stderr, "native test failure: type1 case %u returned %d\n",
+                              (unsigned int)index, (int)status);
+                return 1;
+            }
+            if (status == LAPISID_SMBIOS_OK) {
+                REQUIRE(written > LAPISID_SMBIOS_TYPE1_FORMATTED_LENGTH &&
+                        written <= cases[index].capacity);
+            } else {
+                /* Fail-closed: nothing written and no size reported. */
+                REQUIRE(written == 0 && all_bytes_are(output, sizeof(output), 0xa5));
+            }
+        }
+    }
+    /* NULL output or written: rejected, nothing written, no stale size. */
+    memset(output, 0xa5, sizeof(output));
+    written = 77;
+    REQUIRE(lapisid_smbios_type1_build((uint8_t *)0, sizeof(output), &written, 0, 0x06u,
+        "A", "B", "C", "D", lab_uuid) == LAPISID_SMBIOS_INVALID);
     REQUIRE(written == 0);
+    REQUIRE(lapisid_smbios_type1_build(output, sizeof(output), (size_t *)0, 0, 0x06u,
+        "A", "B", "C", "D", lab_uuid) == LAPISID_SMBIOS_INVALID);
+    REQUIRE(all_bytes_are(output, sizeof(output), 0xa5));
     return 0;
 }
 
@@ -101,6 +222,14 @@ static int test_no_implicit_pass_through(void)
     REQUIRE(lapisid_dispatch_decide(LAPISID_REQUEST_NON_IDENTITY, 1) == LAPISID_DISPATCH_DENY);
     REQUIRE(lapisid_dispatch_decide(LAPISID_REQUEST_CPUID_READ_THROUGH, 0) == LAPISID_DISPATCH_AUDIT_REQUIRED);
     REQUIRE(lapisid_dispatch_decide(LAPISID_REQUEST_CPUID_READ_THROUGH, 1) == LAPISID_DISPATCH_READ_THROUGH);
+    REQUIRE(lapisid_dispatch_decide(LAPISID_REQUEST_IDENTITY_MEDIATION, 1) == LAPISID_DISPATCH_DENY);
+    REQUIRE(lapisid_dispatch_decide(LAPISID_REQUEST_IDENTITY_MEDIATION, 0) == LAPISID_DISPATCH_AUDIT_REQUIRED);
+    REQUIRE(lapisid_dispatch_decide((lapisid_request_class)0, 1) == LAPISID_DISPATCH_AUDIT_REQUIRED);
+    REQUIRE(lapisid_dispatch_decide((lapisid_request_class)99, 1) == LAPISID_DISPATCH_AUDIT_REQUIRED);
+    /* Stage stubs never report readiness. */
+    REQUIRE(lapisid_vmx_backend_status() == LAPISID_STATUS_NOT_INITIALIZED);
+    REQUIRE(lapisid_svm_backend_status() == LAPISID_STATUS_NOT_INITIALIZED);
+    REQUIRE(lapisid_memory_isolation_status() == LAPISID_STATUS_NOT_INITIALIZED);
     REQUIRE(lapisid_nvme_request_gate(0, 0x06, 0x01, 1, 1, 4096) == LAPISID_STATUS_AUDIT_REQUIRED);
     REQUIRE(lapisid_nvme_request_gate(1, 0x06, 0x01, 1, 1, 4096) == LAPISID_STATUS_AUDIT_REQUIRED);
     REQUIRE(lapisid_nvme_request_gate(1, 0x06, 0x00, 1, 1, 4096) == LAPISID_STATUS_UNSUPPORTED);
@@ -182,6 +311,7 @@ int main(void)
 {
     REQUIRE(test_uuid() == 0);
     REQUIRE(test_type1() == 0);
+    REQUIRE(test_type1_rejects_without_writing() == 0);
     REQUIRE(test_no_implicit_pass_through() == 0);
     REQUIRE(test_cpuid() == 0);
     REQUIRE(test_uefi_exit_status() == 0);

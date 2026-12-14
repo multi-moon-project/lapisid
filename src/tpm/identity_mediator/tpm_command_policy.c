@@ -1,4 +1,4 @@
-#include "../../vmm/core/lapisid_vmm.h"
+#include "tpm_command_policy.h"
 
 /*
  * Request code classification only. Marshalling, EK objects, authorization and

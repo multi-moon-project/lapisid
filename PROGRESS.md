@@ -2,6 +2,49 @@
 
 > Log hasil aktual, entri terbaru di atas. Rencana dan status tugas berikutnya ada di [`CHECKPOINT.md`](CHECKPOINT.md): papan tugas, keputusan yang menunggu pemilik, dan laporan checkpoint terkini. Entri baru menyebut ID tugasnya di judul, misalnya `#3.2` ([aturan](CHECKPOINT.md#6-integrasi-dengan-progressmd)).
 
+## 2026-12-14 — #H8 Perbaikan kode C dari sapuan review: SMBIOS Type 1, checksum, prototipe
+
+- **Asal:** review independen atas #5.5/#5.9 ikut menyapu kode C lain dan menemukan 11 hal. Verifier kedua mengonfirmasi 9 dan mengonfirmasi sebagian 2. Rujukan SMBIOS dicocokkan dengan teks DMTF DSP0134 3.8.0, bukan dari ingatan. Kode dan tag TPM tidak diubah.
+- **SMBIOS Type 1 (`src/firmware/smbios/smbios_table_builder.c/.h`):**
+  - UUID semua-00h dan semua-FFh kini ditolak. Menurut DSP0134 §7.2.1 keduanya berarti UUID tidak ada (FFh: belum di-set), jadi bukan identitas logis. Ini selaras dengan `validate`, yang menolak keduanya, dan collector, yang mencatat keduanya sebagai `unavailable`.
+  - Handle 0FF00h–0FFFFh kini ditolak karena dicadangkan (§6.1.2).
+  - Offset 18h (Wake-up Type) dulu diisi 00h, yang artinya Reserved. Field ini bukan identitas, jadi kini pemanggil meneruskan nilai fisiknya, dan builder hanya menerima 01h atau 03h–08h (§7.2.2 Table 12). 02h Unknown juga ditolak, karena Type 1 tidak boleh melaporkan Unknown (§6.2 Table 4). Offset 19h–1Ah (indeks string SKU Number dan Family) tetap 0, artinya tanpa string (§6.1.3).
+  - Semua pemeriksaan kini selesai sebelum byte pertama ditulis. Saat gagal, `*written` = 0 dan buffer pemanggil tidak berubah. Dulu UUID cacat baru ketahuan sesudah header dan string ditulis.
+  - `uuid_text` NULL kini ditolak di builder, offset field memakai konstanta bernama, dan kode mati di parser UUID dibuang.
+- **`lapisid_checksum8`** kini mengembalikan status dan menulis hasilnya lewat pointer. Dulu input NULL mengembalikan 0, yang tidak bisa dibedakan dari checksum sah. Kini data NULL, pointer hasil NULL, dan ukuran 0 mendapat `INVALID`, dengan `*checksum` = 0.
+- **Prototipe:** `tpm_command_policy.c` kini meng-include header-nya sendiri. Ketiga stub tahap (VMX, SVM, isolasi memori) kini punya prototipe di `lapisid_vmm.h`, ikut dikompilasi di test, dan harus mengembalikan `NOT_INITIALIZED`. Ketiga script C memakai `-Wmissing-prototypes`, jadi fungsi tanpa prototipe kini menggagalkan build. Komentar `lapisid_vmm_activate` dikoreksi: skeleton tidak pernah mengembalikan `OK`, tetapi statusnya tidak selalu `BOOT_NOT_AVAILABLE`.
+- **Pengaman cabang MSVC:** `test-native-msvc-target.sh` mendefinisikan `LAPISID_TEST_REQUIRE_MSVC_CPUID`. Bila target MSVC tidak lagi memilih `__cpuidex`, build gagal dengan `#error`, jadi script ini tidak bisa lulus di cabang yang salah.
+- **Dokumen:**
+  - README `src/identity/profile_controller` kini menyebut bahwa `src/identity` belum berisi kode, dan status setiap gate disebut sesuai kodenya.
+  - [docs/02](docs/02-architecture.md) §Vertical slice SMBIOS butir 3 dikoreksi: serialisasi SMBIOS membalik urutan byte tiga field pertama UUID, bukan hanya field pertama. Kode dan test sudah begitu sejak awal.
+  - Catatan "reserved tail offset 24-26" di [docs/08](docs/08-audit-2026-12-14.md) diberi koreksi, dan [BUILD.md](BUILD.md) §Host Windows mencatat pengaman MSVC serta `-Wmissing-prototypes`.
+- **Test baru di `tests/unit/test_native.c`:**
+  - UUID: ketiga sentinel (00h, ff, FF) ditolak tanpa mengubah output; nilai yang hampir sentinel diterima.
+  - Checksum: dua nilai benar; data NULL, ukuran 0, dan pointer hasil NULL ditolak.
+  - Type 1: Wake-up Type, SKU/Family, keempat string, terminator, tidak ada tulisan melewati struktur, kapasitas pas, dan kapasitas kurang satu byte.
+  - 19 kasus batas dan penolakan: batas handle, Wake-up Type 00h/02h/09h/FFh, string kosong dan 65 byte, pointer NULL, UUID cacat, dan sentinel. Setiap penolakan harus membiarkan buffer utuh dengan `written` = 0.
+  - Dispatch VM-exit untuk nilai enum tak dikenal dan untuk mediasi identitas, serta ketiga stub tahap.
+- **Hasil dari Git Bash di host Windows:**
+
+  | Pemeriksaan | Hasil |
+  |---|---|
+  | `compile-check.sh`, LLVM 23.1.7 dan Clang 16.0.6 | PASS |
+  | `test-native.sh`, Clang 16.0.6 dan GCC 13.2.0 | PASS |
+  | `test-native-msvc-target.sh`, Clang 16.0.6 | PASS |
+  | Python unittest, `self-test`, `validate`, gate | 75 OK, PASS, PASS, PASS |
+
+- **Uji mutasi** (19 mutan di salinan sementara; salinan tanpa mutasi lulus):
+  - 17 mutan perilaku tertangkap ketiga build test: pemeriksaan sentinel dihapus atau dilemahkan, batas handle dihapus atau bergeser satu, Wake-up Type 00h/02h diterima atau ditulis 0, header ditulis sebelum pemeriksaan, `written` di-nol-kan terlambat, tiga mutan checksum, SKU/Family tidak ditulis, terminator hilang, ukuran tanpa NUL akhir, stub melapor `OK`, dan dispatch meneruskan nilai tak dikenal.
+  - Dua mutan gagal saat kompilasi: header TPM tidak di-include (`-Wmissing-prototypes`, termasuk di compile-check), dan pemeriksaan sentinel dihapus sehingga variabelnya tak terpakai. Versi kedua yang tetap terkompilasi tertangkap test saat runtime di ketiga build.
+  - Pengaman MSVC: dengan `_MSC_VER` dihapus, build gagal dengan pesan `#error` yang dimaksud.
+- **Batas dan konsekuensi:**
+  - Firmware yang melaporkan Wake-up Type 00h, 02h, atau di atas 08h membuat build Type 1 gagal tertutup. Bila itu terjadi di lab, catat sebagai temuan kompatibilitas ([docs/06](docs/06-test-plan.md)); jangan mengarang nilai.
+  - Builder C menerima UUID versi apa pun selain sentinel. Syarat UUIDv4 huruf kecil diperiksa `tools/lapisid_profiles.py`.
+  - Karakter kontrol di string SMBIOS belum ditolak; dicatat, belum diubah.
+  - `LAPISID_SMBIOS_OVERFLOW` praktis tidak terjangkau dengan string maksimum 64 byte, tetapi pemeriksaannya tetap ada.
+  - Build macOS belum dijalankan ulang, dan cl.exe tidak terpasang. Tetap L0/L1.
+- **Status:** H8 `selesai`.
+
 ## 2026-12-14 — #5.5 dan #5.9: CPUID read-through dan status keluar UEFI fail-closed
 
 - **#5.5, `cpuid_policy.c`.** Sebelumnya build cl.exe diam-diam memakai stub nol. cl.exe mendefinisikan `_M_X64`, bukan `__x86_64__`, sehingga `lapisid_cpuid_read_through` mengembalikan register nol seolah-olah data hardware.
