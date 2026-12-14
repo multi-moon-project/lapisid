@@ -32,7 +32,7 @@ static int hex_digit(char character)
     return -1;
 }
 
-lapisid_smbios_status lapisid_smbios_uuid_bytes(const char uuid_text[37],
+lapisid_smbios_status lapisid_smbios_uuid_bytes(const char *uuid_text,
                                                  uint8_t output[16])
 {
     size_t index;

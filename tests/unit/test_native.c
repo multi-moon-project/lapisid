@@ -23,6 +23,7 @@ static int test_uuid(void)
     REQUIRE(memcmp(output, expected, sizeof(expected)) == 0);
     REQUIRE(lapisid_smbios_uuid_bytes("00112233-4455-6677-8899-aabbccddeefg", output) == LAPISID_SMBIOS_INVALID);
     REQUIRE(lapisid_smbios_uuid_bytes("short", output) == LAPISID_SMBIOS_INVALID);
+    REQUIRE(lapisid_smbios_uuid_bytes("00112233-4455-6677-8899-aabbccddeeff0", output) == LAPISID_SMBIOS_INVALID);
     {
         static const uint8_t sample[2] = {0xff, 0x02};
         static const uint8_t zero_sum[2] = {0x5f, 0xa1};

@@ -51,7 +51,7 @@ sh tools/compile-check.sh        # syntax-check C saja; TIDAK menghasilkan binar
 ```
 > Per 2026-12-14:
 > - Suite Python (75 test, self-test 11 kontrol) hijau di Windows.
-> - `test-native.sh`/`compile-check.sh` butuh Clang dan `sh` POSIX. Di Windows (Git Bash + LLVM 23.1.7 resmi, `CHECKPOINT.md` #3.10): `compile-check.sh` PASS; `test-native.sh` belum bisa dibangun karena C runtime belum ada (K5). `test-native.sh` terakhir PASS di macOS; kode C tidak berubah sejak itu.
+> - `test-native.sh`/`compile-check.sh` butuh Clang dan `sh` POSIX. Di Windows keduanya PASS dari Git Bash sejak `CHECKPOINT.md` #3.10: compile-check dengan LLVM 23.1.7 dan Clang 16, test-native dengan Clang 16 dan GCC 13 (WinLibs). Cara pasang dan verifikasinya ada di `BUILD.md` §Host Windows.
 > `validate` dan `tools/generate_lab_fixture.py` butuh paket Python `cryptography` (lihat `BUILD.md`). Tanpa paket itu `validate` gagal pada material RSA EK — itu masalah dependency, bukan repo rusak.
 
 ### Host lab Windows — yang bisa kamu jalankan SEKARANG (read-only saja)

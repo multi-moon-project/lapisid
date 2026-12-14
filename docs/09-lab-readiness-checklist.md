@@ -128,8 +128,8 @@ Tingkat bukti ([06](06-test-plan.md) §Tingkat bukti):
 
 | Level | Dibuktikan | Status sekarang |
 |---|---|---|
-| L0 | Schema/unit/negative test sintetis | ✅ tercapai (macOS; Windows 2026-12-14) |
-| L1 | Static compile + parser/fixture + gate read-only statis | ✅ tercapai: compile-check di macOS dan Windows (Clang 23, CHECKPOINT #3.10); gate + run collector non-elevated, dan dua run elevated oleh pemilik host, masing-masing dengan v0.2.0 dan v0.2.1, di Windows PS 5.1 ([10](10-windows-runtime-audit-2026-12-14.md)) |
+| L0 | Schema/unit/negative test sintetis | ✅ tercapai (macOS; Windows 2026-12-14, termasuk test C native sejak CHECKPOINT #3.10) |
+| L1 | Static compile + parser/fixture + gate read-only statis | ✅ tercapai: compile-check di macOS dan Windows (LLVM 23 dan Clang 16, CHECKPOINT #3.10); gate + run collector non-elevated, dan dua run elevated oleh pemilik host, masing-masing dengan v0.2.0 dan v0.2.1, di Windows PS 5.1 ([10](10-windows-runtime-audit-2026-12-14.md)) |
 | L2 | UEFI+VMM read-through, boot/reboot stability lab | ❌ butuh hardware |
 | L3 | Differential observed + persistence + negative leak | ❌ butuh hardware |
 | L4 | Compatibility/function/integrity pada matrix didukung | ❌ butuh hardware |

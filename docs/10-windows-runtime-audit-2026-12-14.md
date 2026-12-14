@@ -16,7 +16,7 @@ Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") **se
 | Python | 3.14.3, `cryptography` 51.0.1 |
 | Hak akses | **tidak elevated** (bukan Administrator). Run elevated di §5 dijalankan pemilik host lewat UAC. |
 | Execution policy bawaan | `Restricted` |
-| Tidak tersedia | `gcc` dan C runtime. `clang` tidak ada saat audit awal; LLVM 23.1.7 resmi dipasang sesudahnya dengan izin pemilik (CHECKPOINT #3.10). PowerShell 7 (`pwsh`) tidak ada saat audit awal; dipasang pemilik host sesudahnya (Core 7.6.6), lalu diaudit (§3.5) dan tetap ditolak secara sadar. |
+| Tidak tersedia | `clang`, `gcc`, dan C runtime tidak ada saat audit awal. Sesudahnya dipasang (CHECKPOINT #3.10): LLVM 23.1.7 resmi oleh agen dengan izin pemilik, dan WinLibs GCC 13.2.0 + Clang 16.0.6 oleh pemilik. PowerShell 7 (`pwsh`) tidak ada saat audit awal; dipasang pemilik host sesudahnya (Core 7.6.6), lalu diaudit (§3.5) dan tetap ditolak secara sadar. |
 
 ## 2. Metode
 
@@ -49,7 +49,7 @@ Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") **se
 | L5 | Execution policy bawaan Windows adalah `Restricted`. | Semua perintah `powershell -File …` di dokumentasi ditolak. |
 | L6 | Nama provider/key NCrypt salah. | `-IncludeTpmPublic` tidak mungkin berhasil. Rute yang benar adalah properti `PCP_EKPUB` pada "Microsoft Platform Crypto Provider". |
 | L7 | Working tree ber-CRLF (`core.autocrlf=true`, tanpa `.gitattributes`), termasuk `tools/*.sh`. | `sh` POSIX yang ketat (dash) gagal pada CRLF. |
-| L8 | `clang` dan `pwsh` tidak terpasang. | Pemeriksaan C native dan uji PowerShell 7 tidak bisa dijalankan di host ini. Sesudah audit: `pwsh` diaudit (§3.5); Clang dipasang (CHECKPOINT #3.10), `compile-check.sh` PASS, `test-native.sh` masih butuh C runtime. |
+| L8 | `clang` dan `pwsh` tidak terpasang. | Pemeriksaan C native dan uji PowerShell 7 tidak bisa dijalankan di host ini. Sesudah audit: `pwsh` diaudit (§3.5); Clang dan C runtime dipasang (CHECKPOINT #3.10), dan kedua pemeriksaan C native PASS. |
 
 ### 3.2 Workflow audit
 
@@ -442,7 +442,7 @@ Nilai digest evidence sengaja tidak dicantumkan. File evidence tetap privat di `
 - **Tanpa timeout:** `Get-NetAdapter` (tidak punya parameter timeout).
 - **Path collector ≠ path comparator (D4).** `compare`/`persistence` atas evidence mentah selalu FAIL closed sampai lapisan binding didesain. Keduanya memang belum boleh dijalankan sebelum ada mediasi nyata.
 - **Binding USB/NIC** di comparator masih memakai perangkat pertama profil.
-- **Pemeriksaan C native:** `compile-check.sh` PASS di host ini sejak LLVM 23.1.7 dipasang (CHECKPOINT #3.10). `test-native.sh` belum bisa dijalankan karena C runtime belum ada; PASS terakhirnya berasal dari macOS.
+- **Pemeriksaan C native:** ditutup sesudah audit. Sejak CHECKPOINT #3.10, `compile-check.sh` (LLVM 23.1.7, Clang 16) dan `test-native.sh` (Clang 16, GCC 13) PASS di host ini.
 - **Masih terbuka:** ACL evidence dan stub CPUID MSVC (§3.3).
 
 Item yang diblokir hardware (#3, #4, #5) tidak disentuh dan tidak diklaim.

@@ -16,7 +16,10 @@ typedef enum {
 } lapisid_smbios_status;
 
 uint8_t lapisid_checksum8(const uint8_t *data, size_t size);
-lapisid_smbios_status lapisid_smbios_uuid_bytes(const char uuid_text[37],
+/* uuid_text: NUL-terminated string. Only the canonical 36-character form
+ * (8-4-4-4-12 hex digits) is accepted; shorter, longer or malformed input
+ * returns LAPISID_SMBIOS_INVALID without reading past the terminator. */
+lapisid_smbios_status lapisid_smbios_uuid_bytes(const char *uuid_text,
                                                  uint8_t output[16]);
 /* Host-testable serialization only; does not redirect any firmware mapping. */
 lapisid_smbios_status lapisid_smbios_type1_build(

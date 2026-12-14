@@ -2,17 +2,27 @@
 
 > Log hasil aktual, entri terbaru di atas. Rencana dan status tugas berikutnya ada di [`CHECKPOINT.md`](CHECKPOINT.md): papan tugas, keputusan yang menunggu pemilik, dan laporan checkpoint terkini. Entri baru menyebut ID tugasnya di judul, misalnya `#3.2` ([aturan](CHECKPOINT.md#6-integrasi-dengan-progressmd)).
 
-## 2026-12-14 — #3.10 LLVM/Clang di Windows: compile-check PASS, test-native butuh C runtime
+## 2026-12-14 — #3.10 Clang di Windows: compile-check dan test-native PASS
 
-- **K5 sebagian diputuskan:** pemilik mengizinkan pemasangan LLVM/Clang di PC audit/lab.
-- **Yang dipasang:** paket portable resmi LLVM 23.1.7 (`clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.zst`, rilis GitHub `llvmorg-23.1.7`) di `%LOCALAPPDATA%\Programs\LLVM\23.1.7`. Tanpa hak Administrator, tanpa installer, dan PATH tidak diubah; skrip dipanggil dengan `CC=<folder LLVM>/bin/clang.exe`.
-- **Verifikasi unduhan:** SHA-256 arsip cocok dengan digest rilis di GitHub (`525654af…c5322`). Tanda tangan GPG-nya valid terhadap kunci rilis LLVM dari releases.llvm.org (`VALIDSIG FFB3368980F3E6BB5737145A316C56D064CACBA5`).
-- **Ekstraksi:** arsip memakai jendela zstd 1 GiB (`window_log` 30), di atas batas bawaan modul zstd Python (27). Percobaan pertama gagal dengan "Frame requires too much memory for decoding". Percobaan kedua dengan `window_log_max=30` dan `tarfile` `filter='data'` berhasil (4.701 file).
-- **Hasil dari Git Bash:**
-  - `sh tools/compile-check.sh`: **PASS** (exit 0). Sepuluh file C lolos `-target x86_64-unknown-windows-msvc -ffreestanding -fsyntax-only -Wall -Wextra -Werror -Wconversion`. Ini run pertama di Windows, dan pertama dengan Clang 23.
-  - `sh tools/test-native.sh`: **gagal** (exit 1) di baris pertama `tests/unit/test_native.c`: `fatal error: 'stdio.h' file not found`. Test ini membangun dan menjalankan program biasa, jadi butuh C runtime (header dan library C). Host ini belum punya Visual Studio Build Tools/Windows SDK maupun MinGW-w64. Ini masalah lingkungan, bukan kode; kode C tidak berubah.
-- **Status 3.10:** `berjalan`, menunggu keputusan C runtime (K5; pilihannya di CHECKPOINT.md §4).
-- Tetap L0/L1: compile-check hanya memeriksa sintaks. Tidak ada binary yang dibuat, tidak ada boot, dan hardware tidak disentuh.
+- **K5 untuk C toolchain selesai.** Pemilik mengizinkan pemasangan LLVM/Clang, lalu memasang sendiri C runtime MinGW-w64.
+- **LLVM 23.1.7 resmi (dipasang agen):** paket portable `clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.zst` dari rilis GitHub `llvmorg-23.1.7`, di `%LOCALAPPDATA%\Programs\LLVM\23.1.7`. Tanpa hak Administrator, tanpa installer, dan PATH tidak diubah; skrip dipanggil dengan `CC=<folder LLVM>/bin/clang.exe`.
+  - SHA-256 arsip cocok dengan digest rilis di GitHub (`525654af…c5322`). Tanda tangan GPG-nya valid terhadap kunci rilis LLVM dari releases.llvm.org (`VALIDSIG FFB3368980F3E6BB5737145A316C56D064CACBA5`).
+  - Arsipnya memakai jendela zstd 1 GiB (`window_log` 30), di atas batas bawaan modul zstd Python (27). Percobaan pertama gagal dengan "Frame requires too much memory for decoding"; percobaan kedua dengan `window_log_max=30` dan `tarfile` `filter='data'` berhasil.
+  - Paket ini tidak membawa C runtime, jadi `test-native.sh` pertama gagal (exit 1): `'stdio.h' file not found`.
+- **C runtime (dipasang pemilik):** installer InstallC, yang memasang WinLibs GCC 13.2.0 + LLVM/Clang 16.0.6 + MinGW-w64 UCRT 11.0.0 (r1, posix-seh) ke `C:\MinGW` dan menambahkannya ke PATH. Sebelum compiler-nya dijalankan, isinya dicocokkan dengan arsip rilis resmi WinLibs (tag `13.2.0-16.0.6-11.0.0-ucrt-r1`):
+  - SHA-256 dan SHA-512 arsip cocok dengan file hash yang dipublikasikan di rilis yang sama.
+  - 11.074 dari 11.074 file identik byte demi byte. File tambahan hanya uninstaller dari installer (`unins000.*`).
+  - Binary WinLibs tidak bertanda tangan Authenticode; itu normal untuk distribusi ini.
+- **Temuan GCC, diperbaiki:** dengan GCC 13.2, `test-native.sh` gagal karena `-Werror=stringop-overread` di `tests/unit/test_native.c:25` ("reading 37 bytes from a region of size 6"). Penyebabnya prototipe `lapisid_smbios_uuid_bytes(const char uuid_text[37], ...)`. Batas array itu menjanjikan buffer 37 byte, padahal fungsinya menerima string ber-NUL apa pun dan menolak input pendek tanpa membaca melewati NUL (fail-closed). Tidak ada pembacaan berlebih yang nyata.
+  - Perbaikan: prototipe menjadi `const char *uuid_text`, dengan komentar kontrak di header. Perilaku dan ABI tidak berubah.
+  - Test baru: input 37 karakter (terlalu panjang) harus ditolak.
+  - Uji mutasi di salinan sementara: menghapus pemeriksaan terminator `uuid_text[36]` membuat test baru gagal (exit 1), sedangkan test lama tetap lolos (exit 0).
+- **Hasil akhir dari Git Bash:**
+  - `sh tools/compile-check.sh`: **PASS** dengan LLVM 23.1.7 dan dengan Clang 16.0.6 (WinLibs).
+  - `sh tools/test-native.sh`: **PASS** dengan Clang 16.0.6 dan dengan GCC 13.2.0 (WinLibs).
+  - Ini run C native pertama di Windows. Hasil PASS macOS sebelumnya berlaku untuk kode sebelum perubahan prototipe.
+- **Status 3.10:** `selesai`. Sisa K5: toolchain UEFI (3.9).
+- Tetap L0/L1: test-native hanya memakai data sintetis, dan compile-check hanya memeriksa sintaks. Tidak ada boot, dan hardware tidak disentuh.
 
 ## 2026-12-14 — #3.5 SSD lab dibeli; keputusan K1
 
