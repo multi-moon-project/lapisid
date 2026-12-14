@@ -2,6 +2,16 @@
 
 > Log hasil aktual, entri terbaru di atas. Rencana dan status tugas berikutnya ada di [`CHECKPOINT.md`](CHECKPOINT.md): papan tugas, keputusan yang menunggu pemilik, dan laporan checkpoint terkini. Entri baru menyebut ID tugasnya di judul, misalnya `#3.2` ([aturan](CHECKPOINT.md#6-integrasi-dengan-progressmd)).
 
+## 2026-12-14 — #3.4 K4 diputuskan: Windows 10 22H2 untuk instalasi lab
+
+- **K4 diputuskan pemilik: Windows 10 22H2** untuk instalasi lab (3.7). Ini sesuai rencana #5: tahap pertama diuji tanpa VBS, dan Windows 10 22H2 mematikan VBS/HVCI secara bawaan pada instalasi bersih.
+- **Konsekuensi yang dicatat:**
+  - Update keamanan hanya lewat ESU konsumen sampai 12 Oktober 2027, dan ESU harus didaftarkan.
+  - Status VBS di instalasi lab tetap dicek dan dicatat sebelum eksperimen #5 pertama, bukan diasumsikan.
+  - Nested VBS (5.7) tetap tahap terpisah sebelum ada klaim untuk host ber-VBS.
+- **3.4 `berjalan`:** pemilik sudah menyiapkan flashdisk. Menurut pencarian web 2026-12-14, halaman unduhan Windows 10 Microsoft masih menawarkan Media Creation Tool. Di alat itu, pilih pembuatan media untuk PC lain, bukan *Upgrade this PC now*. 3.4 selesai bila USB terbukti bisa boot di mesin lab.
+- Tetap L0/L1: belum ada yang dipasang atau di-boot.
+
 ## 2026-12-14 — #H8 Perbaikan kode C dari sapuan review: SMBIOS Type 1, checksum, prototipe
 
 - **Asal:** review independen atas #5.5/#5.9 ikut menyapu kode C lain dan menemukan 11 hal. Verifier kedua mengonfirmasi 9 dan mengonfirmasi sebagian 2. Rujukan SMBIOS dicocokkan dengan teks DMTF DSP0134 3.8.0, bukan dari ingatan. Kode dan tag TPM tidak diubah.
