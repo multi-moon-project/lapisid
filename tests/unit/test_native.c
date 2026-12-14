@@ -7,6 +7,14 @@
 #include "../../src/tpm/identity_mediator/tpm_command_policy.h"
 #include "../../src/devices/storage/nvme/request_gate.h"
 #include "../../src/cpu/cpuid_policy/cpuid_policy.h"
+#include "../../src/boot/uefi_loader/uefi_loader.h"
+
+#if (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__x86_64__) || defined(__i386__))
+/* The compiler's own CPUID path, used only to cross-check read-through. */
+#include <cpuid.h>
+#define LAPISID_TEST_HAVE_CPUID_H 1
+#endif
 
 #define REQUIRE(condition) do { if (!(condition)) { \
     (void)fprintf(stderr, "native test failure at line %d\n", __LINE__); return 1; \
@@ -106,6 +114,7 @@ static int test_cpuid(void)
 {
     lapisid_cpuid_result in = {1, 2, 3, 4};
     lapisid_cpuid_result out = {0, 0, 0, 0};
+    lapisid_cpuid_result leaf0 = {1, 2, 3, 4};
     /* Fail-closed: an unaudited CPUID leaf is never copied through at ring -1. */
     REQUIRE(lapisid_cpuid_policy_evaluate(0, &in, &out) == LAPISID_STATUS_AUDIT_REQUIRED);
     REQUIRE(lapisid_cpuid_policy_evaluate(0, (const lapisid_cpuid_result *)0, &out) == LAPISID_STATUS_INVALID_ARGUMENT);
@@ -113,6 +122,59 @@ static int test_cpuid(void)
     /* Evaluate must not fabricate output from input (no silent copy-through). */
     REQUIRE(out.eax == 0 && out.ebx == 0 && out.ecx == 0 && out.edx == 0);
     lapisid_cpuid_policy_reset();
+
+    /* Read-through executes CPUID leaf 0 on this host (user mode, read-only).
+     * No value is printed; only properties every x86 CPU has are checked. */
+    REQUIRE(lapisid_cpuid_read_through(0, 0, (lapisid_cpuid_result *)0) == LAPISID_STATUS_INVALID_ARGUMENT);
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+    /* Every x86 build must really execute CPUID, so a zero or UNSUPPORTED
+     * stub fails here. Leaf 0 reports a highest standard leaf >= 1 and a
+     * vendor string. */
+    REQUIRE(lapisid_cpuid_read_through(0, 0, &leaf0) == LAPISID_STATUS_OK);
+    REQUIRE(leaf0.eax >= 1);
+    REQUIRE((leaf0.ebx | leaf0.ecx | leaf0.edx) != 0);
+#ifdef LAPISID_TEST_HAVE_CPUID_H
+    {
+        /* Leaf 0 is the same on every logical processor, so the compiler's
+         * <cpuid.h> must return exactly the same registers. */
+        unsigned int a = 0, b = 0, c = 0, d = 0;
+        __cpuid_count(0, 0, a, b, c, d);
+        REQUIRE(leaf0.eax == a && leaf0.ebx == b && leaf0.ecx == c && leaf0.edx == d);
+    }
+#endif
+#else
+    /* No reviewed CPUID path: an explicit UNSUPPORTED and an all-zero result. */
+    REQUIRE(lapisid_cpuid_read_through(0, 0, &leaf0) == LAPISID_STATUS_UNSUPPORTED);
+    REQUIRE(leaf0.eax == 0 && leaf0.ebx == 0 && leaf0.ecx == 0 && leaf0.edx == 0);
+#endif
+    return 0;
+}
+
+static int test_uefi_exit_status(void)
+{
+    static const lapisid_status statuses[] = {
+        LAPISID_STATUS_OK, LAPISID_STATUS_INVALID_ARGUMENT,
+        LAPISID_STATUS_NOT_INITIALIZED, LAPISID_STATUS_UNSUPPORTED,
+        LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_STATUS_BOOT_NOT_AVAILABLE,
+        (lapisid_status)99
+    };
+    size_t i;
+    /* Literals follow the EDK2 MdePkg Base.h x64 encoding:
+     * EFI error = high bit | UEFI status code. */
+    REQUIRE(LAPISID_EFI_ERROR_BIT == 0x8000000000000000ull);
+    REQUIRE(lapisid_uefi_exit_status(LAPISID_STATUS_OK) == 0x8000000000000013ull);                /* NOT_STARTED */
+    REQUIRE(lapisid_uefi_exit_status(LAPISID_STATUS_INVALID_ARGUMENT) == 0x8000000000000002ull);   /* INVALID_PARAMETER */
+    REQUIRE(lapisid_uefi_exit_status(LAPISID_STATUS_NOT_INITIALIZED) == 0x8000000000000006ull);    /* NOT_READY */
+    REQUIRE(lapisid_uefi_exit_status(LAPISID_STATUS_UNSUPPORTED) == 0x8000000000000003ull);        /* UNSUPPORTED */
+    REQUIRE(lapisid_uefi_exit_status(LAPISID_STATUS_AUDIT_REQUIRED) == 0x800000000000000Full);     /* ACCESS_DENIED */
+    REQUIRE(lapisid_uefi_exit_status(LAPISID_STATUS_BOOT_NOT_AVAILABLE) == 0x8000000000000013ull); /* NOT_STARTED */
+    REQUIRE(lapisid_uefi_exit_status((lapisid_status)99) == 0x8000000000000015ull);                /* ABORTED */
+    /* Never EFI_SUCCESS and never a warning: the high bit is always set. */
+    for (i = 0; i < sizeof(statuses) / sizeof(statuses[0]); ++i)
+        REQUIRE((lapisid_uefi_exit_status(statuses[i]) & LAPISID_EFI_ERROR_BIT) != 0);
+    /* The skeleton's requirements are incomplete, so activation reports
+     * AUDIT_REQUIRED and efi_main returns EFI_ACCESS_DENIED. */
+    REQUIRE(efi_main((lapisid_uefi_handle)0, (struct lapisid_uefi_system_table *)0) == LAPISID_EFI_ACCESS_DENIED);
     return 0;
 }
 
@@ -122,6 +184,7 @@ int main(void)
     REQUIRE(test_type1() == 0);
     REQUIRE(test_no_implicit_pass_through() == 0);
     REQUIRE(test_cpuid() == 0);
-    puts("[PASS] SMBIOS serialization and fail-closed gate tests (not hardware activation)");
+    REQUIRE(test_uefi_exit_status() == 0);
+    puts("[PASS] SMBIOS serialization, fail-closed gates, CPUID read-through and UEFI exit status (not hardware activation)");
     return 0;
 }

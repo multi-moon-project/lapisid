@@ -2,6 +2,41 @@
 
 > Log hasil aktual, entri terbaru di atas. Rencana dan status tugas berikutnya ada di [`CHECKPOINT.md`](CHECKPOINT.md): papan tugas, keputusan yang menunggu pemilik, dan laporan checkpoint terkini. Entri baru menyebut ID tugasnya di judul, misalnya `#3.2` ([aturan](CHECKPOINT.md#6-integrasi-dengan-progressmd)).
 
+## 2026-12-14 — #5.5 dan #5.9: CPUID read-through dan status keluar UEFI fail-closed
+
+- **#5.5, `cpuid_policy.c`.** Sebelumnya build cl.exe diam-diam memakai stub nol. cl.exe mendefinisikan `_M_X64`, bukan `__x86_64__`, sehingga `lapisid_cpuid_read_through` mengembalikan register nol seolah-olah data hardware.
+  - API baru: `lapisid_status lapisid_cpuid_read_through(leaf, subleaf, *output)`. Hasilnya `OK` hanya bila instruksi CPUID benar-benar berjalan: lewat `__cpuidex` (`<intrin.h>`) di MSVC, atau inline assembly di GCC/Clang. Compiler atau arsitektur lain mendapat `UNSUPPORTED` dengan output nol. Output NULL mendapat `INVALID_ARGUMENT`. Fungsi ini belum punya pemanggil lain, jadi perubahan API tidak memecah kode lain.
+  - Cabang MSVC diperiksa lebih dulu, jadi Clang dengan target MSVC juga memakai `__cpuidex`.
+- **#5.9 (dipecah dari 5.2), `efi_main`.** Sebelumnya `efi_main` mengembalikan status internal mentah. `AUDIT_REQUIRED` (4) terbaca firmware sebagai `EFI_WARN_BUFFER_TOO_SMALL`, yaitu warning, bukan error.
+  - Header baru `src/boot/uefi_loader/uefi_loader.h` berisi konstanta `EFI_STATUS` x64. Encoding-nya dicocokkan dengan EDK2 `MdePkg/Include/Base.h` (commit `ac772745bed8`), bukan dari ingatan: error = high bit | kode status UEFI.
+  - `lapisid_uefi_exit_status` memetakan setiap status ke EFI error: `INVALID_ARGUMENT` → `EFI_INVALID_PARAMETER`, `NOT_INITIALIZED` → `EFI_NOT_READY`, `UNSUPPORTED` → `EFI_UNSUPPORTED`, `AUDIT_REQUIRED` → `EFI_ACCESS_DENIED`, `BOOT_NOT_AVAILABLE` → `EFI_NOT_STARTED`, dan nilai lain → `EFI_ABORTED`. `OK` pun menjadi `EFI_NOT_STARTED`, karena belum ada handoff ke Windows Boot Manager.
+  - Switch-nya sengaja tanpa label `default`. Status baru yang belum dipetakan menggagalkan build lewat `-Wswitch`, dan nilai di luar enum tetap berakhir di `EFI_ABORTED`.
+  - Backend VMX di `efi_main` masih hard-coded. Komentarnya kini menandainya sebagai placeholder untuk 5.3.
+- **Test:**
+  - `tests/unit/test_native.c` menjalankan CPUID leaf 0 di host (user mode, read-only, nilainya tidak dicetak). Di build x86 statusnya harus `OK`, `eax` ≥ 1, string vendor tidak nol, dan keempat register sama persis dengan hasil `<cpuid.h>` milik compiler. Di build non-x86 statusnya harus `UNSUPPORTED` dengan output nol.
+  - Status UEFI: nilai literal setiap pemetaan dipin, high bit harus selalu menyala, dan `efi_main` harus mengembalikan `EFI_ACCESS_DENIED`.
+  - `tools/test-native.sh` ikut mengompilasi `uefi_loader.c`. Komentarnya diperbarui karena test ini kini menjalankan instruksi CPUID.
+  - Script baru `tools/test-native-msvc-target.sh` (khusus Windows): `src/` dikompilasi Clang dengan target `x86_64-pc-windows-msvc`, sehingga cabang `_MSC_VER` seperti `__cpuidex` ikut dibangun dan dijalankan. Program test-nya di-link lewat MinGW-w64 karena butuh C runtime. Ini bukan build cl.exe.
+- **Hasil dari Git Bash di host Windows:**
+
+  | Pemeriksaan | Hasil |
+  |---|---|
+  | `compile-check.sh`, LLVM 23.1.7 dan Clang 16.0.6 | PASS |
+  | `test-native.sh`, Clang 16.0.6 dan GCC 13.2.0 | PASS |
+  | `test-native-msvc-target.sh`, Clang 16.0.6 | PASS |
+
+- **Cabang yang terpilih** (dicek dengan `-E -dM`): Clang dengan target MSVC (LLVM 23 dan Clang 16) memakai `__cpuidex`; Clang 16 dan GCC 13 MinGW memakai inline assembly; aarch64 (Windows MSVC, Linux, macOS) memakai fallback `UNSUPPORTED`. Semua file `src/` lulus syntax-only `-Werror` di ketiga target aarch64 dan di target macOS x86_64.
+- **Fallback juga dijalankan di host ini.** `test_native.c` lengkap, dengan semua makro x86-64 dihapus, lulus. `-E -dM` memastikan build itu memang memakai cabang fallback dan ekspektasi non-x86. Menghapus `__x86_64__` saja ternyata tidak cukup, karena header MinGW mendefinisikan ulang `_M_X64` dari `__x86_64`.
+- **Uji mutasi** (12 mutan di salinan sementara; salinan tanpa mutasi lulus):
+  - Stub nol di cabang MSVC hanya tertangkap oleh `test-native-msvc-target.sh`. Itulah syarat selesai 5.5. Paksaan `UNSUPPORTED` dan konstanta palsu di cabang MSVC juga hanya tertangkap di sana.
+  - Stub nol, konstanta palsu, dan paksaan `UNSUPPORTED` di cabang GNU tertangkap `test-native.sh` dengan Clang dan GCC.
+  - Enam mutan UEFI tertangkap ketiga build: `AUDIT_REQUIRED` menjadi warning 4, nilai tak dikenal menjadi sukses, `OK` menjadi sukses, `efi_main` mengembalikan status mentah, bit error salah, dan satu `case` dihapus. Yang terakhir gagal saat kompilasi karena `-Wswitch`.
+- **Batas:**
+  - Cabang MSVC dijalankan lewat Clang dengan target MSVC; cl.exe tidak terpasang.
+  - Build macOS belum dijalankan ulang sesudah perubahan ini.
+  - `efi_main` tetap skeleton non-bootable, jadi status UEFI baru diuji sebagai fungsi C di host, bukan di firmware. Tetap L0/L1.
+- **Status:** 5.5 `selesai`, 5.9 `selesai`. Tugas 5.2 kini tinggal handoff ke Windows Boot Manager.
+
 ## 2026-12-14 — #3.10 Clang di Windows: compile-check dan test-native PASS
 
 - **K5 untuk C toolchain selesai.** Pemilik mengizinkan pemasangan LLVM/Clang, lalu memasang sendiri C runtime MinGW-w64.

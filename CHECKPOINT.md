@@ -18,7 +18,6 @@
 - **Sebelum SSD lab dipasang:** keputusan K2 di §4 (cara melepas disk utama) dan persiapan pemilik #3.1–#3.4. Catat setelan BIOS (#3.3) sebelum mengubah apa pun. Putuskan K4 sebelum membuat USB installer (#3.4), karena versi Windows-nya dipilih saat itu.
 - **Bisa dikerjakan kapan saja:**
   - toolchain UEFI (#3.9) dan pre-flight host (#3.11);
-  - perbaikan `cpuid_policy.c` (#5.5);
   - perapihan H1–H7.
 - **Mesin lab:** PC Windows 10 Pro yang dipakai untuk audit read-only (tanpa data penting), ditambah satu SSD NVMe M.2 lab yang sudah dibeli (K1). PC ini tetap dipakai sebagai PC kerja, jadi disk OS utamanya diisolasi selama eksperimen boot/loader (3.6, K2). Detail perangkatnya hanya dicatat di catatan lokal, bukan di repo ([docs/09](docs/09-lab-readiness-checklist.md) §A).
 
@@ -28,7 +27,7 @@
 |---|---|
 | Basis | `main` @ `ea74b96` (merge branch `audit/windows-readonly-ps51`) |
 | Tingkat bukti | L0/L1 saja. L2–L4 belum dimulai karena butuh hardware lab. |
-| Roadmap selesai | #1 fondasi, sebatas tujuan di entri PROGRESS "Fase 1" (dinilai selesai pada checkpoint ini). Celah yang terbawa: stub MSVC `cpuid_policy.c` (#5.5), test C native di Windows (#3.10, ditutup sesudah CP-1), dan lapisan binding (temuan docs/10 D4). #2 audit collector read-only Windows ([docs/10](docs/10-windows-runtime-audit-2026-12-14.md)). |
+| Roadmap selesai | #1 fondasi, sebatas tujuan di entri PROGRESS "Fase 1" (dinilai selesai pada checkpoint ini). Celah yang terbawa: stub MSVC `cpuid_policy.c` (#5.5, ditutup sesudah CP-1), test C native di Windows (#3.10, ditutup sesudah CP-1), dan lapisan binding (temuan docs/10 D4). #2 audit collector read-only Windows ([docs/10](docs/10-windows-runtime-audit-2026-12-14.md)). |
 | Roadmap berikutnya | #3 → #4 → #5 (§2); #5 boleh mendahului #4 (K1) |
 
 **Hasil aktual terakhir.** Sumbernya: [PROGRESS.md](PROGRESS.md) entri "Collector v0.2.1" dan "Run elevated collector v0.2.1", serta [docs/10](docs/10-windows-runtime-audit-2026-12-14.md) §5.
@@ -59,7 +58,7 @@
 - Gate hanya bukti statis. Asumsi read-only pada P/Invoke (`GetSystemFirmwareTable`, `NCrypt*`) tetap bergantung pada review manual.
 - Pengaman jaringan collector tidak mendeteksi junction/symlink lokal yang menunjuk ke share. `Get-NetAdapter` tidak punya timeout.
 - Lapisan binding dari path collector ke `binding_id` profil (temuan docs/10 D4) belum didesain. USB/NIC di comparator masih memakai perangkat pertama di profil.
-- Build MSVC `cpuid_policy.c` diam-diam menjadi stub nol (#5.5).
+- Build MSVC `cpuid_policy.c` diam-diam menjadi stub nol: ditutup sesudah CP-1 oleh #5.5. Build MSVC kini memakai `__cpuidex`, dan arsitektur lain mendapat status `UNSUPPORTED` eksplisit.
 - Evidence `lab-output/` hanya dilindungi `.gitignore`, tanpa ACL. Mitigasinya baru berupa dokumentasi.
 
 **Diblokir hardware:** #3, #4, #5. `compare`, `persistence`, dan build/boot UEFI belum boleh dijalankan (§5).
@@ -118,10 +117,11 @@ Sumber: [docs/01](docs/01-requirements.md) BOOT-001–004 dan CPU-001; [docs/06]
 |---|---|---|---|---|
 | 5.1 | Pipeline build UEFI sesuai pilihan 3.9: image EFI, metadata build reprodusibel, signing sesuai K3 | agen | build tercatat dan bisa diulang | belum |
 | 5.8 | Cara menjalankan loader di mesin lab: mulai dari media removable atau UEFI shell (3.13), tanpa mengubah boot variable firmware. Bila entry boot baru diperlukan, snapshot variable dulu, lalu ubah hanya setelah administrator (pemilik) menyetujui variable/file target ([docs/07](docs/07-recovery.md) §Rollback desain langkah 3). Repo tidak menjalankan `bcdedit` atau `efibootmgr`. | keduanya | metode tercatat di BUILD.md atau docs/07 dan disetujui pemilik sebelum boot pertama lewat loader (5.2) | belum |
-| 5.2 | `efi_main` mengembalikan `EFI_STATUS` yang valid ([docs/08](docs/08-audit-2026-12-14.md) §Ditolak saat verifikasi), lalu menyerahkan ke Windows Boot Manager. *(Usulan tahap antara: tanpa hypervisor dulu.)* | keduanya: agen menulis kode, pemilik menjalankan boot di mesin lab | Windows lab boot lewat loader | belum |
+| 5.9 | `efi_main` mengembalikan `EFI_STATUS` error yang valid (high bit set) untuk setiap kegagalan, dan tidak pernah sukses atau warning selama belum ada handoff ([docs/08](docs/08-audit-2026-12-14.md) §Ditolak saat verifikasi). Dipecah dari 5.2; tanpa boot. | agen | test memetakan setiap status ke nilai EFI yang dipin dan menolak sukses maupun warning; mutan pemetaan tertangkap | selesai (PROGRESS 2026-12-14, "#5.5 dan #5.9") |
+| 5.2 | Handoff ke Windows Boot Manager. Status error UEFI yang valid sudah dikerjakan di 5.9; status sukses baru boleh dikembalikan setelah handoff ini ada. *(Usulan tahap antara: tanpa hypervisor dulu.)* | keduanya: agen menulis kode, pemilik menjalankan boot di mesin lab | Windows lab boot lewat loader | belum |
 | 5.3 | Backend virtualisasi sesuai CPU mesin lab: VMX (Intel SDM) atau SVM (AMD APM Vol. 2). Mencakup semua logical processor dan peta memori EPT/NPT. Tanpa mediasi apa pun. | keduanya: agen menulis kode, pemilik menjalankan boot di mesin lab | Windows lab boot di atas hypervisor | belum |
 | 5.4 | CPUID read-through di semua logical processor. Kelak hanya brand string yang boleh dimediasi. | keduanya: agen menulis kode, pemilik menjalankan boot di mesin lab | TST-CPU-001: family/model/stepping, topologi, cache, xstate, dan flag fitur tidak berubah | belum |
-| 5.5 | `cpuid_policy.c`: build MSVC tidak boleh diam-diam menjadi stub nol (fail-closed) | agen | test menangkap stub di build MSVC; build Clang (macOS, atau Windows setelah 3.10) tetap lulus | belum (bisa dikerjakan sekarang) |
+| 5.5 | `cpuid_policy.c`: build MSVC tidak boleh diam-diam menjadi stub nol (fail-closed) | agen | test menangkap stub di build MSVC; build Clang (macOS, atau Windows setelah 3.10) tetap lulus | selesai (PROGRESS 2026-12-14, "#5.5 dan #5.9"): stub nol di cabang MSVC tertangkap `tools/test-native-msvc-target.sh` (Clang dengan target MSVC, bukan cl.exe); `test-native.sh` dengan Clang 16 dan GCC 13 tetap PASS. Build macOS belum dijalankan ulang. |
 | 5.6 | Gate: boot, reboot berulang, stabilitas, shutdown normal, sleep/resume bila didukung, recovery terverifikasi | keduanya | TST-BOOT-001, TST-MEM-001, TST-CPU-001, dan BOOT-001–004 lulus dengan catatan hasil lengkap ([docs/06](docs/06-test-plan.md) §Matriks hasil dan rilis). Untuk BOOT-004, ini termasuk fault injection kegagalan aktivasi yang berakhir pada state fail-closed terdokumentasi, serta latihan recovery. Tingkat bukti menjadi **L2**. | belum |
 | 5.7 | Hyper-V/VBS nested, wajib untuk host ber-VBS ([docs/02](docs/02-architecture.md)) | keduanya | dirancang dan diuji sebelum ada klaim untuk host ber-VBS (K4) | belum |
 

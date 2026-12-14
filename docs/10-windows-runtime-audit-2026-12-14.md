@@ -113,7 +113,7 @@ Critic menemukan celah integrasi dan privasi yang tidak terlihat per dimensi:
 | Efek samping logging PowerShell (Module Logging dapat merekam PnP ID dari pipeline). | **Dikurangi.** Tidak ada pipeline atas objek CIM/observasi. Pemeriksaan kebijakan logging ditambahkan ke pre-flight ([09](09-lab-readiness-checklist.md) §D). |
 | Python melaporkan FAIL palsu pada path non-ANSI saat stdout di-pipe. | **Diperbaiki.** stdout dikonfigurasi ulang. |
 | Evidence tanpa ACL; hanya dilindungi `.gitignore`. | **Terbuka.** Hanya dokumentasi (simpan di folder privat, tidak tersinkron). |
-| Build MSVC `cpuid_policy.c` diam-diam menjadi stub nol. | **Terbuka.** Butuh desain fail-closed yang tidak memecah build macOS. |
+| Build MSVC `cpuid_policy.c` diam-diam menjadi stub nol. | **Ditutup** sesudah audit oleh `CHECKPOINT.md` #5.5. Build MSVC memakai `__cpuidex`. Arsitektur tanpa jalur CPUID yang ditinjau mendapat `UNSUPPORTED` eksplisit. Target macOS (arm64 dan x86_64) lulus syntax-only `-Werror`, tetapi build dan test di macOS belum dijalankan ulang. Stub nol di cabang MSVC tertangkap `tools/test-native-msvc-target.sh`. |
 
 ### 3.4 Review akhir
 
@@ -443,6 +443,6 @@ Nilai digest evidence sengaja tidak dicantumkan. File evidence tetap privat di `
 - **Path collector ≠ path comparator (D4).** `compare`/`persistence` atas evidence mentah selalu FAIL closed sampai lapisan binding didesain. Keduanya memang belum boleh dijalankan sebelum ada mediasi nyata.
 - **Binding USB/NIC** di comparator masih memakai perangkat pertama profil.
 - **Pemeriksaan C native:** ditutup sesudah audit. Sejak CHECKPOINT #3.10, `compile-check.sh` (LLVM 23.1.7, Clang 16) dan `test-native.sh` (Clang 16, GCC 13) PASS di host ini.
-- **Masih terbuka:** ACL evidence dan stub CPUID MSVC (§3.3).
+- **Masih terbuka:** ACL evidence (§3.3). Stub CPUID MSVC ditutup sesudah audit oleh CHECKPOINT #5.5.
 
 Item yang diblokir hardware (#3, #4, #5) tidak disentuh dan tidak diklaim.

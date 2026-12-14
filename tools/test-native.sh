@@ -1,5 +1,7 @@
 #!/bin/sh
-# Host-only synthetic tests. Does not call CPUID or start any hypervisor.
+# Host-only tests with synthetic data. Starts no hypervisor. Executes the
+# CPUID instruction (leaf 0, user mode, read-only) to check read-through and
+# prints none of its values.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-clang}
@@ -13,5 +15,6 @@ trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
     "$ROOT/src/devices/storage/nvme/request_gate.c" \
     "$ROOT/src/cpu/cpuid_policy/cpuid_policy.c" \
     "$ROOT/src/firmware/smbios/smbios_table_builder.c" \
+    "$ROOT/src/boot/uefi_loader/uefi_loader.c" \
     -o "$BUILD_DIR/test_native"
 "$BUILD_DIR/test_native"
