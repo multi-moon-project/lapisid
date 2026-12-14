@@ -4,8 +4,8 @@ Status: **bukti L0/L1 saja.** Dokumen ini mencatat audit dan perbaikan tooling r
 
 Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") baru selesai **sebagian**:
 
-- **Sudah:** Windows PowerShell 5.1, non-elevated, tanpa switch opt-in.
-- **Belum:** run elevated, ketiga switch opt-in, dan PowerShell 7 (lihat §6).
+- **Sudah:** Windows PowerShell 5.1 tanpa switch opt-in: run non-elevated (oleh agen) dan satu run elevated (oleh pemilik host, §5).
+- **Belum:** ketiga switch opt-in dan PowerShell 7 (lihat §6).
 
 ## 1. Lingkungan
 
@@ -14,9 +14,9 @@ Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") baru
 | OS | Windows 10 Pro x64, build 19045 |
 | PowerShell | Windows PowerShell 5.1.19041.6456 (Desktop), proses 64-bit |
 | Python | 3.14.3, `cryptography` 51.0.1 |
-| Hak akses | **tidak elevated** (bukan Administrator) |
+| Hak akses | **tidak elevated** (bukan Administrator). Run elevated di §5 dijalankan pemilik host lewat UAC. |
 | Execution policy bawaan | `Restricted` |
-| Tidak tersedia | PowerShell 7 (`pwsh`), `clang`/`gcc` |
+| Tidak tersedia | `clang`/`gcc`. PowerShell 7 (`pwsh`) tidak ada saat audit; dipasang pemilik host sesudahnya, tetapi belum diaudit dan tetap ditolak. |
 
 ## 2. Metode
 
@@ -264,10 +264,18 @@ Ini konsisten dengan DSP0134 2.6+ dan dengan aturan endianness proyek. Ini bukti
 
 Nilai digest evidence sengaja tidak dicantumkan. File evidence tetap privat di `lab-output/` (di-ignore Git).
 
+**Run elevated oleh pemilik host (tanpa opt-in).** Pemilik host menjalankan perintah terdokumentasi dari Windows PowerShell 5.1 64-bit "Run as Administrator" (UAC), dengan `-OutputPath .\lab-output\baseline.elevated.json`. Yang dilaporkan hanya baris status dan keluaran `summary`. Agen tidak menjalankan run elevated.
+
+- Selesai normal: `collection_complete=true`, `elevated=true`, tanpa baris `Aborted sections`. Exit code tidak tercantum di laporan.
+- 74 observasi: **observed 49, unavailable 13, unsupported 12, error 0, absent 0**.
+- sha256 sumber di evidence (`b90c2fa1…`) sama dengan digest gate; ketiga switch opt-in `false`.
+- `summary`: **PASS**, `evidence_kind=host-collected`. `baseline` (dijalankan agen; keluaran tanpa nilai): exit 0, "syntax-valid; scope and hardware success not evaluated".
+- Satu-satunya perbedaan dengan run non-elevated: `wmi.tpm.properties` berubah dari `error` (AccessDenied) menjadi `observed`. Path `unavailable` dan `unsupported` sama persis, termasuk tiga jalur opt-in yang tetap `unsupported` karena switch-nya tidak dipakai.
+
 ## 6. Batas dan yang belum diuji
 
 - **PowerShell 7 belum diuji** (`pwsh` tidak terpasang). Collector dan gate menolak runtime selain Windows PowerShell 5.1 Desktop sampai audit PS 7 dilakukan. Aturan C# khusus PS 7 di gate berdasarkan spesifikasi, bukan uji.
-- **Run elevated dan ketiga switch opt-in belum dijalankan** oleh audit ini. Ketiganya adalah `-IncludeFirmwareTableApi`, `-IncludeTpmPublic`, dan `-IncludeTpmCertificateMetadata`. Run elevated dijalankan pemilik host sesuai [09](09-lab-readiness-checklist.md) §D. Blok C#-nya hanya diuji kompilasi dan, untuk `CheckRsaPublic`, dengan data sintetis.
+- **Ketiga switch opt-in belum dijalankan.** Ketiganya adalah `-IncludeFirmwareTableApi`, `-IncludeTpmPublic`, dan `-IncludeTpmCertificateMetadata`. Blok C#-nya hanya diuji kompilasi dan, untuk `CheckRsaPublic`, dengan data sintetis. Run elevated tanpa opt-in sudah dijalankan sekali oleh pemilik host (§5); agen sendiri tidak menjalankan run elevated.
 - **Aturan struktural baru di gate belum diserang secara independen.** Aturan itu adalah allowlist tipe node, larangan pipeline, dan pin SHA-256 C#. Putaran serangan kedua tidak berjalan (§3.4), jadi cakupannya saat ini adalah 153 mutan, korpus 116 sampel lama, dan pembacaan kode.
 - **Gate adalah bukti statis.** Gate tidak membuktikan perilaku fungsi native atau provider CIM saat runtime; asumsi read-only P/Invoke (`GetSystemFirmwareTable`, `NCrypt*`) tetap review manual.
 - **Pengaman jaringan terbatas.** Penolakan UNC/drive jaringan tidak mendeteksi junction/symlink lokal yang menunjuk ke share.

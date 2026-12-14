@@ -1,5 +1,18 @@
 # Progress
 
+## 2026-12-14 — Run elevated collector oleh pemilik host (tanpa opt-in)
+
+Pemilik host menjalankan collector v0.2.0 dari Windows PowerShell 5.1 64-bit "Run as Administrator" (UAC), dengan perintah terdokumentasi dan tanpa switch opt-in. Yang dilaporkan hanya baris status dan keluaran `summary`, tanpa nilai. Agen tidak menjalankan run elevated. Rincian: [`docs/10`](docs/10-windows-runtime-audit-2026-12-14.md) §5. Tetap **L0/L1**; tidak ada boot, VMM, atau mediasi.
+
+- Selesai normal: `collection_complete=true`, `elevated=true`, tanpa baris `Aborted sections` (exit code tidak tercantum di laporan).
+- 74 observasi: **observed 49, unavailable 13, unsupported 12, error 0, absent 0**.
+- sha256 sumber di evidence (`b90c2fa1…`) sama dengan digest gate.
+- `summary`: PASS, `evidence_kind=host-collected`. `baseline` (dijalankan agen, keluaran tanpa nilai): "syntax-valid; scope and hardware success not evaluated".
+- Satu-satunya perbedaan dengan run non-elevated: `wmi.tpm.properties` berubah dari `error` (AccessDenied) menjadi `observed`. Path `unavailable` dan `unsupported` sama persis.
+- Evidence tetap privat di `lab-output/` dan tidak dibuka ke konteks AI.
+
+Masih belum: ketiga switch opt-in, dan PowerShell 7. `pwsh` kini terpasang di host, tetapi collector dan gate sengaja menolaknya sampai audit PS7 dilakukan.
+
 ## 2026-12-14 — Audit runtime Windows PowerShell 5.1: collector, gate, tooling Python
 
 Roadmap #2 dikerjakan pada host Windows 10 x64 nyata, non-elevated: Windows PowerShell 5.1.19041 dan Python 3.14.3. Rincian lengkap, termasuk tabel temuan, ada di [`docs/10-windows-runtime-audit-2026-12-14.md`](docs/10-windows-runtime-audit-2026-12-14.md). Semua hasil di bawah adalah **L0/L1**; tidak ada boot, VMM, atau mediasi.
@@ -175,7 +188,7 @@ Host pengembangan macOS, Python 3.9.6 dan Clang tersedia; PowerShell/Windows/UEF
 ### Pekerjaan berikutnya
 
 1. Selesaikan dan uji komponen fondasi serta perbaiki temuan unit test.
-2. Audit collector pada Windows PowerShell 5.1 dan PowerShell 7; review semua query tetap read-only. **Status 2026-12-14:** Windows PowerShell 5.1 non-elevated selesai (`docs/10`); run elevated, switch opt-in, dan PowerShell 7 belum.
+2. Audit collector pada Windows PowerShell 5.1 dan PowerShell 7; review semua query tetap read-only. **Status 2026-12-14:** Windows PowerShell 5.1 non-elevated selesai (`docs/10`); satu run elevated tanpa opt-in dijalankan pemilik host (0 `error`); switch opt-in dan PowerShell 7 belum.
 3. Sediakan host UEFI development, tool-chain/signing, recovery USB, disk laboratorium kosong dan backup terverifikasi.
 4. Pilih satu controller NVMe laboratorium, dokumentasikan revision serta command/response aktual sebelum menulis mediator.
 5. Implementasikan UEFI loader minimal dengan CPUID read-through; boot/reboot/stability gate wajib lulus sebelum mediator.

@@ -77,7 +77,7 @@ Diverifikasi di Windows PowerShell 5.1 pada 2026-12-14:
 
 PowerShell 7 belum diuji; gate dan collector menolak runtime selain Windows PowerShell 5.1 Desktop. Ini bukti statis (L0/L1): gate tidak membuktikan perilaku fungsi native atau provider CIM saat runtime.
 
-Audit runtime Windows PowerShell 5.1 non-elevated sudah dilakukan ([10](10-windows-runtime-audit-2026-12-14.md)). Run elevated, switch opt-in, dan PowerShell 7 belum, dan tetap disyaratkan sebelum baseline produksi.
+Audit runtime Windows PowerShell 5.1 non-elevated sudah dilakukan ([10](10-windows-runtime-audit-2026-12-14.md)), dan satu run elevated tanpa opt-in sudah dijalankan pemilik host (0 `error`). Switch opt-in dan PowerShell 7 belum, dan tetap disyaratkan sebelum baseline produksi.
 
 Differential checker membandingkan path dan surface yang sama pada baseline dan active, serta membedakan `same`, `changed`, `unavailable` dan `inconsistent`. Profile logis tidak pernah dipakai sebagai pengganti nilai pengukuran hardware. Kebocoran sengaja (`same_physical`) harus gagal walau expected profile valid. Missing path gagal closed tanpa autofill.
 

@@ -10,8 +10,8 @@ Yang **tidak** dilakukan collector:
 Run default hanya menulis file evidence `-OutputPath`, beserta foldernya bila belum ada. Dua switch yang memakai `Add-Type` (`-IncludeFirmwareTableApi`, `-IncludeTpmPublic`) juga membuat compiler C# menulis lalu menghapus file sementara di `%TEMP%`, berisi sumber C# yang sudah direview dan assembly-nya, tanpa data host.
 
 **Status audit** (2026-12-14, [docs/10](../../docs/10-windows-runtime-audit-2026-12-14.md)):
-- **Sudah:** dijalankan non-elevated pada Windows PowerShell 5.1 nyata tanpa switch opt-in (bukti L1).
-- **Belum diaudit:** run elevated, ketiga switch opt-in, dan PowerShell 7.
+- **Sudah:** dijalankan pada Windows PowerShell 5.1 nyata tanpa switch opt-in (bukti L1): non-elevated, dan satu run elevated oleh pemilik host (0 `error`).
+- **Belum diaudit:** ketiga switch opt-in dan PowerShell 7.
 
 ## Menjalankan
 
@@ -86,7 +86,7 @@ Envelope evidence juga mencatat provenance di blok `collector`: `name`, `version
   - field di luar formatted length, atau string bernomor 0 → `unavailable`;
   - tipe struktur yang tidak ada di tabel → `absent`.
 - **UUID:** `raw.smbios.uuid_le` adalah 16 byte Type 1 offset 08h **apa adanya** (tiga field pertama little-endian untuk SMBIOS 2.6+). `wmi.system.uuid` adalah observasi independen. Pada run 2026-12-14 keduanya hanya cocok bila dibaca little-endian ([docs/10](../../docs/10-windows-runtime-audit-2026-12-14.md) §5).
-- **Tanpa elevasi**, `wmi.tpm.properties` tercatat `error` (AccessDenied).
+- **Tanpa elevasi**, `wmi.tpm.properties` tercatat `error` (AccessDenied). Dengan elevasi tercatat `observed` (run pemilik host 2026-12-14).
 - **Adapter tersembunyi** tanpa alamat MAC tercatat `unavailable`.
 
 ## Privasi

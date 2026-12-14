@@ -66,8 +66,9 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File tests\powershell\Test-
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File tests\powershell\Test-CollectorUnits.ps1
 
 # 2) Baseline fisik: tulis ke lab-output\ (di-ignore Git). JANGAN commit, JANGAN dibuka.
-#    Run non-elevated sudah diaudit. Run elevated (Administrator, lewat UAC) dan switch opt-in
-#    belum diaudit: minta pemilik host menjalankannya, lalu laporkan status saja.
+#    Run non-elevated sudah diaudit; satu run elevated tanpa opt-in sudah dijalankan pemilik host.
+#    Run elevated (Administrator, lewat UAC) dan switch opt-in tetap dijalankan pemilik host, bukan
+#    agen: minta pemilik host menjalankannya, lalu laporkan status saja. Switch opt-in belum diaudit.
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File tools\baseline_collector\Collect-LapisIdBaseline.ps1 -OutputPath .\lab-output\baseline.json
 
 # 3) Ringkasan tanpa nilai + digest isi file (BUKAN fingerprint host; berubah tiap run)

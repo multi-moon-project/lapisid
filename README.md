@@ -10,7 +10,7 @@ LapisID adalah implementasi terukur untuk **abstraksi identitas perangkat** pada
 - Tidak mengklaim membersihkan malware, firmware, atau instalasi Windows.
 - Tidak mengubah EEPROM, firmware, endorsement seed, atau konfigurasi RAID.
 - Tidak melakukan Clear TPM dan tidak mengganti sertifikat OEM dengan klaim keaslian baru.
-- **Status saat ini: fondasi perangkat lunak.** Collector host, validasi profil, differential checking, dan negative controls dapat diuji. Collector read-only sudah dijalankan non-elevated pada Windows PowerShell 5.1 nyata (bukti L1, [docs/10](docs/10-windows-runtime-audit-2026-12-14.md)). VMM, UEFI loader, dan mediator adalah kerangka/belum diuji hardware. Belum ada klaim boot Windows atau mediasi perangkat yang berhasil.
+- **Status saat ini: fondasi perangkat lunak.** Collector host, validasi profil, differential checking, dan negative controls dapat diuji. Collector read-only sudah dijalankan pada Windows PowerShell 5.1 nyata, non-elevated dan elevated, tanpa switch opt-in (bukti L1, [docs/10](docs/10-windows-runtime-audit-2026-12-14.md)). VMM, UEFI loader, dan mediator adalah kerangka/belum diuji hardware. Belum ada klaim boot Windows atau mediasi perangkat yang berhasil.
 - Pengujian boot dan perangkat memerlukan host Windows/UEFI serta perangkat laboratorium khusus. Tidak boleh mencoba boot loader ini pada komputer produksi.
 
 ## Isi tahap fondasi
