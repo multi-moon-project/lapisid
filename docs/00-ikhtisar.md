@@ -24,16 +24,16 @@ Identitas fisik tetap di bawah; LapisID hanya **lapisan jawaban** di atasnya.
 ```mermaid
 flowchart TB
     APP["Windows dan aplikasi"]
-    subgraph "Lapisan jawaban: LapisID ring -1"
+    subgraph L2["Lapisan jawaban: LapisID ring -1"]
       MED["Mediator - menjawab identitas LOGIS dari profil"]
     end
-    subgraph "Lapisan fisik: TIDAK diubah"
+    subgraph L1["Lapisan fisik: TIDAK diubah"]
       HW["Firmware, SSD, TPM, NIC - identitas & data asli"]
     end
     APP -->|"tanya identitas"| MED
     MED -->|"jawab nilai logis"| APP
     APP -->|"baca atau tulis data"| HW
-    MED -. "baca kemampuan apa adanya" .-> HW
+    MED -.->|"baca kemampuan apa adanya"| HW
 ```
 
 ---
