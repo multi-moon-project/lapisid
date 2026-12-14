@@ -10,6 +10,7 @@ Belum ada deployment aktual atau recovery image dari repository ini. Prosedur di
 4. Siapkan Windows recovery USB vendor-supported dan UEFI-shell/removable boot media bila perlu; label dan simpan terpisah, jangan menyalin secret ke repository.
 5. Patuhi kebijakan Secure Boot dan signing organisasi. Jangan menonaktifkan Secure Boot secara otomatis atau tanpa persetujuan.
 6. Jangan mengubah Clear TPM, NVRAM, EEPROM, endorsement seed atau RAID sebagai recovery otomatis.
+7. Bila mesin lab juga dipakai sebagai mesin kerja, isolasi disk OS utama selama eksperimen boot/loader sehingga hanya disk lab yang terlihat oleh firmware dan Windows. Paling aman dilepas secara fisik; menonaktifkan slotnya di firmware hanya dengan persetujuan tertulis pemilik dan setelannya dicatat. Jangan mengandalkan urutan boot saja.
 
 ## Rollback desain: early loader chain
 

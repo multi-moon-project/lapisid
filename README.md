@@ -18,6 +18,7 @@ LapisID adalah implementasi terukur untuk **abstraksi identitas perangkat** pada
 ## Isi tahap fondasi
 
 - [Ikhtisar](docs/00-ikhtisar.md): penjelasan ramah-pemula dengan diagram — apa yang dilakukan LapisID.
+- [Checkpoint](CHECKPOINT.md): tugas berikutnya (roadmap #3–#5), keputusan yang menunggu pemilik, dan laporan checkpoint terkini; pasangan [PROGRESS.md](PROGRESS.md).
 - [Requirements](docs/01-requirements.md): cakupan, acceptance gates, dan asumsi.
 - [Architecture](docs/02-architecture.md): rancangan aktivasi awal, profile controller, dan batas mediasi.
 - [Identity matrix](docs/03-identity-matrix.md): sumber, representasi, dan status setiap kelompok identitas.
@@ -84,4 +85,4 @@ Unit test tidak memerlukan perangkat dan tidak boleh membaca informasi identitas
 
 ## Build kernel/host component
 
-Direktori `src/` memuat antarmuka C dan kerangka modul untuk pengembangan. Build Windows, UEFI, konfigurasi tool-chain, sign-on/test-signing dan prosedur deployment belum diverifikasi. Cakupan aktual per modul dicatat di [PROGRESS.md](PROGRESS.md).
+Direktori `src/` memuat antarmuka C dan kerangka modul untuk pengembangan. Build Windows, UEFI, konfigurasi tool-chain, sign-on/test-signing dan prosedur deployment belum diverifikasi. Cakupan aktual per modul dicatat di [PROGRESS.md](PROGRESS.md); langkah berikutnya, termasuk toolchain dan signing (#3.9), ada di [CHECKPOINT.md](CHECKPOINT.md).

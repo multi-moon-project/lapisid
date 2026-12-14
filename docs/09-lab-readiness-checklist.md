@@ -2,7 +2,7 @@
 
 Status: **pre-flight, belum ada yang tervalidasi.** Dokumen ini merangkum prasyarat dari [07 — Recovery](07-recovery.md) dan [05 — Storage](05-storage-command-coverage.md) menjadi satu daftar actionable, lalu menjelaskan langkah tooling read-only yang **bisa** dijalankan di host Windows pada tahap fondasi sekarang. Keberadaan dokumen ini tidak membuktikan boot, mediasi, atau rollback apa pun (lihat [01 — Acceptance gates](01-requirements.md) dan [06 — Test plan](06-test-plan.md)).
 
-Pada tahap sekarang, yang dapat dijalankan di Windows hanyalah **observasi read-only** (gate, collector, lalu ringkasan dan digest baseline). Loader UEFI, hypervisor, dan mediator masih skeleton inert; tidak ada yang mem-boot atau mengubah identitas. Jangan menjalankan apa pun dari dokumen ini pada mesin produksi atau mesin utama.
+Pada tahap sekarang, yang dapat dijalankan di Windows hanyalah **observasi read-only** (gate, collector, lalu ringkasan dan digest baseline). Loader UEFI, hypervisor, dan mediator masih skeleton inert; tidak ada yang mem-boot atau mengubah identitas. Jangan menjalankan apa pun dari dokumen ini pada mesin produksi atau mesin yang memuat data penting. Mesin lab boleh juga dipakai sebagai PC kerja bila disk OS utamanya diisolasi selama eksperimen boot/loader (§B).
 
 ## A. Pra-syarat keselamatan (wajib sebelum eksperimen UEFI)
 
@@ -17,7 +17,8 @@ Ini belum diperlukan untuk observasi read-only, tetapi **wajib** sebelum tahap b
 
 ## B. Mesin & disk lab
 
-- [ ] Mesin lab khusus (bukan Mac utama, bukan PC produksi), boleh gagal boot tanpa dampak.
+- [ ] Mesin lab yang boleh gagal boot tanpa dampak: bukan PC produksi dan tidak memuat data penting. Eksperimen boot/loader hanya pada disk lab khusus yang tidak memuat data penting.
+- [ ] Bila mesin lab juga dipakai sebagai mesin kerja, **disk OS utama diisolasi** selama eksperimen boot/loader sehingga hanya disk lab yang terlihat oleh firmware dan Windows. Paling aman dilepas secara fisik; menonaktifkan slotnya di firmware hanya dengan persetujuan tertulis pemilik dan setelannya dicatat. Urutan boot saja tidak cukup ([07](07-recovery.md) §Pra-syarat deployment butir 7).
 - [ ] Disk/namespace **kosong milik lab** untuk slice storage; dipastikan tidak memuat data penting.
 - [ ] Penyimpanan evidence rahasia disiapkan: output collector memuat serial/EK/MAC dan **di-ignore Git** (`lab-output/`), bukan backup. Evidence tidak pernah dibuka di asisten AI atau editor dengan fitur AI (lihat §D).
 
@@ -26,6 +27,7 @@ Ini belum diperlukan untuk observasi read-only, tetapi **wajib** sebelum tahap b
 Status di repo tetap placeholder `lab-unselected`. Sebelum status [05](05-storage-command-coverage.md) boleh pindah dari *template* ke *observed*, catat pada evidence lokal terbatas (jangan commit nilai nyata):
 
 - [ ] Pilih **satu** controller NVMe, namespace kosong lab (vertical slice pertama).
+- [ ] Controller itu tampil di Windows sebagai controller NVMe standar, bukan lewat driver RAID/RST/VMD vendor (jalur RAID *Unsupported*, [05](05-storage-command-coverage.md)). Setelan mode penyimpanan BIOS dicatat di evidence lokal.
 - [ ] PCI segment/bus/device/function, controller hardware ID, **firmware revision**.
 - [ ] Model controller/vendor, attachment, boot path — pastikan **bukan** boot production.
 - [ ] Admin queue mechanics, doorbell, command identifier (CID), korelasi completion queue.

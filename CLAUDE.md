@@ -8,6 +8,7 @@
 1. **`PROJECT_BRIEF.md`** — 10 prinsip wajib (kontrak proyek). Jangan dilanggar.
 2. **`docs/09-lab-readiness-checklist.md`** — apa yang harus kamu lakukan di Windows (pre-flight + langkah read-only).
 3. **`PROGRESS.md`** — status terkini (entri terbaru di atas; cantumkan hasil aktual, bukan klaim).
+   **`CHECKPOINT.md`** — papan tugas berikutnya + laporan checkpoint: apa yang dikerjakan selanjutnya, oleh siapa, dan kapan dianggap selesai. Status tugas diperbarui di sana; hasilnya dicatat di `PROGRESS.md` dengan ID tugas di judul entri.
 4. **`docs/08-audit-2026-12-14.md`** — audit internal fondasi + status perbaikan.
    **`docs/10-windows-runtime-audit-2026-12-14.md`** — audit runtime Windows PowerShell 5.1 (collector, gate, tooling Python): temuan, perbaikan, hasil aktual, dan yang belum diuji.
 5. `README.md` dan `docs/01`–`07` — spesifikasi lengkap.
@@ -36,7 +37,7 @@ Kerangka **riset/lab** untuk abstraksi identitas hardware pada Windows x64 lewat
   - Probe yang kamu tulis hanya boleh mencetak tipe, jumlah, panjang, kode status, atau boolean. **Jangan** mencetak nilai identitas host (serial, UUID, MAC, EK, hostname, PnP ID).
   - Yang boleh dilaporkan: baris status di akhir run collector, serta keluaran `python tools\lapisid_diff.py summary <file>` dan `baseline <file>`. Keduanya tidak memuat nilai.
 - **Fail-closed.** Hal yang tidak dikenal → unsupported/audit-required, bukan passthrough.
-- **Selalu update dokumentasi** bersama setiap perubahan kode/test: entri `PROGRESS.md` (bertanggal, terbaru di atas), file `docs/` terkait, indeks `README.md`, dan README tool yang tersentuh.
+- **Selalu update dokumentasi** bersama setiap perubahan kode/test: entri `PROGRESS.md` (bertanggal, terbaru di atas), file `docs/` terkait, indeks `README.md`, README tool yang tersentuh, serta status tugas di `CHECKPOINT.md` (ID tugas di judul entri PROGRESS; aturan di `CHECKPOINT.md` §6).
 
 ## Lingkungan & cara menjalankan
 
@@ -86,8 +87,11 @@ Detail langkah + pre-flight host (kebijakan logging, `%TEMP%`, lokasi evidence):
 - **#4** pilih **satu** controller NVMe lab + catat command/response **aktual** sebelum menulis mediator (`docs/05`).
 - **#5** loader UEFI bootable + gate boot/reboot/stability (`docs/06`, `docs/07`).
 
+Rincian langkah, pelaksana, dan syarat selesai tiap tahap ada di **`CHECKPOINT.md`** §2. Keputusan yang menunggu pemilik ada di §4.
+
 ## Keselamatan
-- Eksperimen loader/boot **hanya** di mesin lab khusus yang kosong — **jangan** di mesin utama/produksi (`docs/07`).
+- Eksperimen loader/boot **hanya** di mesin lab yang boleh gagal boot (bukan PC produksi, tanpa data penting) dan **hanya** pada disk lab khusus yang tidak memuat data penting. **Jangan** pernah pada disk OS utama (`docs/07`).
+- Mesin lab boleh juga dipakai sebagai PC kerja (keputusan pemilik 2026-12-14). Syaratnya, **disk OS utama diisolasi** selama eksperimen boot/loader: dilepas secara fisik, atau slotnya dinonaktifkan di firmware hanya dengan persetujuan tertulis pemilik. Urutan boot saja tidak cukup (`docs/07` §Pra-syarat deployment butir 7, `docs/09` §B).
 - Collector bersifat **read-only**. Gate `tools/audit-collector-readonly.ps1` memeriksanya secara statik dengan allowlist; ini bukti L0/L1 dan tidak membuktikan perilaku fungsi native/CIM saat runtime. Perlakukan output collector sebagai **data host privat** (lihat aturan evidence di atas).
 
 ## Peta repo

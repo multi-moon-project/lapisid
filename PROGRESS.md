@@ -1,5 +1,39 @@
 # Progress
 
+> Log hasil aktual, entri terbaru di atas. Rencana dan status tugas berikutnya ada di [`CHECKPOINT.md`](CHECKPOINT.md): papan tugas, keputusan yang menunggu pemilik, dan laporan checkpoint terkini. Entri baru menyebut ID tugasnya di judul, misalnya `#3.2` ([aturan](CHECKPOINT.md#6-integrasi-dengan-progressmd)).
+
+## 2026-12-14 — Checkpoint CP-1: rencana tugas berikutnya
+
+Menambah [`CHECKPOINT.md`](CHECKPOINT.md) sebagai pasangan log ini. Isinya:
+- laporan checkpoint CP-1;
+- papan tugas roadmap #3 → #4 → #5, dengan pelaksana dan syarat selesai tiap tugas;
+- garis besar setelah #5;
+- perapihan tanpa hardware (H1–H7);
+- keputusan yang menunggu pemilik (K1–K6);
+- panduan memilih SSD lab.
+
+Mulai sekarang, status tugas diperbarui di CHECKPOINT.md. Hasil aktualnya tetap dicatat di sini, dengan ID tugas di judul entri (CHECKPOINT.md §6).
+
+- **Basis:** `main` @ `ea74b96`. Branch `audit/windows-readonly-ps51` (8 commit) di-push lalu digabung ke `main` lewat merge commit, karena `main` di GitHub sudah memuat 2 commit lain yang lebih awal (`da1c9af`, `5bf518d`: ikhtisar `docs/00`). Satu-satunya konflik ada di file ini, yaitu urutan entri. Konflik itu diselesaikan dengan entri terbaru di atas, tanpa membuang teks.
+- **Pemeriksaan pra-push (hasil aktual):**
+  - gate PASS; suite gate 188 cek / 180 mutan; unit collector 100; unittest 75 OK; self-test PASS; validate PASS; working tree bersih.
+  - Scan tanpa nilai: nilai host dicocokkan dengan semua baris yang ditambahkan di 8 commit serta pesan commit-nya. Nilai yang dicek: nama komputer, serial, PnP ID, CPU ID, MAC, UUID SMBIOS (urutan byte BE dan LE), MachineGuid, dan GUID adapter. Hasilnya 0 kecocokan. Tidak ada key, token, atau path lokal pengguna.
+  - Review independen (2 reviewer + 1 verifier): 0 blocker. Ada 4 catatan info; dua di antaranya menjadi H2 dan H6.
+- **Hasil gabungan:** tree `ea74b96` sama dengan branch audit ditambah tepat 5 perubahan dari 2 commit `main`: docs/00 baru, plus link di README.md, CLAUDE.md, AGENTS.md, dan PROGRESS.md. Tidak ada file kode yang berbeda dari commit yang sudah diuji penuh. Gate, unittest, self-test, dan validate lulus pada hasil gabungan.
+- **Kebijakan mesin lab berubah (keputusan pemilik, 2026-12-14).** PC Windows yang dipakai untuk audit read-only menjadi mesin lab karena tidak memuat data penting, dan tetap dipakai sebagai PC kerja. Rumusan lama "mesin lab khusus yang kosong, jangan di mesin utama" (CLAUDE.md, docs/09) dilonggarkan menjadi tiga syarat:
+  - mesin lab tidak memuat data penting dan bukan PC produksi;
+  - eksperimen boot/loader hanya pada disk lab khusus yang tidak memuat data penting;
+  - disk OS utama diisolasi selama eksperimen, paling aman dengan dilepas secara fisik (docs/07 butir 7).
+- **Dokumen yang disesuaikan bersama checkpoint ini:**
+  - docs/09: kalimat pembuka dan §B mengikuti kebijakan di atas, menggantikan rumusan lama "bukan Mac utama"; ada butir baru tentang isolasi disk OS utama.
+  - docs/09 §C: butir baru agar controller NVMe lab tampil sebagai NVMe standar, bukan lewat RAID/RST/VMD vendor.
+  - docs/07 §Pra-syarat deployment: butir 7, isolasi disk OS utama selama eksperimen.
+  - README.md (indeks), CLAUDE.md (urutan baca, aturan update, keselamatan), dan AGENTS.md (rujukan).
+  - Entri "Fase 1" di bawah: item 1 di "Pekerjaan berikutnya" diberi status, dan daftar itu kini merujuk ke CHECKPOINT.md.
+- **Pengamatan mesin lab:** pengamatan tanpa nilai disampaikan ke pemilik dan tidak dicatat di repo (docs/09 §A).
+- **Verifikasi dokumen:** satu verifier independen memeriksa CHECKPOINT.md dan perubahan terkait. Ada 16 temuan dan semuanya diperbaiki. Contohnya: ID keputusan diganti menjadi K1–K6 agar tidak bentrok dengan ID temuan D1–D15 di docs/10; #4 dikerjakan pada SSD NVMe kedua yang kosong, yaitu controller yang nanti dimediasi, sehingga #5 boleh mendahului #4; dan ada tugas baru 3.12 (image instalasi lab) serta 5.8 (cara menjalankan loader tanpa mengubah boot variable).
+- **Belum dilakukan:** semua tugas #3–#5 dan H1–H7. Tingkat bukti tetap L0/L1: tidak ada yang mem-boot, dan tidak ada mediasi.
+
 ## 2026-12-14 — Run elevated collector v0.2.1 oleh pemilik host
 
 Sesudah perbaikan A-3, pemilik host mengulang kedua run elevated dengan collector v0.2.1 dari Windows PowerShell 5.1 64-bit "Run as Administrator". Di sesi yang sama ia lebih dulu menjalankan gate. Yang dilaporkan hanya baris status dan keluaran `summary`; agen tidak menjalankan run elevated. Rincian: [`docs/10`](docs/10-windows-runtime-audit-2026-12-14.md) §5. Tetap **L0/L1**; tidak ada boot, VMM, atau mediasi.
@@ -286,7 +320,9 @@ Host pengembangan macOS, Python 3.9.6 dan Clang tersedia; PowerShell/Windows/UEF
 
 ### Pekerjaan berikutnya
 
-1. Selesaikan dan uji komponen fondasi serta perbaiki temuan unit test.
+> Status terkini dan rincian tiap tahap ada di [`CHECKPOINT.md`](CHECKPOINT.md) (CP-1, 2026-12-14). Daftar di bawah dipertahankan sebagai rencana asli.
+
+1. Selesaikan dan uji komponen fondasi serta perbaiki temuan unit test. **Status 2026-12-14: dinilai selesai untuk L0/L1 pada checkpoint CP-1** (`CHECKPOINT.md` §1).
 2. Audit collector pada Windows PowerShell 5.1 dan PowerShell 7; review semua query tetap read-only. **Status 2026-12-14: selesai (L0/L1).** Windows PowerShell 5.1 (`docs/10`): non-elevated oleh agen, dua run elevated oleh pemilik host (tanpa opt-in 0 `error`, dan dengan ketiga switch opt-in). PowerShell 7 diaudit dan **sengaja ditolak** (`docs/10` §3.5).
 3. Sediakan host UEFI development, tool-chain/signing, recovery USB, disk laboratorium kosong dan backup terverifikasi.
 4. Pilih satu controller NVMe laboratorium, dokumentasikan revision serta command/response aktual sebelum menulis mediator.
