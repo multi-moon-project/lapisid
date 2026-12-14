@@ -10,11 +10,12 @@
   - Saran kapasitas "256 GB ke atas" terlalu tinggi. Minimum Microsoft adalah 32 GB untuk Windows 10 x64 dan 64 GB untuk Windows 11, jadi 128 GB ke atas sudah cukup.
   - Bagian mode penyimpanan BIOS ditambah dua hal. Pertama, mode baru boleh diubah setelah backup disk utama terbukti bisa di-restore (3.2). Kedua, larangan meng-*initialize* disk, membuat atau menghapus array, dan memformat partisi disk lain.
 - **K4 diperjelas untuk instalasi lab (3.7):**
-  - Windows 10 22H2 mematikan VBS/HVCI secara bawaan, tetapi tanpa ESU tidak lagi mendapat update keamanan sejak 14 Oktober 2025.
+  - Windows 10 22H2 mematikan VBS/HVCI secara bawaan. Dukungannya berakhir 14 Oktober 2025; sesudah itu update keamanan hanya lewat ESU, yang untuk konsumen berlaku sampai 12 Oktober 2027 dan perlu didaftarkan.
   - Windows 11 menyalakan memory integrity, dan karena itu VBS, secara bawaan pada instalasi bersih bila hardware memenuhi syarat.
   - Keputusannya masih menunggu pemilik.
-- **Sumber:** riset web read-only oleh 2 agen. Sumbernya halaman Microsoft (spesifikasi Windows 11, persyaratan hardware minimum Windows 10, pengaktifan HVCI oleh OEM, akhir dukungan Windows 10), panduan RAID vendor, dan tabel dukungan namespace dari komunitas. Klaim yang belum dipastikan sumber resmi ditulis sebagai kemungkinan, misalnya bahwa mengembalikan mode RAID memulihkan boot disk utama.
+- **Sumber:** riset web read-only oleh 2 agen. Sumbernya halaman Microsoft (spesifikasi Windows 11, persyaratan hardware minimum Windows 10, pengaktifan HVCI oleh OEM, akhir dukungan Windows 10, ESU konsumen), dokumentasi vendor tentang mode penyimpanan BIOS, dan tabel dukungan namespace dari komunitas. Klaim yang belum dipastikan sumber resmi ditulis sebagai kemungkinan.
 - **3.4 dipecah:** USB installer Windows, yang juga berisi alat perbaikan Windows, harus dibuat selagi disk utama masih terpasang. Karena itu K4 diputuskan sebelum 3.4. Media boot UEFI shell menjadi tugas baru 3.13 dan baru dibutuhkan sebelum #5.
+- **Review independen sebelum push:** 2 should-fix dan 3 nit, semuanya diperbaiki di entri ini dan di CHECKPOINT.md. Sumber riset kini ditulis generik, supaya tidak menyiratkan setelan BIOS mesin lab. Tanggal ESU diperjelas. Prasyarat #4 tidak bergantung pada 3.13. Baris 3.4 memakai "diisolasi (3.6, K2)" dan menyebut docs/07 butir 4. Satu usulan reviewer tidak dipakai: ESU konsumen tidak berakhir 13 Oktober 2026, karena halaman ESU Microsoft menyebut 12 Oktober 2027.
 - Tetap L0/L1: belum ada yang dipasang atau di-boot.
 
 ## 2026-12-14 — Checkpoint CP-1: rencana tugas berikutnya
