@@ -15,13 +15,12 @@
   3. #5 buat loader UEFI minimal dengan CPUID read-through yang lulus gate boot, reboot, dan stabilitas.
 
   #5 boleh dikerjakan sebelum #4 bila SSD NVMe kedua untuk #4 belum ada (§3, K1). Mediator apa pun baru boleh ditulis setelah #5 lulus.
-- **Bisa dikerjakan sebelum SSD lab tersedia:**
-  - keputusan di §4;
-  - persiapan pemilik (#3.1–#3.4);
+- **Sebelum SSD lab dipasang:** keputusan K2 di §4 (cara melepas disk utama) dan persiapan pemilik #3.1–#3.4. Catat setelan BIOS (#3.3) sebelum mengubah apa pun. Sebelum memasang Windows lab (#3.7), putuskan K4.
+- **Bisa dikerjakan kapan saja:**
   - toolchain (#3.9–#3.10) dan pre-flight host (#3.11);
   - perbaikan `cpuid_policy.c` (#5.5);
   - perapihan H1–H7.
-- **Mesin lab:** PC Windows 10 Pro yang dipakai untuk audit read-only (tanpa data penting), ditambah SSD lab baru. PC ini tetap dipakai sebagai PC kerja, jadi disk OS utamanya diisolasi selama eksperimen boot/loader (3.6, K2). Detail perangkatnya hanya dicatat di catatan lokal, bukan di repo ([docs/09](docs/09-lab-readiness-checklist.md) §A).
+- **Mesin lab:** PC Windows 10 Pro yang dipakai untuk audit read-only (tanpa data penting), ditambah satu SSD NVMe M.2 lab yang sudah dibeli (K1). PC ini tetap dipakai sebagai PC kerja, jadi disk OS utamanya diisolasi selama eksperimen boot/loader (3.6, K2). Detail perangkatnya hanya dicatat di catatan lokal, bukan di repo ([docs/09](docs/09-lab-readiness-checklist.md) §A).
 
 ## 1. Laporan checkpoint CP-1 — 2026-12-14
 
@@ -75,7 +74,7 @@
 
 ### #3 — Setup mesin lab (berikutnya)
 
-Sumber: [docs/09](docs/09-lab-readiness-checklist.md) §A–§B, §D langkah 0; [docs/07](docs/07-recovery.md) §Pra-syarat deployment. Tugas 3.1–3.4 dan 3.9–3.11 bisa dimulai sebelum SSD tersedia.
+Sumber: [docs/09](docs/09-lab-readiness-checklist.md) §A–§B, §D langkah 0; [docs/07](docs/07-recovery.md) §Pra-syarat deployment. Selesaikan 3.1–3.4 sebelum SSD dipasang, terutama 3.3: catat setelan BIOS sebelum mengubah apa pun. Tugas 3.9–3.11 bisa dikerjakan kapan saja.
 
 | ID | Tugas | Pelaksana | Selesai bila | Status |
 |---|---|---|---|---|
@@ -83,9 +82,9 @@ Sumber: [docs/09](docs/09-lab-readiness-checklist.md) §A–§B, §D langkah 0; 
 | 3.2 | Backup Windows/file penting dan kunci recovery BitLocker (terenkripsi, bila ada), disimpan di luar mesin | pemilik | restore sudah **diuji**, bukan hanya dibuat | belum |
 | 3.3 | Catat konfigurasi UEFI/Secure Boot, boot order, mode penyimpanan BIOS (RAID/AHCI/NVMe), vendor CPU (menentukan backend #5.3), dan build Windows | pemilik; agen bisa menyiapkan probe tanpa nilai | catatan lokal sensitif lengkap, tidak masuk repo | belum |
 | 3.4 | Media pemulihan: USB recovery Windows dan media boot UEFI shell, berlabel, disimpan terpisah | pemilik | kedua media terbukti bisa boot di mesin lab | belum |
-| 3.5 | Sediakan SSD lab (panduan §3) | pemilik | SSD terpasang dan terlihat di firmware | belum |
+| 3.5 | Sediakan SSD lab (panduan §3) | pemilik | SSD terpasang dan terlihat di firmware | berjalan: satu SSD NVMe M.2 sudah dibeli (K1), belum dipasang |
 | 3.6 | Isolasi disk OS utama selama eksperimen boot/loader (K2) | pemilik | saat eksperimen, hanya disk lab yang terlihat oleh firmware dan Windows | belum |
-| 3.7 | Pasang Windows x64 bersih di SSD lab; clone repo dan pasang Python; jalankan gate, collector (elevated, oleh pemilik), lalu `summary` | keduanya | baseline fisik instalasi lab ada di evidence lokal; status dilaporkan tanpa nilai | belum |
+| 3.7 | Pasang Windows x64 bersih di SSD lab, dengan versi sesuai K4 dan hanya SSD lab yang terpasang; clone repo dan pasang Python; jalankan gate, collector (elevated, oleh pemilik), lalu `summary` | keduanya | baseline fisik instalasi lab ada di evidence lokal; status dilaporkan tanpa nilai | belum |
 | 3.12 | Buat image/snapshot instalasi Windows lab yang bersih sesudah 3.7, disimpan di luar SSD lab ([docs/06](docs/06-test-plan.md) §Orang, perangkat, dan safety gate) | pemilik | restore image sudah **diuji**; dikerjakan sebelum eksperimen loader pertama | belum |
 | 3.8 | Latih recovery dan rollback [docs/07](docs/07-recovery.md) di mesin lab: boot dari media recovery, pilih Windows Boot Manager asli, pastikan Windows pulih | pemilik | latihan berhasil dan dicatat (status saja) | belum |
 | 3.9 | Pilih toolchain UEFI dan strategi signing/Secure Boot (K3), lalu dokumentasikan di [BUILD.md](BUILD.md) | agen mengusulkan, pemilik memutuskan | BUILD.md memuat toolchain, versi, metadata build reprodusibel, dan keputusan signing | belum |
@@ -164,13 +163,16 @@ Butir bertanda *(saran)* adalah inferensi, bukan aturan repo.
 - **Mode penyimpanan BIOS.** Controller #4 harus tampil di Windows sebagai controller NVMe standar, bukan lewat driver RAID/RST/VMD vendor ([docs/09](docs/09-lab-readiness-checklist.md) §C). Pasang Windows lab dengan mode yang sama sejak awal, supaya tidak perlu dipasang ulang. *(saran)* Bila BIOS sekarang memakai mode RAID untuk NVMe, mengubahnya bisa membuat Windows di disk utama gagal boot. Mengubah mode itu juga termasuk perubahan konfigurasi RAID, yang butuh persetujuan tertulis khusus pemilik ([docs/06](docs/06-test-plan.md) §Orang, perangkat, dan safety gate). Langkah amannya: *(saran, kecuali persetujuan di langkah 2)*
   1. Catat setelan awal (3.3).
   2. Minta dan catat persetujuan tertulis khusus untuk perubahan itu.
-  3. Ubah hanya saat disk utama sudah dilepas (3.6).
+  3. Ubah hanya saat disk utama sudah dilepas (3.6), dan hanya setelah backup disk utama terbukti bisa di-restore (3.2).
   4. Kembalikan setelan itu sebelum memakai disk utama lagi.
+
+  Di utilitas RAID firmware atau vendor, jangan pernah meng-*initialize* disk atau membuat/menghapus array. Di Windows Setup, jangan menghapus atau memformat partisi disk lain. Tindakan seperti itulah yang menghapus data dan metadata RAID, bukan sakelar modenya. Mengembalikan mode kemungkinan besar memulihkan boot disk utama, tetapi sumber resmi tidak memastikannya. Karena itu langkah 3 mensyaratkan backup yang sudah diuji.
 - **DRAM.** Untuk SSD controller #4, utamakan SSD dengan DRAM sendiri. SSD tanpa DRAM biasanya memakai Host Memory Buffer (HMB), yang menambah perintah admin (Set Features) yang harus diaudit sebelum mediator ditulis. *(saran)*
-- **Kapasitas.** Disk OS lab cukup untuk Windows lab, misalnya 256 GB ke atas. SSD controller #4 boleh lebih kecil, karena namespace-nya dibiarkan kosong. Keduanya tidak boleh berisi data penting. *(saran)*
+- **Kapasitas.** Minimum Microsoft adalah 32 GB untuk Windows 10 x64 dan 64 GB untuk [Windows 11](https://www.microsoft.com/en-us/windows/windows-11-specifications), ditambah ruang untuk update, Python, dan repo. Disk OS lab berkapasitas 128 GB ke atas sudah cukup. SSD controller #4 boleh lebih kecil, karena namespace-nya dibiarkan kosong. Keduanya tidak boleh berisi data penting. *(saran, kecuali angka minimum)*
 - **Satu atau dua SSD.** Satu SSD NVMe cukup untuk #3 dan #5, sebagai disk OS lab. #4 butuh SSD NVMe **kedua** yang kosong, karena:
   - controller #4 harus controller yang nanti dimediasi, sebab allowlist mediator terikat pada controller dan revisi firmware yang persis ([docs/05](docs/05-storage-command-coverage.md) §Kontrak mediator);
-  - target mediator butuh namespace **kosong** milik lab ([docs/09](docs/09-lab-readiness-checklist.md) §C), dan disk OS lab tidak memenuhi syarat itu.
+  - target mediator butuh namespace **kosong** milik lab ([docs/09](docs/09-lab-readiness-checklist.md) §C), dan disk OS lab tidak memenuhi syarat itu;
+  - SSD consumer umumnya hanya mendukung satu namespace, jadi satu SSD tidak bisa dibagi menjadi disk OS lab dan target kosong.
 
   #5 tidak bergantung pada #4, jadi bisa dikerjakan lebih dulu sambil menunggu SSD kedua (K1).
 
@@ -178,10 +180,10 @@ Butir bertanda *(saran)* adalah inferensi, bukan aturan repo.
 
 | ID | Keputusan | Pilihan dan saran | Dibutuhkan untuk |
 |---|---|---|---|
-| K1 | Peran SSD baru | Satu SSD sekarang untuk OS lab (#3, #5), lalu SSD NVMe kedua yang kosong sebelum #4. Atau dua SSD sekaligus, bila motherboard punya dua slot M.2 yang bisa dipakai bersamaan saat disk utama dilepas. Saran: dua sekaligus bila slotnya ada, supaya #4 bisa langsung dikerjakan setelah #3. | 3.5, 4.1 |
+| K1 | Peran SSD baru | **Diputuskan pemilik (2026-12-14): satu SSD dulu.** SSD NVMe M.2 yang sudah dibeli menjadi disk OS lab untuk #3 dan #5. SSD NVMe kedua yang kosong dibeli sebelum #4. Pilihan lain yang tidak diambil: dua SSD sekaligus. | 3.5, 4.1 |
 | K2 | Cara mengisolasi disk OS utama | Lepas secara fisik: paling aman, dan untuk M.2 berarti modulnya dicabut. Alternatifnya, menonaktifkan slot di BIOS, hanya dengan persetujuan tertulis dan tercatat. Mengandalkan boot order saja tidak cukup. | 3.6 |
 | K3 | Strategi Secure Boot dan signing untuk loader lab | Kunci sendiri (custom keys), mode test-signing, atau Secure Boot dinonaktifkan sementara dengan persetujuan tertulis. Tidak pernah otomatis ([docs/07](docs/07-recovery.md) butir 5). | 3.9, 5.1 |
-| K4 | VBS pada instalasi lab | Uji #5 dulu tanpa VBS (bawaan instalasi bersih Windows 10), lalu nested VBS sebagai tahap terpisah sebelum ada klaim untuk host ber-VBS. Mematikan VBS pada host yang memakainya bukan alternatif ([docs/02](docs/02-architecture.md)). | 5.6, 5.7 |
+| K4 | Versi Windows dan VBS pada instalasi lab | Rencana tetap: uji #5 dulu tanpa VBS, lalu nested VBS sebagai tahap terpisah sebelum ada klaim untuk host ber-VBS. Pilihan Windows untuk 3.7: **Windows 10 22H2**, yang mematikan VBS/HVCI secara bawaan pada instalasi bersih, tetapi tanpa ESU tidak lagi mendapat update keamanan sejak 14 Oktober 2025; atau **Windows 11**, yang masih didukung, tetapi pada instalasi bersih menyalakan memory integrity (HVCI, dan karena itu VBS) secara bawaan bila hardware memenuhi syarat ([Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/oem-hvci-enablement)). Dengan Windows 11, memory integrity harus dimatikan secara eksplisit dan dicatat untuk tahap pertama #5. Mematikan VBS hanya boleh sebagai konfigurasi tahap pertama di instalasi lab, bukan cara untuk mendukung host ber-VBS ([docs/02](docs/02-architecture.md)). | 3.7, 5.6, 5.7 |
 | K5 | Izin memasang software build di PC Windows audit/lab | LLVM/Clang (3.10) dan toolchain UEFI pilihan 3.9 | 3.9, 3.10 |
 | K6 | Perapihan repo | Branch audit (H3) dan rujukan `../01.md` (H4) | H3, H4 |
 
