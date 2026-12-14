@@ -11,7 +11,7 @@ Run default hanya menulis file evidence `-OutputPath`, beserta foldernya bila be
 
 **Status audit** (2026-12-14, [docs/10](../../docs/10-windows-runtime-audit-2026-12-14.md)):
 - **Sudah:** dijalankan pada Windows PowerShell 5.1 nyata (bukti L1): non-elevated (agen), dan dua run elevated oleh pemilik host — tanpa opt-in (0 `error`) dan dengan ketiga switch opt-in.
-- **Belum diaudit:** PowerShell 7.
+- **Diaudit; sengaja ditolak:** PowerShell 7 (keep rejecting — lihat `docs/10` §3.5).
 
 ## Menjalankan
 
@@ -25,7 +25,7 @@ python tools\lapisid_diff.py summary .\lab-output\baseline.json
 ```
 
 Catatan:
-- **Runtime:** hanya **Windows PowerShell 5.1** (Desktop, proses 64-bit). PowerShell 7 ditolak karena belum diaudit, dan PowerShell 32-bit (SysWOW64) juga ditolak.
+- **Runtime:** hanya **Windows PowerShell 5.1** (Desktop, proses 64-bit). PowerShell 7 ditolak secara sadar (sudah diaudit — `docs/10` §3.5), dan PowerShell 32-bit (SysWOW64) juga ditolak.
 - **Execution policy:** `-ExecutionPolicy RemoteSigned` hanya berlaku untuk proses itu. Kebijakan bawaan Windows (`Restricted`) menolak skrip.
 - **Jangan dot-source atau `&`** di sesi yang sudah terbuka. Collector mem-pin `PSModulePath` untuk prosesnya sendiri.
 - **Di akhir run** tercetak jumlah per status, `collection_complete`, sha256 evidence, dan sha256 sumber collector. **sha256 sumber harus sama dengan digest gate.**

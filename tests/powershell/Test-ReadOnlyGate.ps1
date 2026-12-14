@@ -153,6 +153,7 @@ $mutants = @(
     @{ Id = 'asg-target-errorvariable'; At = 'TOP'; Text = 'NetAdapter\Get-NetAdapter -IncludeHidden -ErrorVariable target'; Expect = 'parameter -ErrorVariable of NetAdapter\\Get-NetAdapter is not on the allowlist' }
     @{ Id = 'asg-target-ref-value'; At = 'TOP'; Text = '$targetRef = [ref]$target<NL>$targetRef.Value = "C:\lapisid-evil.json"'; Expect = "assignment to '\`$targetRef\.Value'" }
     @{ Id = 'asg-target-global-scope'; At = 'TOP'; Text = '$global:target = "C:\lapisid-evil.json"'; Expect = '\$target must be assigned exactly once' }
+    @{ Id = 'drop-engine-guard'; At = 'REPLACE'; Find = '$PSVersionTable.PSEdition -ne "Desktop" -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1'; Text = '$false'; Expect = 'missing its runtime-engine guard' }
     @{ Id = 'asg-target-param'; At = 'BODY'; Text = '$sb3 = { param([string]$target) $target }'; Expect = 'parameter \$target shadows a pinned variable' }
     @{ Id = 'asg-observations-twice'; At = 'TOP'; Text = '$script:observations = [System.Collections.Generic.List[object]]::new()'; Expect = '\$observations must be assigned exactly once' }
     @{ Id = 'asg-sha256-twice'; At = 'TOP'; Text = '$sha256 = [System.Security.Cryptography.SHA256]::Create()'; Expect = '\$sha256 must be assigned exactly once' }
@@ -221,11 +222,11 @@ function Invoke-GateInProcess([string]$Target) {
     }
     [pscustomobject]@{ Code = $code; Output = $out }
 }
-function Invoke-GateProcess([string[]]$GateArgs) {
+function Invoke-GateProcess([string[]]$GateArgs, [string]$Shell = 'powershell.exe') {
     # Windows PowerShell 5.1 turns each stderr line of a native command into an ErrorRecord; under
-    # 'Stop' the first one would end this test, so this function alone uses 'Continue'.
+    # 'Stop' the first one would end this test, so this function alone uses 'Continue' (function-scoped).
     $ErrorActionPreference = 'Continue'
-    $out = & powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $gate @GateArgs 2>&1 | Out-String
+    $out = & $Shell -NoProfile -ExecutionPolicy RemoteSigned -File $gate @GateArgs 2>&1 | Out-String
     [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
 }
 function Test-Check([string]$Id, [bool]$Ok, [string]$Detail) {
@@ -268,6 +269,16 @@ try {
     [IO.File]::WriteAllText($empty, '', $utf8)
     $r = Invoke-GateProcess @('-Path', $empty)
     Test-Check 'exit-2-empty-target' ($r.Code -eq 2 -and $r.Output -match 'vacuous') ("exit {0}; {1}" -f $r.Code, (Get-FirstViolations $r.Output))
+
+    # The gate must refuse to run under PowerShell 7 (its static proof is engine-scoped). Skip if no pwsh.
+    $pwshCmd = Microsoft.PowerShell.Core\Get-Command 'pwsh.exe' -ErrorAction SilentlyContinue
+    $pwshShell = if ($pwshCmd) { $pwshCmd.Source } else { [IO.Path]::Combine($env:ProgramFiles, 'PowerShell', '7', 'pwsh.exe') }
+    if ([IO.File]::Exists($pwshShell)) {
+        $r = Invoke-GateProcess @('-Path', $collector) $pwshShell
+        Test-Check 'refuse-powershell7-gate' ($r.Code -eq 1 -and $r.Output -match 'No verdict') ("exit {0}; {1}" -f $r.Code, (Get-FirstViolations $r.Output))
+    } else {
+        Write-Host 'skip  refuse-powershell7-gate (no pwsh.exe on this host; not counted)'
+    }
 
     # --- negative controls (mutants)
     $ids = @{}

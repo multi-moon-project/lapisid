@@ -1,11 +1,11 @@
-# 10 — Audit runtime Windows PowerShell 5.1 (2026-12-14)
+# 10 — Audit runtime Windows PowerShell 5.1 + PowerShell 7 (2026-12-14)
 
 Status: **bukti L0/L1 saja.** Dokumen ini mencatat audit dan perbaikan tooling read-only (collector, gate, tooling Python, dokumentasi) pada host Windows nyata. Tidak ada boot, VMM, atau mediasi yang dijalankan. Hasilnya tidak membuktikan apa pun tentang LapisID di hardware selain bahwa collector membaca dan mencatat sumber Windows sesuai desain. Lihat [06 — Test plan](06-test-plan.md) §Tingkat bukti.
 
-Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") baru selesai **sebagian**:
+Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") **selesai** untuk tahap read-only (L0/L1):
 
-- **Sudah:** Windows PowerShell 5.1: run non-elevated (oleh agen), dan dua run elevated oleh pemilik host — tanpa opt-in, dan dengan ketiga switch opt-in (§5).
-- **Belum:** PowerShell 7 (lihat §6).
+- **Windows PowerShell 5.1:** run non-elevated (oleh agen), dan dua run elevated oleh pemilik host — tanpa opt-in, dan dengan ketiga switch opt-in (§5).
+- **PowerShell 7:** diaudit (§3.5). Keputusannya **menolak PS7 secara sadar** (keep rejecting): collector dan gate menolaknya dengan pesan eksplisit, dan penolakan itu kini dikunci regression test. Bukan "belum diuji", melainkan "diuji dan sengaja ditolak".
 
 ## 1. Lingkungan
 
@@ -16,7 +16,7 @@ Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") baru
 | Python | 3.14.3, `cryptography` 51.0.1 |
 | Hak akses | **tidak elevated** (bukan Administrator). Run elevated di §5 dijalankan pemilik host lewat UAC. |
 | Execution policy bawaan | `Restricted` |
-| Tidak tersedia | `clang`/`gcc`. PowerShell 7 (`pwsh`) tidak ada saat audit; dipasang pemilik host sesudahnya, tetapi belum diaudit dan tetap ditolak. |
+| Tidak tersedia | `clang`/`gcc`. PowerShell 7 (`pwsh`) tidak ada saat audit awal; dipasang pemilik host sesudahnya (Core 7.6.6), lalu diaudit (§3.5) dan tetap ditolak secara sadar. |
 
 ## 2. Metode
 
@@ -29,6 +29,7 @@ Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") baru
 3. **Perbaikan** dengan desain tunggal yang menggabungkan semua dimensi, lalu regression test.
 4. **Run terkontrol non-elevated** (§5).
 5. **Review akhir** (3 reviewer + 1 verifier adversarial, §3.4). Setelah perbaikannya, semua pemeriksaan dan run terkontrol diulang; angka di §5 adalah hasil versi final.
+6. **Audit PowerShell 7** (§3.5): probe empiris langsung di kedua engine (bebas nilai), lalu workflow 2 auditor + 1 verifier adversarial.
 
 **Aturan privasi selama audit:**
 - Probe hanya mencetak tipe, jumlah, panjang, kode status, dan boolean.
@@ -155,11 +156,47 @@ Sebagai gantinya, aturan gate untuk jalur yang bisa mengubah variabel tanpa assi
 
 Empat mutan regresi ditambahkan untuk jalur yang belum punya mutan: `asg-target-outvariable`, `asg-target-errorvariable`, `asg-target-ref-value`, dan `asg-target-global-scope`.
 
+### 3.5 Audit PowerShell 7
+
+`pwsh` (Core 7.6.6) dipasang pemilik host setelah audit 5.1. Pertanyaannya: haruskah PS 7 didukung, dan apakah penolakannya sekarang benar dan terkunci? Metode: probe empiris langsung di kedua engine (hanya mencetak tipe, versi, jumlah, panjang, boolean — tanpa nilai host), lalu workflow 2 auditor + 1 verifier adversarial. Verifier **mengonfirmasi semua temuan dan tidak membantah satu pun**.
+
+**Perbedaan runtime yang terukur (probe, bebas nilai):**
+
+| Aspek | Windows PowerShell 5.1 | PowerShell 7 |
+|---|---|---|
+| Edisi / versi | Desktop / 5.1.19041.6456 | Core / 7.6.6 |
+| `[Text.Encoding]::Default` | Windows-1252 | utf-8 |
+| `$PSHOME` | `…\WindowsPowerShell\v1.0` | `…\PowerShell\7` |
+| `NetAdapter` di `$PSHOME\Modules` | ada | **tidak ada** |
+| `TrustedPlatformModule` di `$PSHOME\Modules` | ada | **tidak ada** |
+| `CimCmdlets` di `$PSHOME\Modules` | ada | ada |
+
+**Perilaku penolakan (sudah fail-closed, terverifikasi di host):**
+- Gate dijalankan di bawah `pwsh` → **exit 1**, "[ERROR] … No verdict."
+- Collector dijalankan di bawah `pwsh` → **ditolak** di pre-flight, **tidak ada file ditulis**.
+- Operator khusus PS 7 (`&&`, ternary `?:`, `??`) adalah **parse error** di 5.1 → gate exit 3 (fail-closed). Di PS 7 ketiganya ter-parse: `&&`→`PipelineChainAst`, `?:`→`TernaryExpressionAst` (keduanya **di luar** allowlist AST gate), tetapi `??`→`BinaryExpressionAst` yang **ada** di allowlist.
+
+**Temuan:**
+
+| ID | Temuan | Status |
+|---|---|---|
+| F0 | Kedua tool menolak PS 7 dengan bersih **sebelum** query host atau penulisan file apa pun. | Dikonfirmasi; dikunci regresi. |
+| F1 | Pin `PSModulePath` ke `$PSHOME\Modules` membuang path WinPS v1.0, sehingga modul CDXML (`NetAdapter`, `TrustedPlatformModule`) tak ter-resolve di PS 7. Melebarkan path akan memicu WinPS Compatibility shim (objek terdeserialisasi lewat remoting), yang justru mematahkan proteksi module-shadowing. | Blocker bila PS 7 diaktifkan. |
+| F2 | `CimCmdlets` ter-resolve native di PS 7, jadi **sebagian besar collector akan tetap jalan dan query host** — PS 7 **tidak inert**. Penolakan eksplisit itulah yang mencegahnya. | Blocker bila PS 7 diaktifkan. |
+| F3 | `[Text.Encoding]::Default`→utf-8 hanya memengaruhi guard `$addTypeTempUsable` (yang vacuous); decode SMBIOS memakai UTF-8 ketat (`strictUtf8`), tidak terpengaruh. | Info. |
+| F4 | `Add-Type` memakai Roslyn (.NET Core) di PS 7 vs `csc.exe` (C# 5) di 5.1. Gate sudah menolak raw/verbatim string C# 11 (lexer C#), dan teks C# dipin SHA-256. | Minor. |
+| F5 (PS7-04) | Bukti gate bersifat **engine-scoped**: allowlist AST diturunkan di bawah 5.1 dan tidak otomatis sahih di PS 7 (mis. `??` memetakan ke `BinaryExpressionAst` yang ada di allowlist). Karena itu gate **wajib** dijalankan di 5.1. | Didokumentasikan sebagai batas (§6). |
+| PS7-05 | Gate **tidak** mengunci guard runtime-engine milik collector: mutan yang menghapus guard `$PSVersionTable` (Desktop/5.1) tetap lolos gate, padahal PASS read-only hanya sah untuk engine yang mem-parse. | **Diperbaiki.** Gate kini mewajibkan guard itu ada verbatim; mutan `drop-engine-guard` dan cek `refuse-powershell7-gate`/`refuse-powershell7` menguncinya. |
+
+Item yang disur-faksikan verifier sebagai "mungkin terlewat", lalu diperiksa: cek byte non-ASCII di gate sudah mendahului divergensi decode 5.1-vs-7; `CreateDirectory` adalah mutasi filesystem pertama (sesudah `throw`); delta `ConvertTo-Json` antar-edisi akan mengubah bentuk evidence bila PS 7 diaktifkan; `Set-StrictMode -Version Latest` jalan sebelum cek edisi (tidak berdampak, karena guard tetap menolak).
+
+**Keputusan: tetap menolak PowerShell 7.** Mengaktifkannya menuntut, minimal: (a) strategi `PSModulePath` untuk modul CDXML yang tidak ada di path PS 7 tanpa memicu compat shim (F1/F2), (b) review ulang C# tertanam di bawah Roslyn (F4), dan (c) validasi ulang allowlist AST gate di bawah PS 7 (F5). Sampai itu dikerjakan, kedua tool menolak PS 7 sesuai desain, kini dikunci regression test (bukan sekadar spesifikasi).
+
 ## 4. Perubahan
 
 ### 4.1 Collector `Collect-LapisIdBaseline.ps1` v0.2.0
 
-- **Runtime:** hanya Windows PowerShell 5.1 Desktop x64. PowerShell 7 ditolak dengan pesan eksplisit, karena belum diaudit.
+- **Runtime:** hanya Windows PowerShell 5.1 Desktop x64. PowerShell 7 ditolak dengan pesan eksplisit (diaudit; ditolak secara sadar — §3.5).
 - **Pre-flight**, berurutan:
   1. ConstrainedLanguage ditolak.
   2. `PSModulePath` dipin.
@@ -191,6 +228,7 @@ Gate tetap **statis**: mem-parse collector dengan AST PowerShell dan tidak perna
 - receiver untuk `GetString`, `GetBytes`, dan `ComputeHash`;
 - target assignment;
 - pin `PSModulePath`: tepat satu, top-level, sebelum perintah pertama;
+- guard runtime-engine collector (penolakan `$PSVersionTable` Desktop/5.1) wajib ada **verbatim** — tanpa itu, PASS read-only tidak sah karena hanya berlaku untuk engine yang mem-parse (PS7-05);
 - jenis statement/ekspresi: hanya 41 tipe node AST yang dipakai collector;
 - tidak ada pipeline yang meneruskan input ke perintah;
 - DLL, `extern`, dan identifier C# tertanam (lexer C#, pasangan DllImport/extern, 80 identifier);
@@ -200,13 +238,13 @@ Selain itu = pelanggaran (exit 2). Error parse = exit 3. Runtime tidak didukung 
 
 ### 4.3 Test baru dan tooling Python
 
-- `tests/powershell/Test-ReadOnlyGate.ps1`: suite mutasi. Collector asli harus PASS, dan setiap mutan harus ditolak dengan alasan yang ditargetkan. Total **160 cek**: 153 mutan, 3 varian positif, perintah default terdokumentasi, dan 3 cek exit code.
-- `tests/powershell/Test-CollectorUnits.ps1`: **95 cek** tanpa query host:
+- `tests/powershell/Test-ReadOnlyGate.ps1`: suite mutasi. Collector asli harus PASS, dan setiap mutan harus ditolak dengan alasan yang ditargetkan. Total **162 cek**: 154 mutan (termasuk `drop-engine-guard` untuk PS7-05), 3 varian positif, perintah default terdokumentasi, dan 4 cek exit code/runtime (termasuk `refuse-powershell7-gate`: gate di bawah `pwsh` → exit 1; di-skip bila `pwsh` tidak ada).
+- `tests/powershell/Test-CollectorUnits.ps1`: **96 cek** tanpa query host:
   - helper collector;
   - 31 kasus parser SMBIOS sintetis;
   - kompilasi kedua blok C# (namespace diganti);
   - 9 kasus `TpmPublic.CheckRsaPublic` sintetis (Export tidak pernah dipanggil);
-  - 8 penolakan pre-flight lewat proses anak di repo sintetis sementara, termasuk proses PowerShell 32-bit, ditambah 1 penolakan ConstrainedLanguage lewat runspace.
+  - 9 penolakan pre-flight lewat proses anak di repo sintetis sementara, termasuk proses PowerShell 32-bit dan PowerShell 7 (`refuse-powershell7`), ditambah 1 penolakan ConstrainedLanguage lewat runspace. Kasus 32-bit dan PS 7 di-skip bila SysWOW64/`pwsh` tidak ada; pada host §1 keduanya jalan.
 - Python (tetap kompatibel 3.9):
   - reader JSON bersama: tolak kunci duplikat dan UTF-16/32;
   - validasi status dan nilai kosong;
@@ -225,9 +263,9 @@ Selain itu = pelanggaran (exit 2). Error parse = exit 3. Runtime tidak didukung 
 | Pemeriksaan | Hasil |
 |---|---|
 | Gate, perintah terdokumentasi tanpa `-Path` | **PASS**, exit 0. Ringkasan: 125 perintah, 91 pemanggilan member, 2 blok C#. sha256(LF) collector `b90c2fa1bd22e1588230f63fcf910527162ecedc9e1456061de7594a06833281`. |
-| `Test-ReadOnlyGate.ps1` | **PASS** 160 cek; 153 mutan ditolak dengan alasan yang ditargetkan. |
+| `Test-ReadOnlyGate.ps1` | **PASS** 162 cek; 154 mutan ditolak dengan alasan yang ditargetkan (termasuk `drop-engine-guard`), plus `refuse-powershell7-gate` (gate di bawah `pwsh` → exit 1). |
 | 116 sampel negatif lama (parse-only, tidak pernah dieksekusi) | Semua ditolak, baik oleh gate sebelum review akhir maupun gate final: exit 2 = 110, exit 3 = 6 pada kedua run. Sampel ditulis untuk desain lama, jadi sebagian ditolak karena alasan insidental. |
-| `Test-CollectorUnits.ps1` | **PASS** 95 cek. |
+| `Test-CollectorUnits.ps1` | **PASS** 96 cek (termasuk `refuse-powershell7`: collector di bawah `pwsh` → exit 1, tanpa file ditulis). |
 | `lapisid_profiles.py validate` | **PASS** |
 | `python -m unittest discover -s tests/unit` | **75 OK**; juga OK di bawah `-W error -X dev`. |
 | `lapisid_diff.py self-test` | **PASS_NEGATIVE_CONTROLS**, 11 kontrol. |
@@ -286,9 +324,9 @@ Nilai digest evidence sengaja tidak dicantumkan. File evidence tetap privat di `
 
 ## 6. Batas dan yang belum diuji
 
-- **PowerShell 7 belum diuji** (`pwsh` tidak terpasang). Collector dan gate menolak runtime selain Windows PowerShell 5.1 Desktop sampai audit PS 7 dilakukan. Aturan C# khusus PS 7 di gate berdasarkan spesifikasi, bukan uji.
+- **PowerShell 7 diaudit (§3.5); ditolak secara sadar (keep rejecting).** Collector dan gate menolak runtime selain Windows PowerShell 5.1 Desktop, kini dikunci regression test (`refuse-powershell7`, `refuse-powershell7-gate`, `drop-engine-guard`). Penolakan ini bukan kelalaian: di bawah PS 7 `CimCmdlets` ter-resolve native sehingga collector **tidak** inert (F2), dan bukti allowlist gate bersifat engine-scoped (F5). Mengaktifkan PS 7 menuntut strategi `PSModulePath` untuk modul CDXML, review ulang C# di bawah Roslyn, dan validasi ulang allowlist AST di bawah PS 7 — belum dikerjakan. Asumsi read-only P/Invoke dan perilaku `GetSystemFirmwareTable`/`NCrypt*` di PS 7 juga belum diuji runtime (tool menolaknya sebelum sampai ke sana).
 - **Ketiga switch opt-in sudah dijalankan sekali** oleh pemilik host, elevated (§5): `raw.smbios.rsmb_crosscheck` dan `tpm.ek.rsa_public` → `observed`; `tpm.cert.metadata` → `unavailable` (host ini tanpa sertifikat EK, jadi jalur proyeksi field sertifikat belum teruji dengan data nyata). Blok C#-nya kini sudah berjalan sekali di hardware nyata selain diuji kompilasi; asumsi read-only P/Invoke tetap review manual. Agen tidak menjalankan run elevated.
-- **Aturan struktural baru di gate belum diserang secara independen.** Aturan itu adalah allowlist tipe node, larangan pipeline, dan pin SHA-256 C#. Putaran serangan kedua tidak berjalan (§3.4), jadi cakupannya saat ini adalah 153 mutan, korpus 116 sampel lama, dan pembacaan kode.
+- **Aturan struktural baru di gate belum diserang secara independen.** Aturan itu adalah allowlist tipe node, larangan pipeline, dan pin SHA-256 C#. Putaran serangan kedua tidak berjalan (§3.4), jadi cakupannya saat ini adalah 154 mutan, korpus 116 sampel lama, dan pembacaan kode.
 - **Gate adalah bukti statis.** Gate tidak membuktikan perilaku fungsi native atau provider CIM saat runtime; asumsi read-only P/Invoke (`GetSystemFirmwareTable`, `NCrypt*`) tetap review manual.
 - **Pengaman jaringan terbatas.** Penolakan UNC/drive jaringan tidak mendeteksi junction/symlink lokal yang menunjuk ke share.
 - **Tanpa timeout:** `Get-NetAdapter` (tidak punya parameter timeout).

@@ -671,6 +671,15 @@ if ($cmds.Count -eq 0 -and $members.Count -eq 0 -and $allAssignments.Count -eq 0
 $norm = [IO.File]::ReadAllText($full) -replace "`r`n", "`n"
 $sha = [System.Security.Cryptography.SHA256]::Create()
 $hash = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($norm))).Replace('-', '').ToLowerInvariant()
+# Required-presence pin: the collector must keep its own runtime-engine guard. This gate's
+# read-only proof is only valid for the engine that parsed the file (Windows PowerShell 5.1);
+# the same allowlisted AST can mean something else under PowerShell 7 (.NET Core runtime
+# deltas). If the collector dropped this refusal, a PASS here could be carried to a file then
+# run under PS7. See docs/10 (PS7 audit, PS7-05).
+$requiredEngineGuard = '$PSVersionTable.PSEdition -ne "Desktop" -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1'
+if (-not $norm.Contains($requiredEngineGuard)) {
+    Add-Violation $null 'collector is missing its runtime-engine guard (the $PSVersionTable Desktop/5.1 refusal); a read-only PASS is only valid for the parsing engine, so this guard must be present verbatim'
+}
 # Show the target relative to the repo root so pasted evidence carries no local profile path.
 $shown = $full
 if ($PSScriptRoot) {
@@ -692,5 +701,5 @@ if ($violations.Count) {
     exit 2
 }
 Microsoft.PowerShell.Utility\Write-Host ""
-Microsoft.PowerShell.Utility\Write-Host "[PASS] every statement kind, command, CIM query, member, type, assignment and embedded C# block is on the reviewed allowlist; nothing is piped (static scope)."
+Microsoft.PowerShell.Utility\Write-Host "[PASS] every statement kind, command, CIM query, member, type, assignment and embedded C# block is on the reviewed allowlist; nothing is piped; the collector keeps its runtime-engine guard (static scope)."
 exit 0

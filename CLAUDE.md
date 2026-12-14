@@ -54,7 +54,7 @@ sh tools/compile-check.sh        # syntax-check C saja; TIDAK menghasilkan binar
 
 ### Host lab Windows — yang bisa kamu jalankan SEKARANG (read-only saja)
 Prasyarat:
-- **Windows PowerShell 5.1** bawaan (`powershell.exe`, edisi Desktop, x64). PowerShell 7 **belum diaudit**, dan gate maupun collector menolaknya.
+- **Windows PowerShell 5.1** bawaan (`powershell.exe`, edisi Desktop, x64). PowerShell 7 sudah **diaudit dan sengaja ditolak** (keep rejecting — `docs/10` §3.5); gate maupun collector menolaknya.
 - Python 3; di Windows perintahnya `python`, bukan `python3`.
 - Execution policy bawaan Windows adalah `Restricted`, jadi selalu pakai `-ExecutionPolicy RemoteSigned`. Opsi ini hanya berlaku untuk proses itu.
 ```powershell

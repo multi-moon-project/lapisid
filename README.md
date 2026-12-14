@@ -57,7 +57,7 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File tests\powershell\Test-
 ```
 
 - **`tools/audit-collector-readonly.ps1`** adalah gate statis berbasis allowlist yang memastikan collector tetap read-only. Gate mem-parse collector, tidak menjalankannya. Kode exit: 0 = PASS, 2 = pelanggaran, 3 = error parse, 1 = runtime tidak didukung atau target tidak ditemukan (tanpa verdict).
-- **Runtime:** gate dan collector hanya mendukung Windows PowerShell 5.1 Desktop; PowerShell 7 belum diaudit. `-ExecutionPolicy RemoteSigned` hanya berlaku untuk proses itu, karena kebijakan bawaan Windows (`Restricted`) menolak skrip.
+- **Runtime:** gate dan collector hanya mendukung Windows PowerShell 5.1 Desktop; PowerShell 7 sudah diaudit dan sengaja ditolak (`docs/10` §3.5). `-ExecutionPolicy RemoteSigned` hanya berlaku untuk proses itu, karena kebijakan bawaan Windows (`Restricted`) menolak skrip.
 - **`tests/powershell/`** berisi dua regression suite: suite mutasi untuk gate, dan unit test collector (tanpa query host).
 - **`test-native.sh` dan `compile-check.sh`** butuh Clang dan `sh` POSIX, dan belum dijalankan di Windows.
 

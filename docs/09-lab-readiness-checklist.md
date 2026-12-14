@@ -39,7 +39,7 @@ Catatan: allowlist mediator adalah **controller + firmware persis**, bukan sekad
 
 Semua langkah di bawah read-only dan tidak menyentuh boot chain.
 
-**Runtime yang didukung:** hanya **Windows PowerShell 5.1** bawaan Windows (`powershell.exe`, edisi Desktop, x64). PowerShell 7 belum diaudit, dan collector maupun gate menolaknya. Hasil audit runtime: [10 — Audit runtime Windows](10-windows-runtime-audit-2026-12-14.md).
+**Runtime yang didukung:** hanya **Windows PowerShell 5.1** bawaan Windows (`powershell.exe`, edisi Desktop, x64). PowerShell 7 sudah diaudit dan sengaja ditolak ([10](10-windows-runtime-audit-2026-12-14.md) §3.5); collector maupun gate menolaknya. Hasil audit runtime: [10 — Audit runtime Windows](10-windows-runtime-audit-2026-12-14.md).
 
 **Cara menjalankan:**
 - Jalankan dari root repo, selalu lewat **proses `powershell.exe` baru** seperti pada perintah di bawah.
@@ -138,4 +138,4 @@ Tingkat bukti ([06](06-test-plan.md) §Tingkat bukti):
 
 Boot normal dan recovery sama-sama harus diverifikasi di lab sebelum mengklaim deployment/boot/rollback.
 
-Audit runtime collector sudah dilakukan untuk Windows PowerShell 5.1 non-elevated tanpa switch opt-in ([10](10-windows-runtime-audit-2026-12-14.md)), ditambah dua run elevated oleh pemilik host (tanpa opt-in dan dengan ketiga switch opt-in). PowerShell 7 **belum diaudit** dan tetap disyaratkan sebelum baseline produksi. Gate statis `audit-collector-readonly.ps1` tidak menggantikan audit runtime.
+Audit runtime collector sudah dilakukan untuk Windows PowerShell 5.1 non-elevated tanpa switch opt-in ([10](10-windows-runtime-audit-2026-12-14.md)), ditambah dua run elevated oleh pemilik host (tanpa opt-in dan dengan ketiga switch opt-in). PowerShell 7 sudah **diaudit dan sengaja ditolak** ([10](10-windows-runtime-audit-2026-12-14.md) §3.5), jadi baseline produksi tetap di Windows PowerShell 5.1. Gate statis `audit-collector-readonly.ps1` tidak menggantikan audit runtime.

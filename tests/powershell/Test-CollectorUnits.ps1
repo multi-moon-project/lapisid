@@ -350,13 +350,25 @@ if ([IO.File]::Exists($wow64Shell)) {
 } else {
     Write-Host 'skip  refuse-32-bit-process (no SysWOW64 powershell.exe on this host; not counted)'
 }
+# PowerShell 7 (Core) is not audited; the collector must refuse it too. Hosts without pwsh skip.
+$pwshCmd = Microsoft.PowerShell.Core\Get-Command 'pwsh.exe' -ErrorAction SilentlyContinue
+$pwshShell = if ($pwshCmd) { $pwshCmd.Source } else { [IO.Path]::Combine($env:ProgramFiles, 'PowerShell', '7', 'pwsh.exe') }
+if ([IO.File]::Exists($pwshShell)) {
+    $refusals += @{ Id = 'refuse-powershell7'; Args = @('-OutputPath', $repoExisting); Shell = $pwshShell; Expect = 'PowerShell 7 is not audited yet' }
+} else {
+    Write-Host 'skip  refuse-powershell7 (no pwsh.exe on this host; not counted)'
+}
 try {
     foreach ($case in $refusals) {
         $before = Get-FileList
         $r = if ($case.ContainsKey('Shell')) { Invoke-Refusal $case.Args $case.Shell } else { Invoke-Refusal $case.Args }
         $after = Get-FileList
         $unchanged = ([IO.File]::ReadAllText($repoExisting) -ceq $marker) -and ([IO.File]::ReadAllText($labExisting) -ceq $marker)
-        $ok = ($r.Code -eq 1) -and ($r.Output -match [regex]::Escape($case.Expect)) -and ($r.Output -match 'No data was collected') -and ($before -eq $after) -and $unchanged
+        # PowerShell 7 renders a script throw in ConciseView: a '|' gutter with the message wrapped
+        # across lines, which splits phrases such as 'No data was collected'. Rejoin gutter lines and
+        # collapse whitespace so the refusal text is matched the same way under 5.1 and 7.
+        $flat = (($r.Output -replace "`r?`n[ \t]*\|[ \t]?", ' ') -replace '\s+', ' ')
+        $ok = ($r.Code -eq 1) -and ($flat -match [regex]::Escape($case.Expect)) -and ($flat -match 'No data was collected') -and ($before -eq $after) -and $unchanged
         $firstLine = (@($r.Output -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1)
         Test-Check $case.Id $ok ("exit {0}; files unchanged {1}; markers unchanged {2}; output: {3}" -f $r.Code, ($before -eq $after), $unchanged, $firstLine)
     }

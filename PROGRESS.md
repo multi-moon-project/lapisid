@@ -1,5 +1,15 @@
 # Progress
 
+## 2026-12-14 — Audit PowerShell 7: diaudit, ditolak secara sadar (keep rejecting)
+
+`pwsh` (Core 7.6.6) dipasang pemilik host setelah audit 5.1, lalu **diaudit**: probe empiris langsung di kedua engine (bebas nilai) + workflow 2 auditor + 1 verifier adversarial. Verifier mengonfirmasi semua temuan, membantah nol. **Keputusan: tetap menolak PS 7** (bukan "belum diuji"). Rincian: [`docs/10`](docs/10-windows-runtime-audit-2026-12-14.md) §3.5. Tetap **L0/L1**; tidak ada boot, VMM, atau mediasi.
+
+- **Kenapa ditolak, bukan didukung:** di PS 7 `CimCmdlets` ter-resolve native, jadi collector **tidak** inert dan akan query host (F2); modul CDXML `NetAdapter`/`TrustedPlatformModule` tidak ada di `$PSHOME\Modules` PS 7, dan melebarkan `PSModulePath` memicu WinPS Compatibility shim yang mematahkan proteksi module-shadowing (F1); bukti allowlist gate bersifat engine-scoped — `??` memetakan ke `BinaryExpressionAst` yang ada di allowlist bila diparse PS 7 (F5), jadi gate wajib jalan di 5.1.
+- **Terverifikasi di host (bebas nilai):** gate di bawah `pwsh` → exit 1 "No verdict"; collector di bawah `pwsh` → ditolak pre-flight, **tidak ada file ditulis**.
+- **Celah yang ditutup (PS7-05):** gate dulu tidak mengunci guard runtime-engine collector, jadi mutan yang menghapusnya tetap PASS. Gate kini mewajibkan guard `$PSVersionTable` (Desktop/5.1) ada **verbatim**.
+- **Dikunci regresi:** mutan `drop-engine-guard`, plus cek `refuse-powershell7-gate` (gate) dan `refuse-powershell7` (collector), keduanya di-skip bila `pwsh` tidak ada. Gate suite kini **162 cek / 154 mutan**; unit collector **96 cek**. Semua pemeriksaan hijau.
+- Mengaktifkan PS 7 nanti butuh: strategi `PSModulePath` untuk modul CDXML tanpa compat shim, review ulang C# tertanam di bawah Roslyn, dan validasi ulang allowlist AST gate di bawah PS 7.
+
 ## 2026-12-14 — Catatan desain: runtime stack sasaran + driver ring 0 (verifier)
 
 Atas permintaan pemilik, [`docs/02`](docs/02-architecture.md) ditambah bagian "Runtime stack sasaran (ring layering)": LapisID ring -1 memediasi command hardware mentah; Hyper-V/VBS berjalan **nested** di atasnya (syarat keras untuk host ber-VBS, dan bukan "mengganti arsitektur"); driver pendamping ring 0 dibatasi sebagai **verifier konsistensi yang fail-closed** — tidak menulis ulang atau meng-hook WMI/registry, karena itu melanggar batas keras anti-stealth / no-hook / satu sumber logis. Desain saja; diblokir hardware; tidak ada yang berjalan.
@@ -17,7 +27,7 @@ Pemilik host menjalankan collector v0.2.0 dari Windows PowerShell 5.1 64-bit "Ru
 
 Run kedua pemilik host menambah ketiga switch opt-in (elevated): 74 observasi — **observed 51, unavailable 14, unsupported 9, error 0, absent 0**. Tepat tiga jalur opt-in berpindah dari `unsupported`: `raw.smbios.rsmb_crosscheck` dan `tpm.ek.rsa_public` → `observed` (kedua blok C# berjalan di hardware nyata); `tpm.cert.metadata` → `unavailable` (host tanpa sertifikat EK). Rincian: [`docs/10`](docs/10-windows-runtime-audit-2026-12-14.md) §5.
 
-Masih belum: PowerShell 7. `pwsh` kini terpasang di host, tetapi collector dan gate sengaja menolaknya sampai audit PS7 dilakukan.
+PowerShell 7 kini sudah **diaudit dan sengaja ditolak** (keep rejecting) — lihat entri teratas (2026-12-14) dan [`docs/10`](docs/10-windows-runtime-audit-2026-12-14.md) §3.5.
 
 ## 2026-12-14 — Audit runtime Windows PowerShell 5.1: collector, gate, tooling Python
 
@@ -81,9 +91,9 @@ Roadmap #2 dikerjakan pada host Windows 10 x64 nyata, non-elevated: Windows Powe
 | Pemeriksaan | Hasil |
 |---|---|
 | Gate, perintah terdokumentasi | **PASS**: 125 perintah, 91 pemanggilan member, 2 blok C#; sha256(LF) collector `b90c2fa1…` |
-| `tests/powershell/Test-ReadOnlyGate.ps1` (baru) | **PASS 160 cek**: 153 mutan ditolak dengan alasan yang ditargetkan |
+| `tests/powershell/Test-ReadOnlyGate.ps1` (baru) | **PASS 162 cek**: 154 mutan ditolak dengan alasan yang ditargetkan (termasuk `drop-engine-guard` + `refuse-powershell7-gate` dari audit PS 7) |
 | 116 sampel negatif sintetis parse-only | semua ditolak (exit 2 = 110, exit 3 = 6) |
-| `tests/powershell/Test-CollectorUnits.ps1` (baru) | **PASS 95 cek**, tanpa query host |
+| `tests/powershell/Test-CollectorUnits.ps1` (baru) | **PASS 96 cek**, tanpa query host |
 | `validate` | PASS |
 | unittest | **75 OK** (sebelumnya 30), juga di bawah `-W error -X dev` |
 | `self-test` | **11 kontrol** (sebelumnya 10) |
@@ -99,8 +109,8 @@ Roadmap #2 dikerjakan pada host Windows 10 x64 nyata, non-elevated: Windows Powe
 - Evidence tetap privat di `lab-output/` dan tidak pernah dibuka ke konteks AI.
 
 **Belum diuji (tidak diklaim):**
-- **PowerShell 7:** `pwsh` tidak terpasang; collector dan gate menolaknya.
-- **Run elevated** dan **ketiga switch opt-in:** untuk dijalankan pemilik host.
+- **PowerShell 7:** kemudian diaudit dan **sengaja ditolak** (lihat entri teratas, `docs/10` §3.5); collector dan gate menolaknya.
+- **Run elevated** dan **ketiga switch opt-in:** kemudian dijalankan pemilik host (lihat entri di atas).
 - **`test-native.sh`/`compile-check.sh` di Windows:** tanpa Clang; kode C tidak berubah.
 - **`compare`/`persistence`:** path collector belum dipetakan ke binding profil, dan memang belum boleh dijalankan sebelum ada mediasi.
 - **Aturan struktural baru di gate** (allowlist tipe node, larangan pipeline, pin SHA-256 C#) belum diserang secara independen; lihat `docs/10` §3.4.
@@ -194,7 +204,7 @@ Host pengembangan macOS, Python 3.9.6 dan Clang tersedia; PowerShell/Windows/UEF
 ### Pekerjaan berikutnya
 
 1. Selesaikan dan uji komponen fondasi serta perbaiki temuan unit test.
-2. Audit collector pada Windows PowerShell 5.1 dan PowerShell 7; review semua query tetap read-only. **Status 2026-12-14:** Windows PowerShell 5.1 selesai (`docs/10`): non-elevated oleh agen, dua run elevated oleh pemilik host (tanpa opt-in 0 `error`, dan dengan ketiga switch opt-in). PowerShell 7 belum.
+2. Audit collector pada Windows PowerShell 5.1 dan PowerShell 7; review semua query tetap read-only. **Status 2026-12-14: selesai (L0/L1).** Windows PowerShell 5.1 (`docs/10`): non-elevated oleh agen, dua run elevated oleh pemilik host (tanpa opt-in 0 `error`, dan dengan ketiga switch opt-in). PowerShell 7 diaudit dan **sengaja ditolak** (`docs/10` §3.5).
 3. Sediakan host UEFI development, tool-chain/signing, recovery USB, disk laboratorium kosong dan backup terverifikasi.
 4. Pilih satu controller NVMe laboratorium, dokumentasikan revision serta command/response aktual sebelum menulis mediator.
 5. Implementasikan UEFI loader minimal dengan CPUID read-through; boot/reboot/stability gate wajib lulus sebelum mediator.
