@@ -1,5 +1,21 @@
 # Progress
 
+## 2026-12-14 — Run elevated collector v0.2.1 oleh pemilik host
+
+Sesudah perbaikan A-3, pemilik host mengulang kedua run elevated dengan collector v0.2.1 dari Windows PowerShell 5.1 64-bit "Run as Administrator". Di sesi yang sama ia lebih dulu menjalankan gate. Yang dilaporkan hanya baris status dan keluaran `summary`; agen tidak menjalankan run elevated. Rincian: [`docs/10`](docs/10-windows-runtime-audit-2026-12-14.md) §5. Tetap **L0/L1**; tidak ada boot, VMM, atau mediasi.
+
+| Pemeriksaan | Hasil |
+|---|---|
+| Gate (pemilik host) | **PASS**, sha256(LF) `25453797…`; 125 perintah, 91 pemanggilan member, 2 blok C# |
+| Elevated tanpa opt-in (`baseline.v021.elevated.json`) | 74 observasi: observed 49, unavailable 13, unsupported 12, error 0, absent 0; `collection_complete=true`; sha256 sumber sama dengan digest gate |
+| Elevated + ketiga switch opt-in (`baseline.v021.optin.json`) | 74 observasi: observed 51, unavailable 14, unsupported 9, error 0, absent 0; `collection_complete=true`; sha256 sumber sama dengan digest gate. `rsmb_crosscheck` dan `tpm.ek.rsa_public` `observed`; `tpm.cert.metadata` `unavailable` |
+| `summary` (pemilik host) / `baseline` (agen) | PASS / exit 0 "syntax-valid; scope and hardware success not evaluated", pada kedua file |
+| Dibandingkan dengan run v0.2.0 yang setara (lewat keluaran `summary`, tanpa nilai) | pada kedua pasangan, 74 pasangan status/path **identik** dan note per path sama (selisih 0) |
+
+Jadi perbaikan A-3 tidak mengubah hasil koleksi di host ini, sesuai harapan. Ketiga run v0.2.1 (non-elevated oleh agen, dua elevated oleh pemilik host) kini sudah ada. `case_id` dan digest evidence sengaja tidak dicantumkan.
+
+Sekalian dikoreksi di `docs/10` §5: tertulis "ketiga blok C# opt-in", padahal hanya ada **dua** blok C# (`FirmwareTable`, `TpmPublic`); switch ketiga memakai cmdlet.
+
 ## 2026-12-14 — Collector v0.2.1: perbaikan A-3 + `#Requires`
 
 Pemilik host memilih memperbaiki A-3 daripada membiarkannya sebagai batas yang diketahui. Perbaikan itu pasti mengubah digest collector, jadi perubahan collector yang sudah direncanakan digabung dalam satu revisi: **v0.2.0 `b90c2fa1…` → v0.2.1 `25453797…`**. Jalur koleksi tidak berubah. Rincian ada di [`docs/10`](docs/10-windows-runtime-audit-2026-12-14.md) §3.5, bagian "Perbaikan A-3". Tetap **L0/L1**; tidak ada boot, VMM, atau mediasi.
@@ -21,7 +37,7 @@ Pemilik host memilih memperbaiki A-3 daripada membiarkannya sebagai batas yang d
     - `refuse-powershell7-engine-guard` menguji lapis kedua pada salinan tanpa `#Requires`;
     - 3 varian ConstrainedLanguage baru: `-ErrorAction SilentlyContinue`, `-ErrorAction Ignore`, dan preferensi warisan. Menurut probe, ketiganya gagal pada v0.2.0, jadi ketiganya *load-bearing*.
 - **Belum diuji:** engine di bawah 5.1. Engine PowerShell 2.0 tidak bisa berjalan di host ini karena .NET 2.0/3.5 tidak terpasang.
-- **Belum dilakukan:** pemilik host mengulang kedua run elevated (tanpa opt-in, dan dengan ketiga switch opt-in) memakai v0.2.1.
+- **Belum dilakukan:** pemilik host mengulang kedua run elevated (tanpa opt-in, dan dengan ketiga switch opt-in) memakai v0.2.1. *(Dilakukan kemudian; hasilnya identik per status/path. Lihat entri di atas.)*
 
 **Verifikasi (Windows 10, Windows PowerShell 5.1, 2026-12-14):**
 

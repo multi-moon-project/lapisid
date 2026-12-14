@@ -66,8 +66,8 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File tests\powershell\Test-
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File tests\powershell\Test-CollectorUnits.ps1
 
 # 2) Baseline fisik: tulis ke lab-output\ (di-ignore Git). JANGAN commit, JANGAN dibuka.
-#    Run non-elevated sudah diaudit, juga dengan collector v0.2.1. Dua run elevated (tanpa opt-in, dan dengan
-#    ketiga switch opt-in) sudah dijalankan pemilik host, tetapi dengan v0.2.0: keduanya perlu diulang dengan v0.2.1.
+#    Run non-elevated sudah diaudit. Dua run elevated (tanpa opt-in, dan dengan ketiga switch opt-in) sudah
+#    dijalankan pemilik host. Semuanya diulang dengan collector v0.2.1, dan hasil per status/path identik.
 #    Run elevated (Administrator, lewat UAC) dan switch opt-in tetap dijalankan pemilik host, bukan
 #    agen: minta pemilik host menjalankannya, lalu laporkan status saja.
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File tools\baseline_collector\Collect-LapisIdBaseline.ps1 -OutputPath .\lab-output\baseline.json

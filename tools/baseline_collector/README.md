@@ -10,10 +10,9 @@ Yang **tidak** dilakukan collector:
 Run default hanya menulis file evidence `-OutputPath`, beserta foldernya bila belum ada. Dua switch yang memakai `Add-Type` (`-IncludeFirmwareTableApi`, `-IncludeTpmPublic`) juga membuat compiler C# menulis lalu menghapus file sementara di `%TEMP%`, berisi sumber C# yang sudah direview dan assembly-nya, tanpa data host.
 
 **Status audit** (2026-12-14, [docs/10](../../docs/10-windows-runtime-audit-2026-12-14.md)):
-- **Sudah:** dijalankan pada Windows PowerShell 5.1 nyata (bukti L1):
-  - non-elevated oleh agen, dengan v0.2.0 dan v0.2.1; status per path kedua run identik;
-  - dua run elevated oleh pemilik host dengan v0.2.0: tanpa opt-in (0 `error`) dan dengan ketiga switch opt-in.
-- **Belum:** kedua run elevated dengan v0.2.1. Perbaikan A-3 di v0.2.1 mengubah digest sumber, tetapi tidak mengubah jalur koleksi.
+- **Sudah:** dijalankan pada Windows PowerShell 5.1 nyata (bukti L1). Setiap run dijalankan dengan v0.2.0, lalu diulang dengan v0.2.1; status per path tiap pasangan run identik:
+  - non-elevated oleh agen;
+  - dua run elevated oleh pemilik host: tanpa opt-in (0 `error`) dan dengan ketiga switch opt-in.
 - **Diaudit; sengaja ditolak:** PowerShell 7 (keep rejecting — lihat `docs/10` §3.5).
 
 ## Menjalankan

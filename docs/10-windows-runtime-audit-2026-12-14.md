@@ -4,7 +4,7 @@ Status: **bukti L0/L1 saja.** Dokumen ini mencatat audit dan perbaikan tooling r
 
 Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") **selesai** untuk tahap read-only (L0/L1):
 
-- **Windows PowerShell 5.1:** run non-elevated oleh agen, dengan collector v0.2.0 dan v0.2.1. Ditambah dua run elevated oleh pemilik host dengan v0.2.0: tanpa opt-in, dan dengan ketiga switch opt-in (§5). Kedua run elevated perlu diulang dengan v0.2.1 (perbaikan A-3, §3.5).
+- **Windows PowerShell 5.1:** satu run non-elevated oleh agen, dan dua run elevated oleh pemilik host (tanpa opt-in, dan dengan ketiga switch opt-in). Ketiganya dijalankan dengan collector v0.2.0, lalu diulang dengan v0.2.1 sesudah perbaikan A-3 (§3.5). Hasil tiap pasangan identik per status/path (§5).
 - **PowerShell 7:** diaudit (§3.5). Keputusannya **menolak PS7 secara sadar** (keep rejecting). Collector menolaknya lewat `#Requires` sejak v0.2.1, dengan guard pre-flight sebagai lapis kedua; gate menolaknya dengan pesan eksplisit. Penolakan itu kini dikunci regression test. Bukan "belum diuji", melainkan "diuji dan sengaja ditolak".
 
 ## 1. Lingkungan
@@ -260,7 +260,7 @@ Dikunci oleh:
 - **Reviewer kode: tidak ada cacat.** Probenya memakai skrip sintetis dengan bentuk pre-flight yang sama. Bentuk A-3 lain tetap berujung penolakan: `$PSDefaultParameterValues` dengan `*:ErrorAction`, `-ErrorAction Inquire`, dot-source dengan preferensi `Ignore`, dan preferensi `SilentlyContinue` yang ReadOnly/AllScope. Bila pemanggil memakai `trap { continue }` atau `try/catch`, penolakan tertangkap di sisi pemanggil, dan badan skrip tetap tidak lanjut. Varian `#Requires` juga diuji di `pwsh`: huruf kecil, dua baris terpisah, di dalam fungsi atau scriptblock, di dalam komentar blok atau here-string. Setiap bentuk yang diloloskan R0 memang ditolak PowerShell 7; bentuk di dalam komentar atau here-string ditolak R0, dan `pwsh` memang menjalankannya. Bentuk duplikat dan kontradiktif adalah parse error (gate exit 3). Satu catatan: R0 menolak `#Requires -Version 5.1.0` yang setara. Ini ketat ke arah aman, jadi dibiarkan.
 - **D-1 (info, dikonfirmasi verifier):** dokumen menyebut R0 mewajibkan *tepat* deklarasi itu, padahal kode hanya mengecek versi dan edisi, sehingga `#Requires -RunAsAdministrator` tambahan lolos. Tidak berdampak keamanan, karena klausa tambahan hanya menambah syarat. **Yang diperbaiki kodenya, bukan kalimatnya**, sesuai prinsip allowlist proyek: R0 kini menolak klausa lain (lihat R0 di atas), dikunci `requires-run-as-administrator` dan `requires-shellid`. Perubahan ini hanya di gate; digest collector tidak berubah.
 
-Konsekuensinya, kedua run elevated pemilik host di §5 memakai v0.2.0 dan perlu diulang dengan v0.2.1. Run ulang itu **belum** dilakukan.
+Konsekuensinya, kedua run elevated pemilik host di §5 (v0.2.0) perlu diulang dengan v0.2.1. Pemilik host sudah mengulangnya, dan hasilnya identik per status/path dengan run v0.2.0 (§5).
 
 **Keputusan: tetap menolak PowerShell 7.** Mengaktifkannya menuntut, minimal: (a) strategi `PSModulePath` untuk modul CDXML yang tidak ada di path PS 7 tanpa memicu compat shim (F1/F2), (b) review ulang C# tertanam di bawah Roslyn (F4), dan (c) validasi ulang allowlist AST gate di bawah PS 7 (F5). Sampai itu dikerjakan, kedua tool menolak PS 7 sesuai desain, kini dikunci regression test (bukan sekadar spesifikasi).
 
@@ -410,16 +410,32 @@ Nilai digest evidence sengaja tidak dicantumkan. File evidence tetap privat di `
   - `raw.smbios.rsmb_crosscheck` → **observed**: tabel SMBIOS dari `GetSystemFirmwareTable('RSMB')` cocok dengan tabel WMI (note kosong, tanpa flag selisih). Blok C# `FirmwareTable` berjalan di hardware nyata.
   - `tpm.ek.rsa_public` → **observed**: EK publik RSA dibaca via `PCP_EKPUB` (bagian publik saja). Blok C# `TpmPublic` berjalan di hardware nyata.
   - `tpm.cert.metadata` → **unavailable** ("Query returned no value"): host ini tidak memuat sertifikat EK, jadi proyeksi field sertifikat (perbaikan A8/B4) belum teruji dengan sertifikat nyata. Jalur ini gagal-aman ke `unavailable`, bukan `error` atau dump objek.
-- Jadi ketiga blok C# opt-in kini sudah dikompilasi **dan** berjalan sekali di hardware nyata (sebelumnya hanya diuji kompilasi, dan `CheckRsaPublic` dengan data sintetis). Asumsi read-only P/Invoke tetap review manual.
+- Jadi kedua blok C# opt-in (`FirmwareTable` dan `TpmPublic`; switch ketiga memakai cmdlet, bukan C#) kini sudah dikompilasi **dan** berjalan sekali di hardware nyata. Sebelumnya keduanya hanya diuji kompilasi, dan `CheckRsaPublic` diuji dengan data sintetis. Asumsi read-only P/Invoke tetap review manual.
 
-**Kedua run elevated di atas memakai collector v0.2.0** (`b90c2fa1…`). Perbaikan A-3 tidak mengubah jalur koleksi, tetapi digest sumber berubah. Karena itu kedua run perlu diulang pemilik host dengan v0.2.1; run ulang ini **belum** dilakukan. Agen tidak menjalankan run elevated.
+**Run ulang elevated dengan collector v0.2.1 oleh pemilik host.** Kedua run elevated di atas memakai collector v0.2.0 (`b90c2fa1…`). Perbaikan A-3 tidak mengubah jalur koleksi, tetapi digest sumber berubah, jadi pemilik host mengulang kedua run dengan v0.2.1 dari Windows PowerShell 5.1 64-bit "Run as Administrator". Di sesi yang sama ia lebih dulu menjalankan gate. Yang dilaporkan hanya baris status dan keluaran `summary`; agen tidak menjalankan run elevated.
+
+- **Gate:** PASS, sha256(LF) `25453797…`. Ringkasannya sama dengan run agen: 125 perintah, 91 pemanggilan member, 2 blok C#.
+- **Tanpa opt-in** (`-OutputPath .\lab-output\baseline.v021.elevated.json`):
+  - 74 observasi: **observed 49, unavailable 13, unsupported 12, error 0, absent 0**;
+  - `collection_complete=true`, `elevated=true`, `collector.version` 0.2.1;
+  - sha256 sumber di evidence sama dengan digest gate; ketiga switch opt-in `false`.
+- **Dengan ketiga switch opt-in** (`-OutputPath .\lab-output\baseline.v021.optin.json`):
+  - 74 observasi: **observed 51, unavailable 14, unsupported 9, error 0, absent 0**;
+  - `collection_complete=true`, `elevated=true`;
+  - sha256 sumber di evidence sama dengan digest gate; ketiga switch opt-in `true`;
+  - `raw.smbios.rsmb_crosscheck` dan `tpm.ek.rsa_public` → `observed`; `tpm.cert.metadata` → `unavailable`, sama seperti di v0.2.0.
+
+  Kedua blok C# opt-in dengan demikian sudah berjalan dua kali di hardware nyata.
+- **`summary`** (dilaporkan pemilik host): **PASS** pada kedua file. **`baseline`** (dijalankan agen; keluaran tanpa nilai): exit 0, "syntax-valid; scope and hardware success not evaluated", juga pada kedua file.
+- **Pembandingan dengan run v0.2.0 yang setara,** lewat keluaran `summary` yang tidak memuat nilai: pada kedua pasangan, 74 pasangan status/path **identik**, dan catatan (note) per path juga sama, dengan selisih 0. Jadi perbaikan A-3 tidak mengubah hasil koleksi di host ini, sesuai harapan.
+
+`case_id` dan digest evidence run ini sengaja tidak dicantumkan.
 
 ## 6. Batas dan yang belum diuji
 
 - **PowerShell 7 diaudit (§3.5); ditolak secara sadar (keep rejecting).** Collector dan gate menolak runtime selain Windows PowerShell 5.1 Desktop, kini dikunci regression test: `refuse-powershell7` (lewat `#Requires`), `refuse-powershell7-engine-guard` (lapis kedua), `refuse-powershell7-gate`, `drop-engine-guard`, dan 26 mutan untuk aturan struktural PS7-05, review-nya, dan perbaikan A-3 beserta review-nya. Penolakan ini bukan kelalaian: di bawah PS 7 `CimCmdlets` ter-resolve native sehingga collector **tidak** inert (F2), dan bukti allowlist gate bersifat engine-scoped (F5). Mengaktifkan PS 7 menuntut strategi `PSModulePath` untuk modul CDXML, review ulang C# di bawah Roslyn, dan validasi ulang allowlist AST di bawah PS 7 — belum dikerjakan. Asumsi read-only P/Invoke dan perilaku `GetSystemFirmwareTable`/`NCrypt*` di PS 7 juga belum diuji runtime (tool menolaknya sebelum sampai ke sana).
-- **Ketiga switch opt-in sudah dijalankan sekali** oleh pemilik host, elevated, dengan collector v0.2.0 (§5): `raw.smbios.rsmb_crosscheck` dan `tpm.ek.rsa_public` → `observed`; `tpm.cert.metadata` → `unavailable` (host ini tanpa sertifikat EK, jadi jalur proyeksi field sertifikat belum teruji dengan data nyata). Blok C#-nya kini sudah berjalan sekali di hardware nyata selain diuji kompilasi; asumsi read-only P/Invoke tetap review manual. Agen tidak menjalankan run elevated.
+- **Ketiga switch opt-in sudah dijalankan** oleh pemilik host, elevated: sekali dengan collector v0.2.0 dan sekali dengan v0.2.1 (§5). Pada kedua run, `raw.smbios.rsmb_crosscheck` dan `tpm.ek.rsa_public` → `observed`, sedangkan `tpm.cert.metadata` → `unavailable`. Host ini tidak memuat sertifikat EK, jadi jalur proyeksi field sertifikat belum teruji dengan data nyata. Kedua blok C#-nya kini sudah berjalan di hardware nyata selain diuji kompilasi; asumsi read-only P/Invoke tetap review manual. Agen tidak menjalankan run elevated.
 - **Aturan struktural baru di gate belum diserang secara independen.** Aturan itu adalah allowlist tipe node, larangan pipeline, dan pin SHA-256 C#. Putaran serangan kedua tidak berjalan (§3.4), jadi cakupannya saat ini adalah 180 mutan, korpus 117 file, dan pembacaan kode. Pengecualian: aturan guard runtime-engine (PS7-05) sudah melewati dua putaran review adversarial (§3.5). Putaran pertama menemukan 7 masalah, dan ketujuhnya sudah ditutup; A-3 ditutup di collector v0.2.1. Putaran kedua, atas perbaikan A-3, menemukan 1 masalah wording (D-1), yang ditutup dengan memperketat R0.
-- **Run elevated dengan v0.2.1 belum diulang.** Kedua run elevated pemilik host memakai v0.2.0 (§5). Jalur koleksi tidak berubah: run non-elevated v0.2.1 identik per status/path dengan run v0.2.0. Namun evidence elevated dan opt-in dengan digest v0.2.1 belum ada.
 - **Engine di bawah 5.1 tidak diuji.** `#Requires -Version 5.1` secara desain menolaknya sebelum binding parameter, tetapi engine PowerShell 2.0 tidak bisa berjalan di host ini (.NET 2.0/3.5 tidak terpasang).
 - **Gate adalah bukti statis.** Gate tidak membuktikan perilaku fungsi native atau provider CIM saat runtime; asumsi read-only P/Invoke (`GetSystemFirmwareTable`, `NCrypt*`) tetap review manual.
 - **Pengaman jaringan terbatas.** Penolakan UNC/drive jaringan tidak mendeteksi junction/symlink lokal yang menunjuk ke share.
