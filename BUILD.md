@@ -26,15 +26,28 @@ Ini hanya compile-check C ke syntax AST target Windows x64, tidak menghasilkan e
 - **Python.** Di Windows perintahnya `python` (Python 3 dari python.org). `python3` di Windows bawaan adalah alias Microsoft Store. Paket `cryptography` hanya dibutuhkan untuk `validate` dan generator fixture.
 - **PowerShell.** Tooling Windows (gate, collector, `tests/powershell/`) hanya mendukung Windows PowerShell 5.1 bawaan dan tidak punya build step. C# tertanam pada dua switch opt-in collector dikompilasi `Add-Type` saat runtime oleh csc .NET Framework (C# 5). Itu bukan artefak build.
 
-## Toolchain UEFI (usulan #3.9, belum diputuskan)
+## Toolchain UEFI (#3.9, diputuskan pemilik 2026-12-14)
 
-Usulan lengkapnya ada di [docs/11](docs/11-uefi-toolchain-secure-boot.md); keputusannya di tangan pemilik, dan daftarnya ada di docs/11 §9 (pilihan toolchain untuk tugas 3.9, K3 dan K7 di `CHECKPOINT.md` §4, dan penundaan 3.13).
+Dasar keputusan dan sumbernya ada di [docs/11](docs/11-uefi-toolchain-secure-boot.md). Belum ada build script loader; pipeline-nya dibuat di tugas 5.1 (`CHECKPOINT.md`).
 
-- **Toolchain yang diusulkan:** Clang dan `lld-link` dari paket LLVM 23.1.7 resmi di atas. GCC MinGW-w64 hanya sebagai pembanding.
-- **Uji build 2026-12-14:** `uefi_loader.c` dan `vmm_core.c` dibangun menjadi PE32+ `EFI_APPLICATION` di folder sementara di luar repo. Dengan `-Brepro`, dua build dari folder berbeda identik byte demi byte. Image itu tidak dijalankan dan tidak di-boot.
-- **Dari Git Bash,** tulis semua opsi `lld-link` dengan awalan `-` (`-subsystem:efi_application`, `-Brepro`), bukan `/`. Saat uji, MSYS mengubah `/nodefaultlib` dan `/Brepro` menjadi path, sehingga link gagal.
-- **Belum ada build script loader.** Image EFI tidak di-commit (`*.efi` ada di `.gitignore`).
-- **3.9 baru selesai** bila bagian ini memuat toolchain, versi, metadata build reprodusibel, dan keputusan signing yang diambil pemilik.
+- **Toolchain:** Clang dan `lld-link` dari paket LLVM 23.1.7 resmi di atas (langkah 1–2; SHA-256 dan tanda tangan GPG sudah dicek). `llvm-readobj` dari paket yang sama dipakai untuk memeriksa image. GCC 13.2.0 MinGW-w64 (WinLibs, langkah 4) hanya sebagai pembanding. EDK2 baru dipakai bila perlu, dan pemasangannya butuh izin pemilik (K5).
+- **Opsi build**, diuji 2026-12-14 pada `uefi_loader.c` dan `vmm_core.c` di folder sementara di luar repo (image tidak dijalankan dan tidak di-boot):
+  - compile: `clang --target=x86_64-unknown-windows -ffreestanding -fshort-wchar -mno-red-zone -mno-stack-arg-probe -fno-stack-protector -std=c11 -Wall -Wextra -Werror -Wconversion -Wpedantic -Wmissing-prototypes -O2 -c`;
+  - link: `lld-link -subsystem:efi_application -entry:efi_main -nodefaultlib -machine:x64 -debug:none -Brepro -out:BOOTX64.EFI`;
+  - hasilnya PE32+ `EFI_APPLICATION` tanpa import, dan dua build dari folder berbeda identik byte demi byte;
+  - `-mno-implicit-float` ditambahkan dan diperiksa di build pertama 5.1 ([docs/11](docs/11-uefi-toolchain-secure-boot.md) §4).
+- **Dari Git Bash,** tulis semua opsi `lld-link` dengan awalan `-`, bukan `/`. Saat uji, MSYS mengubah `/nodefaultlib` dan `/Brepro` menjadi path, sehingga link gagal.
+- **Metadata build reprodusibel** untuk setiap build loader yang dilaporkan ([docs/11](docs/11-uefi-toolchain-secure-boot.md) §6):
+  1. versi toolchain (`clang --version`, `lld-link --version`) dan bukti asal paketnya;
+  2. commit sumber serta opsi compile dan link yang lengkap;
+  3. `-Brepro`, atau `-timestamp:<n>` yang tetap;
+  4. tanpa debug info di image; PDB, bila perlu, disimpan di luar repo;
+  5. SHA-256 image, dan bukti bahwa build kedua dari checkout bersih menghasilkan hash yang sama.
+- **Signing dan Secure Boot (K3):**
+  - tahap 1: image tidak ditandatangani. Pemilik mematikan Secure Boot sementara secara manual, dengan persetujuan tertulis per sesi, hanya selama sesi lab dengan SSD lab. PK, KEK, db, dan dbx tidak disentuh;
+  - tahap 2: image ditandatangani kunci lab, dan sertifikatnya ditambahkan pemilik ke db lewat menu firmware; PK, KEK, dan semua entri Microsoft tetap. Alat tanda tangannya dipilih nanti (K5);
+  - agen tidak pernah mengubah setelan firmware dan tidak menjalankan `Set-SecureBootUEFI` atau `bcdedit`.
+- **Tidak di-commit:** image EFI, kunci, dan sertifikat lab (`.gitignore`).
 
 ## Tooling untuk lab profile
 

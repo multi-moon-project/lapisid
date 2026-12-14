@@ -1,14 +1,14 @@
-# 11 — Usulan toolchain UEFI dan strategi Secure Boot (#3.9)
+# 11 — Toolchain UEFI dan strategi Secure Boot (#3.9)
 
-> **Status: usulan, belum diputuskan.** Riset dan uji build dilakukan 2026-12-14. Keputusannya ada di tangan pemilik; daftarnya di §9: pilihan toolchain (tugas 3.9), K3 dan K7 ([CHECKPOINT.md §4](../CHECKPOINT.md#4-keputusan-yang-menunggu-pemilik)), dan penundaan UEFI shell (3.13). K5 (izin memasang software) baru dibutuhkan untuk alat tanda tangan tahap 2, atau bila UEFI shell dibangun sendiri (3.13). Tidak ada yang di-boot atau dijalankan di firmware, jadi semua bukti di sini masih L0/L1 ([docs/06](06-test-plan.md)).
+> **Status: diputuskan pemilik 2026-12-14.** Pemilik menyetujui semua butir §9: toolchain A (tugas 3.9), K3 dua tahap, K7 (header UEFI buatan sendiri dulu), dan penundaan UEFI shell (3.13) setelah 3.4 selesai ([CHECKPOINT.md §4](../CHECKPOINT.md#4-keputusan-yang-menunggu-pemilik)). Riset dan uji build dilakukan 2026-12-14. K5 (izin memasang software) baru dibutuhkan untuk alat tanda tangan tahap 2, atau bila UEFI shell dibangun sendiri (3.13). Tidak ada yang di-boot atau dijalankan di firmware, jadi semua bukti di sini masih L0/L1 ([docs/06](06-test-plan.md)).
 
 ## Ringkasan untuk pemilik
 
 - **Alat build:** pakai LLVM/Clang 23.1.7 yang sudah terpasang dan terverifikasi (#3.10). Untuk tahap pertama tidak ada software baru yang perlu dipasang.
-- **Secure Boot tahap pertama:** Anda sendiri yang mematikannya sementara di BIOS, hanya selama eksperimen dengan SSD lab dan dengan persetujuan tertulis. Kunci firmware tidak disentuh, jadi menyalakannya kembali memulihkan keadaan semula persis.
+- **Secure Boot tahap pertama:** Anda sendiri yang mematikannya sementara di BIOS, hanya selama eksperimen dengan SSD lab dan dengan persetujuan tertulis untuk setiap sesi. Kunci firmware tidak disentuh, jadi menyalakannya kembali memulihkan keadaan semula persis.
 - **Secure Boot tahap berikutnya:** sertifikat lab milik Anda ditambahkan ke firmware tanpa menghapus sertifikat Microsoft, sehingga Secure Boot bisa tetap menyala selama eksperimen.
 - **Tidak disarankan:** mengganti kunci utama firmware (PK/KEK), memakai shim Linux, atau meminta tanda tangan Microsoft.
-- **Yang perlu Anda putuskan (§9):** pilihan alat build di atas, K3 (setuju dengan dua tahap Secure Boot di atas?), K7 (lisensi repo; sekarang cukup setuju memakai header buatan sendiri), dan penundaan UEFI shell (3.13). K5 (izin memasang software) baru ditanyakan nanti: untuk alat tanda tangan di tahap kedua, atau bila UEFI shell dibangun sendiri.
+- **Keputusan Anda (2026-12-14, §9):** semua saran di atas disetujui, termasuk header UEFI buatan sendiri (K7) dan penundaan UEFI shell (3.13). Setiap sesi lab dengan Secure Boot mati tetap butuh catatan persetujuan tertulis dari Anda. K5 (izin memasang software) baru ditanyakan nanti: untuk alat tanda tangan di tahap kedua, atau bila UEFI shell dibangun sendiri.
 
 ## 1. Kebutuhan dari repo
 
@@ -78,7 +78,7 @@ lld-link -subsystem:efi_application -entry:efi_main -nodefaultlib -machine:x64 \
 - **Pilihan 1, lanjutkan cara ini:** setiap tipe, GUID, dan konstanta dicocokkan dengan UEFI Specification 2.11 (Desember 2024, versi terbit terakhir per 2026-12-14). Versi 2.12 disebut dalam dokumen persyaratan PQC Secure Boot Microsoft (2026-11-24, diketahui lewat liputan sekunder) tetapi belum terbit; ini belum dipastikan di uefi.org. Tidak ada kode pihak ketiga yang masuk repo.
 - **Pilihan 2, salin sebagian header EDK2 `MdePkg`:** lisensinya BSD-2-Clause-Patent. Baris copyright dan SPDX setiap file harus dipertahankan, teks lisensinya disertakan, dan tag serta commit upstream dicatat. Header itu juga membawa `Base.h`/`ProcessorBind.h` dan makronya.
 - **Repo belum punya file LICENSE.** Sebelum menyalin kode pihak ketiga, pemilik perlu memilih lisensi proyek dan memisahkan file pihak ketiga beserta lisensinya (K7). Bagian gnu-efi yang hanya berlisensi GPL dihindari kecuali proyek menerima GPL.
-- **Usulan:** Pilihan 1 untuk tahap pertama. Keputusan lisensi tidak mendesak selama tidak ada header pihak ketiga yang disalin.
+- **Keputusan (K7, 2026-12-14):** Pilihan 1 untuk tahap pertama. Lisensi proyek dipilih nanti, sebelum header pihak ketiga disalin ke repo.
 
 ## 6. Metadata build reprodusibel
 
@@ -104,10 +104,10 @@ Image EFI hasil build tidak di-commit, karena selalu bisa dibangun ulang dari su
 | (d) shim distro Linux + MOK | shim bertanda tangan Microsoft UEFI CA, MokManager | Menambah loader pihak ketiga yang tidak diaudit sebelum loader kita, dan bergantung pada kebijakan SBAT distro | Ya, lewat MokManager | Tidak disarankan |
 | (e) Tanda tangan Microsoft third-party UEFI CA | Akun Hardware Dev Center dengan sertifikat EV, audit keamanan, review | Hampir pasti tidak realistis untuk loader riset yang menjalankan hypervisor di bawah Windows, dan bisa dicabut lewat dbx | — | Tidak disarankan |
 
-### 7.2 Usulan
+### 7.2 Strategi yang disetujui (K3, 2026-12-14)
 
 - **Tahap 1, pilihan (a):**
-  - Pemilik mematikan Secure Boot secara manual, dengan persetujuan tertulis, hanya selama sesi lab ketika yang terpasang hanya SSD lab, lalu menyalakannya lagi sebelum disk utama dipasang kembali.
+  - Pemilik mematikan Secure Boot secara manual, dengan persetujuan tertulis per sesi, hanya selama sesi lab ketika yang terpasang hanya SSD lab, lalu menyalakannya lagi sebelum disk utama dipasang kembali.
   - Waktu mati dan nyala dicatat di catatan lokal. Setelah Secure Boot dinyalakan lagi, cek apakah update sertifikat 2023 atau dbx masih tertunda (status saja).
   - BitLocker atau device encryption di instalasi lab dibiarkan mati (§7.5).
   - Tahap ini tidak membutuhkan alat tanda tangan.
@@ -149,7 +149,7 @@ Opsi BCD `testsigning` adalah kebijakan Windows yang berlaku setelah firmware se
 - **Akibatnya untuk lab:**
   - Pada pilihan (b), semua entri db Microsoft harus tetap ada.
   - Loader selalu memuat boot manager yang terpasang saat itu.
-  - Media installer Windows 10 bisa saja membawa boot manager bertanda tangan PCA 2011. Bila firmware sudah mencabut PCA 2011, USB itu ditolak saat Secure Boot menyala. Dalam kasus itu, jangan mengubah setelan Secure Boot sebelum K3 diputuskan; catat kejadiannya dan laporkan (3.4).
+  - Media installer Windows 10 bisa saja membawa boot manager bertanda tangan PCA 2011. Bila firmware sudah mencabut PCA 2011, USB itu ditolak saat Secure Boot menyala. Dalam kasus itu, jangan mengubah setelan Secure Boot (K3 tahap 1 hanya berlaku saat yang terpasang hanya SSD lab); catat kejadiannya dan laporkan (3.4).
   - Sebelum memilih boot manager yang dimuat loader, catat penanda tangan boot manager di instalasi lab (status saja).
 
 ### 7.5 Measured boot dan BitLocker
@@ -181,15 +181,17 @@ Opsi BCD `testsigning` adalah kebijakan Windows yang berlaku setelah firmware se
 - **Rilis EDK2 tidak lagi membawa `Shell.efi`.** Aset `edk2-stable202611` hanya arsip sumber. `ShellBinPkg.zip` hanya ikut di rilis stable awal (misalnya `edk2-stable201905`). Shell resmi harus dibangun dari `ShellPkg` dengan BaseTools EDK2 (pilihan B, butuh K5).
 - **Build komunitas** `pbatard/UEFI-Shell` ada (26H2, berbasis `edk2-stable202608`), tetapi itu binary pihak ketiga yang harus diverifikasi lebih dulu.
 - **Secure Boot:** menurut Microsoft, UEFI shell tidak akan ditandatangani, jadi hanya bisa jalan saat Secure Boot mati, atau setelah ditandatangani kunci lab pada pilihan (b).
-- **Usulan:** tahap pertama tidak memakai shell. Loader dijalankan sebagai `\EFI\BOOT\BOOTX64.EFI` dari flashdisk lewat menu boot sekali pakai, tanpa boot variable baru (5.8). Untuk recovery dipakai USB installer Windows dari 3.4, setelah USB itu dibuat dan terbukti bisa boot di mesin lab (per 2026-12-14 belum dibuat). Jadi 3.13 baru bisa ditunda setelah 3.4 selesai, dan ditunda sampai shell benar-benar dibutuhkan.
+- **Keputusan (pemilik, 2026-12-14):** tahap pertama tidak memakai shell. Loader dijalankan sebagai `\EFI\BOOT\BOOTX64.EFI` dari flashdisk lewat menu boot sekali pakai, tanpa boot variable baru (5.8). Untuk recovery dipakai USB installer Windows dari 3.4, setelah USB itu dibuat dan terbukti bisa boot di mesin lab (per 2026-12-14 belum dibuat). Jadi 3.13 baru bisa ditunda setelah 3.4 selesai, dan ditunda sampai shell benar-benar dibutuhkan.
 
-## 9. Keputusan yang diminta dari pemilik
+## 9. Keputusan pemilik (2026-12-14)
 
-1. **3.9, toolchain:** pilihan A (Clang + `lld-link` 23.1.7) sebagai toolchain utama, GCC sebagai pembanding, dan EDK2 nanti bila perlu.
-2. **K3:** tahap 1 dengan pilihan (a), dengan persetujuan tertulis per sesi; tahap 2 dengan pilihan (b) nanti.
+Pemilik menyetujui semua butir di bawah ("setuju semua"). Persetujuan tertulis untuk setiap sesi lab dengan Secure Boot mati tetap dicatat terpisah oleh pemilik (3.1, [docs/07](07-recovery.md) butir 5).
+
+1. **3.9, toolchain (disetujui):** pilihan A (Clang + `lld-link` 23.1.7) sebagai toolchain utama, GCC sebagai pembanding, dan EDK2 nanti bila perlu.
+2. **K3 (disetujui):** tahap 1 dengan pilihan (a), dengan persetujuan tertulis per sesi; tahap 2 dengan pilihan (b) nanti.
 3. **K5 (informasi, belum perlu diputuskan):** tidak ada instalasi untuk tahap 1. Alat tanda tangan untuk tahap 2 (Windows SDK `signtool` atau `osslsigncode`) ditanyakan nanti, begitu juga EDK2 BaseTools bila UEFI shell dibangun sendiri (3.13).
-4. **K7:** tetap memakai header buatan sendiri (tanpa keputusan lisensi sekarang), atau memilih lisensi proyek lalu menyalin header EDK2.
-5. **3.13:** setuju menunda UEFI shell, dengan syarat USB 3.4 sudah terbukti bisa boot.
+4. **K7 (disetujui):** memakai header buatan sendiri dulu, tanpa keputusan lisensi sekarang. Lisensi proyek dipilih sebelum header EDK2 atau pihak ketiga lain disalin.
+5. **3.13 (disetujui):** UEFI shell ditunda, dengan syarat USB 3.4 sudah terbukti bisa boot.
 
 ## 10. Batas dan yang belum diverifikasi
 

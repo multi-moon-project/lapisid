@@ -8,7 +8,7 @@ Belum ada deployment aktual atau recovery image dari repository ini. Prosedur di
 2. Backup Windows/file penting serta key recovery BitLocker terenkripsi sesuai kebijakan perusahaan. Simpan di luar target. Uji restore/recovery sebelum eksperimen.
 3. Dokumentasikan current UEFI/Secure Boot configuration, boot order, hardware dan Windows build dalam catatan lokal sensitif.
 4. Siapkan Windows recovery USB vendor-supported dan UEFI-shell/removable boot media bila perlu; label dan simpan terpisah, jangan menyalin secret ke repository.
-5. Patuhi kebijakan Secure Boot dan signing organisasi. Jangan menonaktifkan Secure Boot secara otomatis atau tanpa persetujuan. Usulan strategi untuk lab ada di [docs/11](11-uefi-toolchain-secure-boot.md) §7 (keputusan K3).
+5. Patuhi kebijakan Secure Boot dan signing organisasi. Jangan menonaktifkan Secure Boot secara otomatis atau tanpa persetujuan. Strategi untuk lab sudah diputuskan pemilik (K3, 2026-12-14): [docs/11](11-uefi-toolchain-secure-boot.md) §7. Setiap sesi dengan Secure Boot mati tetap butuh persetujuan tertulis pemilik.
 6. Jangan mengubah Clear TPM, NVRAM, EEPROM, endorsement seed atau RAID sebagai recovery otomatis.
 7. Bila mesin lab juga dipakai sebagai mesin kerja, isolasi disk OS utama selama eksperimen boot/loader sehingga hanya disk lab yang terlihat oleh firmware dan Windows. Paling aman dilepas secara fisik; menonaktifkan slotnya di firmware hanya dengan persetujuan tertulis pemilik dan setelannya dicatat. Jangan mengandalkan urutan boot saja.
 

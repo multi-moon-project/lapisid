@@ -12,7 +12,7 @@
 4. **`docs/08-audit-2026-12-14.md`** — audit internal fondasi + status perbaikan.
    **`docs/10-windows-runtime-audit-2026-12-14.md`** — audit runtime Windows PowerShell 5.1 (collector, gate, tooling Python): temuan, perbaikan, hasil aktual, dan yang belum diuji.
 5. `README.md` dan `docs/01`–`07` — spesifikasi lengkap.
-   `docs/11-uefi-toolchain-secure-boot.md` — usulan toolchain UEFI dan strategi Secure Boot/signing (#3.9, belum diputuskan pemilik).
+   `docs/11-uefi-toolchain-secure-boot.md` — toolchain UEFI dan strategi Secure Boot/signing (#3.9, diputuskan pemilik 2026-12-14; ringkasannya di `BUILD.md`).
 
 ## Apa itu LapisID (dan bukan apa)
 Kerangka **riset/lab** untuk abstraksi identitas hardware pada Windows x64 lewat early loader UEFI + hypervisor tipis **ring -1** (rancangan). Sasaran: menyajikan identitas perangkat **logis** yang stabil (SMBIOS UUID/serial, TPM EK, serial storage/USB, MAC, nama display GPU) **tanpa menulis ulang identitas fisik**.

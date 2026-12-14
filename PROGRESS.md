@@ -2,6 +2,21 @@
 
 > Log hasil aktual, entri terbaru di atas. Rencana dan status tugas berikutnya ada di [`CHECKPOINT.md`](CHECKPOINT.md): papan tugas, keputusan yang menunggu pemilik, dan laporan checkpoint terkini. Entri baru menyebut ID tugasnya di judul, misalnya `#3.2` ([aturan](CHECKPOINT.md#6-integrasi-dengan-progressmd)).
 
+## 2026-12-14 — #3.9 selesai: pemilik menyetujui toolchain UEFI dan strategi Secure Boot
+
+- **Keputusan pemilik:** "setuju semua" untuk kelima butir [docs/11](docs/11-uefi-toolchain-secure-boot.md) §9:
+  1. toolchain: Clang dan `lld-link` dari LLVM 23.1.7 yang sudah terpasang; GCC MinGW-w64 hanya pembanding; EDK2 nanti bila perlu;
+  2. K3: tahap 1, Secure Boot dimatikan sementara oleh pemilik secara manual, dengan persetujuan tertulis per sesi, hanya selama sesi lab dengan SSD lab; tahap 2, sertifikat lab sendiri ditambahkan ke db, dan semua entri Microsoft tetap;
+  3. K5: tidak ada instalasi baru sekarang; alat tanda tangan (tahap 2) dan EDK2 (bila UEFI shell dibangun sendiri) ditanyakan nanti;
+  4. K7: header UEFI buatan sendiri dulu; lisensi proyek dipilih sebelum header pihak ketiga disalin;
+  5. 3.13: UEFI shell ditunda, dan penundaan itu berlaku setelah 3.4 selesai.
+- **3.9 `selesai`:** [BUILD.md](BUILD.md) kini memuat toolchain, versi, opsi build yang diuji, metadata build reprodusibel, dan keputusan signing. CHECKPOINT §4 mencatat K3 dan K7 sebagai keputusan pemilik, dan K5 untuk toolchain UEFI.
+- **Yang tidak berubah:**
+  - Persetujuan tertulis untuk setiap sesi lab dengan Secure Boot mati tetap dicatat pemilik (3.1, [docs/07](docs/07-recovery.md) butir 5).
+  - Agen tidak mengubah setelan firmware dan tidak menjalankan `Set-SecureBootUEFI` atau `bcdedit`.
+  - Belum ada build script loader (5.1), dan tidak ada yang di-boot. Tingkat bukti tetap L0/L1.
+- **Pemeriksaan:** unittest 75 OK, self-test PASS, validate PASS, gate PASS, 175 link relatif tanpa yang rusak, dan scan nilai host 0 kecocokan.
+
 ## 2026-12-14 — #3.9 Usulan toolchain UEFI dan strategi Secure Boot (menunggu keputusan pemilik)
 
 - **Usulan ditulis di [docs/11](docs/11-uefi-toolchain-secure-boot.md).** Keputusannya di tangan pemilik (docs/11 §9): pilihan toolchain, K3 (Secure Boot dan signing), K7 (lisensi; baru diperlukan bila header pihak ketiga mau disalin), dan penundaan UEFI shell (3.13). K5 baru dibutuhkan nanti: untuk alat tanda tangan tahap 2, atau EDK2 bila UEFI shell dibangun sendiri. 3.9 menjadi `berjalan`, belum `selesai`, karena syarat selesainya mencakup keputusan signing di BUILD.md.

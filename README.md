@@ -29,7 +29,7 @@ LapisID adalah implementasi terukur untuk **abstraksi identitas perangkat** pada
 - [Audit 2026-12-14](docs/08-audit-2026-12-14.md): audit internal fondasi, temuan, dan perbaikan.
 - [Lab readiness checklist](docs/09-lab-readiness-checklist.md): pre-flight Windows/lab dan langkah read-only yang bisa dijalankan sekarang.
 - [Audit runtime Windows 2026-12-14](docs/10-windows-runtime-audit-2026-12-14.md): audit collector, gate, dan tooling Python pada Windows PowerShell 5.1 nyata; temuan, perbaikan, dan hasil aktual (L0/L1).
-- [Toolchain UEFI dan Secure Boot](docs/11-uefi-toolchain-secure-boot.md): usulan toolchain, build reprodusibel, dan strategi Secure Boot/signing untuk loader lab (#3.9, menunggu keputusan pemilik).
+- [Toolchain UEFI dan Secure Boot](docs/11-uefi-toolchain-secure-boot.md): toolchain, build reprodusibel, dan strategi Secure Boot/signing untuk loader lab (#3.9, diputuskan pemilik 2026-12-14).
 - [Profile schema](schemas/identity-profile.schema.json): kontrak profil sintetis dan metadata per modul.
 - [Baseline collector](tools/baseline_collector/README.md): inventaris read-only pada Windows.
 - [Differential checker](tools/differential_checker/README.md): perbandingan fail-closed dan negative controls.
@@ -86,4 +86,4 @@ Unit test tidak memerlukan perangkat dan tidak boleh membaca informasi identitas
 
 ## Build kernel/host component
 
-Direktori `src/` memuat antarmuka C dan kerangka modul untuk pengembangan. Build Windows, UEFI, konfigurasi tool-chain, signing dan prosedur deployment belum diverifikasi; usulan toolchain UEFI dan Secure Boot ada di [docs/11](docs/11-uefi-toolchain-secure-boot.md). Cakupan aktual per modul dicatat di [PROGRESS.md](PROGRESS.md); langkah berikutnya, termasuk toolchain dan signing (#3.9), ada di [CHECKPOINT.md](CHECKPOINT.md).
+Direktori `src/` memuat antarmuka C dan kerangka modul untuk pengembangan. Build Windows, UEFI, konfigurasi tool-chain, signing dan prosedur deployment belum diverifikasi; toolchain UEFI dan strategi Secure Boot yang sudah diputuskan (#3.9) ada di [docs/11](docs/11-uefi-toolchain-secure-boot.md) dan [BUILD.md](BUILD.md). Cakupan aktual per modul dicatat di [PROGRESS.md](PROGRESS.md); langkah berikutnya ada di [CHECKPOINT.md](CHECKPOINT.md).
