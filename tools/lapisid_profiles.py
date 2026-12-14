@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import hashlib
 import json
 import re
@@ -18,6 +19,64 @@ PROFILE_REFERENCES = (
 
 class ProfileError(ValueError):
     """The profile is syntactically valid JSON but violates project policy."""
+
+
+_WIDE_UNICODE_BOMS = (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE,
+                      codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
+
+
+def read_utf8_json(path, error=ValueError):
+    """Shared strict JSON reader for profiles and evidence.
+
+    UTF-8 only. A leading UTF-8 BOM (Windows PowerShell 5.1 ``-Encoding utf8``) is an encoding
+    signature (RFC 8259 s8.1) and is ignored. UTF-16/UTF-32 (BOM, or the NUL pattern of a
+    BOM-less wide encoding) is refused explicitly. Duplicate object keys at any depth are refused:
+    a reviewer must never read one value while the tool evaluates another.
+    """
+    raw = Path(path).read_bytes()
+    if raw.startswith(_WIDE_UNICODE_BOMS) or b"\x00" in raw[:4]:
+        raise error(f"{path}: UTF-16/UTF-32 file refused (Windows PowerShell 5.1 Out-File/'>' "
+                    "default); use the collector -OutputPath file unmodified or re-save as UTF-8")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        # The offending byte is not echoed: it may belong to an identity value.
+        raise error(f"{path}: not valid UTF-8 (byte offset {exc.start})") from None
+
+    def unique_keys(pairs):
+        keys = [key for key, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise error(f"{path}: duplicate JSON object key; refusing ambiguous input")
+        return dict(pairs)
+
+    try:
+        return json.loads(text, object_pairs_hook=unique_keys)
+    except json.JSONDecodeError as exc:
+        raise error(f"{path}: invalid JSON ({exc.msg}, line {exc.lineno} column {exc.colno})") from None
+    except RecursionError:
+        # json's decoder recurses per nesting level; pathological depth is refused, not a traceback.
+        raise error(f"{path}: JSON nesting too deep; refusing input") from None
+
+
+def json_text(payload):
+    """Canonical on-disk form of repository JSON artefacts (indent 2, trailing newline)."""
+    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+
+def write_json_lf(path, payload):
+    """Write JSON as UTF-8 with LF line endings on every platform; create parent directories."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(json_text(payload))
+
+
+def configure_console():
+    """Never fail after a successful write because a path cannot be encoded on the console."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
 
 
 def _validate_types(node, schema, path="$", errors=None, root=None):
@@ -157,7 +216,7 @@ def semantic_errors(profile):
 
 
 def validate_profile(profile):
-    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    schema = read_utf8_json(SCHEMA_PATH, ProfileError)
     errors = _validate_types(profile, schema)
     if errors:
         raise ProfileError("\n".join(errors))
@@ -167,8 +226,9 @@ def validate_profile(profile):
 
 
 def load_profile(path):
-    with Path(path).open("r", encoding="utf-8") as stream:
-        profile = json.load(stream)
+    profile = read_utf8_json(path, ProfileError)
+    if not isinstance(profile, dict):
+        raise ProfileError(f"{path}: profile must be a JSON object")
     validate_profile(profile)
     return profile
 
@@ -188,14 +248,17 @@ def format_smbios_uuid(uuid_text):
 
 
 def main():
+    configure_console()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("validate",), help="validate a synthetic profile")
     parser.add_argument("path", type=Path)
     args = parser.parse_args()
     try:
         profile = load_profile(args.path)
-    except (OSError, UnicodeError, json.JSONDecodeError, ProfileError) as exc:
-        print(f"[FAIL] {args.path}:\n{exc}", file=sys.stderr)
+    except (OSError, UnicodeError, ValueError, ProfileError, KeyError, TypeError, IndexError,
+            RecursionError) as exc:
+        reason = str(exc) if isinstance(exc, ProfileError) else f"{type(exc).__name__}: {exc}"
+        print(f"[FAIL] {args.path}:\n{reason}", file=sys.stderr)
         return 2
     print(f"[PASS] {profile['profile_id']}: synthetic profile schema and policy valid")
     return 0

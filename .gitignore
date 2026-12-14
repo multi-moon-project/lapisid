@@ -15,3 +15,5 @@ __pycache__/
 *.pdb
 *.ilk
 *.log
+# Local editor settings (created per machine by the editor/extensions).
+.vscode/

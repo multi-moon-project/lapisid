@@ -58,7 +58,7 @@
     },
     {
       "path": "tpm.ek.rsa_public",
-      "value": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvlT9iUU3O4TFBeYbNWC6\nmScJLX/YosBDGW04AYlCSunOHfXrHYHhUJ+HgeMi3nMZ9APT2YNqVvsGrNFUuGeH\nOCVxIuX34U+qYmVEhK5kYQZbLKXxDAPROm4yGtdqNs10nYWe9OsxVtXAJSz3I70E\nuUvCUAEdeYzy3+t/tDHjz76HjdhE5I6TXlR0TKG3TwDMh4ZPOntXSQEUznlvnu8g\nwX7vcJjmwuQ7b3MQmfLKzJSocQ54FhtbnPZ2wkucEc0ZkRH3eW5rKR08wcgEvKAo\naktTxXaCPVf0BKF2C23yUZnG0+zEjYxWhTFye35qlTdh6qVjUHT+IgOdL8iH7RfC\ntwIDAQAB\n-----END PUBLIC KEY-----\n",
+      "value": "UlNBMQAIAAADAAAAAAEAAAAAAAAAAAAAAQABvlT9iUU3O4TFBeYbNWC6mScJLX/YosBDGW04AYlCSunOHfXrHYHhUJ+HgeMi3nMZ9APT2YNqVvsGrNFUuGeHOCVxIuX34U+qYmVEhK5kYQZbLKXxDAPROm4yGtdqNs10nYWe9OsxVtXAJSz3I70EuUvCUAEdeYzy3+t/tDHjz76HjdhE5I6TXlR0TKG3TwDMh4ZPOntXSQEUznlvnu8gwX7vcJjmwuQ7b3MQmfLKzJSocQ54FhtbnPZ2wkucEc0ZkRH3eW5rKR08wcgEvKAoaktTxXaCPVf0BKF2C23yUZnG0+zEjYxWhTFye35qlTdh6qVjUHT+IgOdL8iH7RfCtw==",
       "group": "tpm.ek.rsa_public",
       "source": "synthetic-fixture",
       "status": "observed"

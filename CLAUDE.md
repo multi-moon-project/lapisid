@@ -7,7 +7,8 @@
 1. **`PROJECT_BRIEF.md`** — 10 prinsip wajib (kontrak proyek). Jangan dilanggar.
 2. **`docs/09-lab-readiness-checklist.md`** — apa yang harus kamu lakukan di Windows (pre-flight + langkah read-only).
 3. **`PROGRESS.md`** — status terkini (entri terbaru di atas; cantumkan hasil aktual, bukan klaim).
-4. **`docs/08-audit-2026-12-14.md`** — audit internal terakhir + status perbaikan.
+4. **`docs/08-audit-2026-12-14.md`** — audit internal fondasi + status perbaikan.
+   **`docs/10-windows-runtime-audit-2026-12-14.md`** — audit runtime Windows PowerShell 5.1 (collector, gate, tooling Python): temuan, perbaikan, hasil aktual, dan yang belum diuji.
 5. `README.md` dan `docs/01`–`07` — spesifikasi lengkap.
 
 ## Apa itu LapisID (dan bukan apa)
@@ -29,12 +30,16 @@ Kerangka **riset/lab** untuk abstraksi identitas hardware pada Windows x64 lewat
 ## Disiplin kerja (wajib)
 - **Pelaporan jujur.** Jangan pernah mengklaim hasil hardware/boot/mediasi dari test perangkat lunak. Capaian sekarang hanya **L0/L1** (lihat `docs/06`). Jangan menandai item yang diblokir hardware sebagai "validated".
 - **Sintetis saja di repo.** Jangan pernah commit data host nyata (serial/MAC/UUID asli), private key, sertifikat asli, atau output baseline collector. `lab-output/` **di-ignore Git** — biarkan begitu.
+- **Evidence host tidak pernah masuk konteks AI.**
+  - **Jangan** Read/cat/Get-Content/buka/preview `lab-output/*` atau output collector lain, baik di sesi agen maupun di editor dengan fitur AI.
+  - Probe yang kamu tulis hanya boleh mencetak tipe, jumlah, panjang, kode status, atau boolean. **Jangan** mencetak nilai identitas host (serial, UUID, MAC, EK, hostname, PnP ID).
+  - Yang boleh dilaporkan: baris status di akhir run collector, serta keluaran `python tools\lapisid_diff.py summary <file>` dan `baseline <file>`. Keduanya tidak memuat nilai.
 - **Fail-closed.** Hal yang tidak dikenal → unsupported/audit-required, bukan passthrough.
 - **Selalu update dokumentasi** bersama setiap perubahan kode/test: entri `PROGRESS.md` (bertanggal, terbaru di atas), file `docs/` terkait, indeks `README.md`, dan README tool yang tersentuh.
 
 ## Lingkungan & cara menjalankan
 
-### Host dev macOS/Linux — fondasi (semua hijau per 2026-12-14)
+### Host dev macOS/Linux — fondasi
 ```sh
 python3 tools/lapisid_profiles.py validate tests/fixtures/lab-profile.json
 python3 -m unittest discover -s tests/unit
@@ -42,23 +47,36 @@ python3 tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json
 sh tools/test-native.sh
 sh tools/compile-check.sh        # syntax-check C saja; TIDAK menghasilkan binary
 ```
+> Per 2026-12-14:
+> - Suite Python (75 test, self-test 11 kontrol) hijau di Windows.
+> - `test-native.sh`/`compile-check.sh` butuh Clang dan `sh` POSIX. Keduanya terakhir PASS di macOS; kode C tidak berubah sejak itu.
 > `validate` dan `tools/generate_lab_fixture.py` butuh paket Python `cryptography` (lihat `BUILD.md`). Tanpa paket itu `validate` gagal pada material RSA EK — itu masalah dependency, bukan repo rusak.
 
 ### Host lab Windows — yang bisa kamu jalankan SEKARANG (read-only saja)
-Prasyarat: PowerShell 5.1 (bawaan Windows) atau 7; Python 3.
+Prasyarat:
+- **Windows PowerShell 5.1** bawaan (`powershell.exe`, edisi Desktop, x64). PowerShell 7 **belum diaudit**, dan gate maupun collector menolaknya.
+- Python 3; di Windows perintahnya `python`, bukan `python3`.
+- Execution policy bawaan Windows adalah `Restricted`, jadi selalu pakai `-ExecutionPolicy RemoteSigned`. Opsi ini hanya berlaku untuk proses itu.
 ```powershell
-# 1) Gate read-only (fail-closed) — harus PASS sebelum mempercayai collector
-powershell -NoProfile -File tools\audit-collector-readonly.ps1
+# 1) Gate read-only (allowlist statis): harus PASS (exit 0) sebelum mempercayai collector
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File tools\audit-collector-readonly.ps1
 
-# 2) Baseline fisik (jalankan sebagai Administrator) — tulis ke lokasi lab, JANGAN commit
-powershell -NoProfile -File tools\baseline_collector\Collect-LapisIdBaseline.ps1 -OutputPath .\lab-output\baseline.json
+# 1b) Regression suite gate + collector (tanpa query host)
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File tests\powershell\Test-ReadOnlyGate.ps1
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File tests\powershell\Test-CollectorUnits.ps1
 
-# 3) Fingerprint baseline (deterministik, tidak membocorkan nilai)
+# 2) Baseline fisik: tulis ke lab-output\ (di-ignore Git). JANGAN commit, JANGAN dibuka.
+#    Run non-elevated sudah diaudit. Run elevated (Administrator, lewat UAC) dan switch opt-in
+#    belum diaudit: minta pemilik host menjalankannya, lalu laporkan status saja.
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File tools\baseline_collector\Collect-LapisIdBaseline.ps1 -OutputPath .\lab-output\baseline.json
+
+# 3) Ringkasan tanpa nilai + digest isi file (BUKAN fingerprint host; berubah tiap run)
+python tools\lapisid_diff.py summary .\lab-output\baseline.json
 python tools\lapisid_diff.py baseline .\lab-output\baseline.json
 ```
 **Belum bisa dijalankan** (butuh mediasi aktif / loader bootable — tahap berikutnya): `lapisid_diff.py compare`, `lapisid_diff.py persistence`, dan build/boot UEFI. Jangan melaporkan hasilnya sampai ada mediasi nyata.
 
-Detail langkah + checklist pra-syarat: **`docs/09-lab-readiness-checklist.md`**.
+Detail langkah + pre-flight host (kebijakan logging, `%TEMP%`, lokasi evidence): **`docs/09-lab-readiness-checklist.md`** §D. Hasil audit Windows: **`docs/10-windows-runtime-audit-2026-12-14.md`**.
 
 ## Diblokir hardware (jangan dicoba/diklaim tanpa perangkat)
 - **#3** host UEFI + signing + recovery USB + disk lab kosong + backup terverifikasi.
@@ -67,9 +85,9 @@ Detail langkah + checklist pra-syarat: **`docs/09-lab-readiness-checklist.md`**.
 
 ## Keselamatan
 - Eksperimen loader/boot **hanya** di mesin lab khusus yang kosong — **jangan** di mesin utama/produksi (`docs/07`).
-- Collector bersifat **read-only**; `tools/audit-collector-readonly.ps1` membuktikannya secara statik (fail-closed). Perlakukan output collector sebagai **data host privat**.
+- Collector bersifat **read-only**. Gate `tools/audit-collector-readonly.ps1` memeriksanya secara statik dengan allowlist; ini bukti L0/L1 dan tidak membuktikan perilaku fungsi native/CIM saat runtime. Perlakukan output collector sebagai **data host privat** (lihat aturan evidence di atas).
 
 ## Peta repo
 - `src/` — skeleton ring -1 **inert**: `vmm/` (vmx/svm/ept_npt/vmexit), `boot/uefi_loader/`, `tpm/`, `devices/storage/nvme/`, `firmware/smbios/`, `cpu/cpuid_policy/`, `identity/`.
 - `tools/` — tooling host: `baseline_collector/` (PowerShell read-only), `lapisid_diff.py` (differential + negative controls), `lapisid_profiles.py` (validator schema), `audit-collector-readonly.ps1` (gate read-only), `generate_lab_fixture.py`.
-- `schemas/` — kontrak profil sintetis. `tests/` — unit + negative controls + fixtures sintetis. `docs/` — spesifikasi, rencana, recovery, audit.
+- `schemas/` — kontrak profil sintetis. `tests/` — unit Python + negative controls + fixtures sintetis; `tests/powershell/` = regression suite gate (mutasi) dan collector (unit, tanpa query host) untuk Windows PowerShell 5.1. `docs/` — spesifikasi, rencana, recovery, audit.

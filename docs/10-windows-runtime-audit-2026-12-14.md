@@ -1,0 +1,280 @@
+# 10 — Audit runtime Windows PowerShell 5.1 (2026-12-14)
+
+Status: **bukti L0/L1 saja.** Dokumen ini mencatat audit dan perbaikan tooling read-only (collector, gate, tooling Python, dokumentasi) pada host Windows nyata. Tidak ada boot, VMM, atau mediasi yang dijalankan. Hasilnya tidak membuktikan apa pun tentang LapisID di hardware selain bahwa collector membaca dan mencatat sumber Windows sesuai desain. Lihat [06 — Test plan](06-test-plan.md) §Tingkat bukti.
+
+Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") baru selesai **sebagian**:
+
+- **Sudah:** Windows PowerShell 5.1, non-elevated, tanpa switch opt-in.
+- **Belum:** run elevated, ketiga switch opt-in, dan PowerShell 7 (lihat §6).
+
+## 1. Lingkungan
+
+| Item | Keadaan |
+|---|---|
+| OS | Windows 10 Pro x64, build 19045 |
+| PowerShell | Windows PowerShell 5.1.19041.6456 (Desktop), proses 64-bit |
+| Python | 3.14.3, `cryptography` 51.0.1 |
+| Hak akses | **tidak elevated** (bukan Administrator) |
+| Execution policy bawaan | `Restricted` |
+| Tidak tersedia | PowerShell 7 (`pwsh`), `clang`/`gcc` |
+
+## 2. Metode
+
+1. **Probe langsung** pada host (temuan L1–L8, §3.1).
+2. **Workflow audit 4 dimensi**, masing-masing dengan satu finder lalu satu verifier adversarial, ditambah satu *completeness critic*:
+   - A: SMBIOS/TPM pada collector (C# tertanam dan parser).
+   - B: alur kontrol dan status collector.
+   - C: gate read-only.
+   - D: dokumentasi dan tooling Python di Windows.
+3. **Perbaikan** dengan desain tunggal yang menggabungkan semua dimensi, lalu regression test.
+4. **Run terkontrol non-elevated** (§5).
+5. **Review akhir** (3 reviewer + 1 verifier adversarial, §3.4). Setelah perbaikannya, semua pemeriksaan dan run terkontrol diulang; angka di §5 adalah hasil versi final.
+
+**Aturan privasi selama audit:**
+- Probe hanya mencetak tipe, jumlah, panjang, kode status, dan boolean.
+- Tidak ada nilai identitas host (serial, UUID, MAC, EK, hostname, PnP ID) yang masuk ke percakapan agen, log, atau repo.
+- File evidence tidak pernah dibuka. Yang dibaca hanya baris status collector serta keluaran `lapisid_diff.py summary` dan `baseline`.
+
+## 3. Temuan
+
+### 3.1 Probe langsung
+
+| ID | Temuan | Dampak sebelum perbaikan |
+|---|---|---|
+| L1 | Gate: `$PSScriptRoot` kosong di nilai default `param()` saat skrip `[CmdletBinding()]` dijalankan lewat `-File` (PS 5.1). | Perintah gate seperti yang didokumentasikan gagal (exit 1). |
+| L2 | C# `RawSmbios` tidak terkompilasi (`using System;` tidak ada), dan `Add-Type`-nya berada di luar `try`. | **Collector berhenti total** tanpa menulis output. |
+| L3 | Parser SMBIOS tidak melewati header `RawSMBIOSData` 8 byte. | Semua field SMBIOS mentah keliru atau error. |
+| L4 | `raw.smbios.table` tercatat dua kali bila langkah SMBIOS mentah gagal. | `lapisid_diff.py baseline` menolak file. |
+| L5 | Execution policy bawaan Windows adalah `Restricted`. | Semua perintah `powershell -File …` di dokumentasi ditolak. |
+| L6 | Nama provider/key NCrypt salah. | `-IncludeTpmPublic` tidak mungkin berhasil. Rute yang benar adalah properti `PCP_EKPUB` pada "Microsoft Platform Crypto Provider". |
+| L7 | Working tree ber-CRLF (`core.autocrlf=true`, tanpa `.gitattributes`), termasuk `tools/*.sh`. | `sh` POSIX yang ketat (dash) gagal pada CRLF. |
+| L8 | `clang` dan `pwsh` tidak terpasang. | Pemeriksaan C native dan uji PowerShell 7 tidak bisa dijalankan di host ini. |
+
+### 3.2 Workflow audit
+
+Ada 55 temuan bernomor: A1–A13, B1–B16, C1–C11, dan D1–D15. Semuanya dikonfirmasi verifier kecuali **D7**, yang dibantah. Mekanisme pergeseran zona waktu yang diklaim D7 tidak terjadi, dan perbaikan yang diusulkannya justru salah satu hari di zona waktu barat UTC. Masalah nyatanya (B6, perbedaan representasi tanggal PS 5.1 vs PS 7) diperbaiki dengan `ToUniversalTime()`.
+
+Temuan utama dan statusnya:
+
+| ID | Inti temuan | Status |
+|---|---|---|
+| A1, L2 | C# SMBIOS tidak terkompilasi; collector mati. | **Diperbaiki.** SMBIOS mentah default dibaca dari WMI `root/wmi:MSSmBios_RawSMBiosTables` dan diparse di PowerShell, sehingga run default tidak mengompilasi kode. |
+| A2, L3 | Header 8 byte tidak dilewati. | **Diperbaiki.** Tabel WMI tidak ber-header. Jalur RSMB (opt-in) membaca header secara eksplisit dan hanya mencatat perbandingan byte-identik. |
+| A3, B1, L4 | Path tercatat dua kali; path turunan hilang. | **Diperbaiki.** Setiap path tepat satu kali; `Add-Observation` menolak path ganda, juga beda huruf besar/kecil. |
+| A4 | Nomor string di luar rentang membaca string struktur berikutnya sebagai `observed`. | **Diperbaiki.** Batas struktur/string-set diperiksa; pelanggaran → `InvalidDataException` → `error`. |
+| A5 | Hanya Type 2/3/4 pertama yang dibaca. | **Diperbaiki.** Semua instance dibaca, dengan sufiks `.k`. |
+| A6 | Byte UTF-8 tidak valid diganti diam-diam (U+FFFD). | **Diperbaiki.** Decoding UTF-8 ketat; byte tidak valid → `error`. |
+| A7, L6 | NCrypt EK publik tidak mungkin berhasil. | **Diperbaiki** (opt-in): `PCP_EKPUB`, hanya bagian publik; tidak ada private key. |
+| A8, B4 | `tpm.cert.metadata` non-elevated tercatat `observed` dengan nilai kosong; saat elevated men-dump objek ±130 KB. | **Diperbaiki.** Non-elevated → `error`. Elevated → hanya field sertifikat terproyeksi. |
+| A10 | Format EK collector (BCRYPT_RSAKEY_BLOB) tidak pernah cocok dengan PEM profil. | **Diperbaiki.** EK dibandingkan lewat SHA-256 SubjectPublicKeyInfo (`spki-sha256:`). |
+| A11, C2–C7 | Gate berbasis denylist sehingga bisa diakali: `Process.Start`, invocation dinamis, `Add-Type` bebas, C# tertanam, assignment/redirection, verb-prefix, `using module`. | **Diperbaiki.** Gate dirancang ulang menjadi allowlist (§4.2). |
+| A12 | `wmi.baseboard.asset_tag` berisi kunci CIM `Tag`, bukan Asset Tag SMBIOS. | **Diperbaiki.** Asset Tag diambil dari SMBIOS mentah (`raw.smbios.type2.asset_tag`). |
+| B2 | Query top-level dan penulisan akhir tanpa guard: satu exception membuang semua observasi. | **Diperbaiki.** Kegagalan hanya membatalkan seksinya: tercatat `collector.aborted.<seksi>`, `collection_complete=false`, exit 1, file tetap ditulis. |
+| B3 | `cpu.topology.N` selalu `error` (`Win32_Processor` tidak punya properti `Model`). | **Diperbaiki.** |
+| B5 | Pemeriksaan "kosong" salah dua arah (`0`/`false` dianggap kosong; dict yang semua isinya null dianggap nilai). | **Diperbaiki** di collector (`Test-EmptyEvidence`) dan dicerminkan di Python. |
+| B6 | `wmi.bios` `release_date` bergantung versi PowerShell. | **Diperbaiki.** `ToUniversalTime().ToString("yyyy-MM-dd")`. |
+| B7, D6 | `-OutputPath` relatif di-resolve terhadap CWD proses, bukan lokasi PowerShell. | **Diperbaiki.** Hanya FileSystem provider; UNC/drive jaringan ditolak **sebelum** disentuh; di dalam repo wajib di bawah `lab-output\`. |
+| B10 | File evidence lama ditimpa diam-diam. | **Diperbaiki.** Wajib `-Force`. |
+| B11, D12 | Dokumentasi menjanjikan ringkasan error di layar yang tidak pernah dicetak. | **Diperbaiki.** Collector mencetak jumlah per status; dokumentasi diselaraskan. |
+| B13 | Format `PermanentAddress` Windows (12 hex) ditolak `mac_normalize`. | **Diperbaiki.** |
+| B14 | Di bawah ConstrainedLanguage (WDAC/AppLocker), collector mati dengan error yang tidak jelas. | **Diperbaiki.** Mode bahasa diperiksa paling awal, dengan pesan eksplisit. |
+| C1, L1 | Gate gagal tanpa `-Path`. | **Diperbaiki.** Path default dihitung di badan skrip. |
+| C8 | PASS vacuous pada target kosong; hasil gate tidak terikat ke isi collector. | **Diperbaiki.** Target kosong = pelanggaran; gate mencetak sha256 LF-normalised yang sama dengan yang dicatat collector di evidence. |
+| C9, D1, L5 | Execution policy `Restricted` menolak perintah dokumentasi. | **Diperbaiki** di dokumentasi: `-ExecutionPolicy RemoteSigned` (hanya untuk proses itu; kebijakan mesin tidak diubah). |
+| C11 | Dokumentasi mengklaim gate "fail-closed, kompatibel PS 5.1/7". | **Diperbaiki.** Teks dikoreksi dengan angka aktual ([06](06-test-plan.md), README, CLAUDE.md). |
+| D2 | Perintah dokumentasi memakai `python3`/`sh`/`pwsh`, yang gagal di Windows bawaan. | **Diperbaiki.** Perintah Windows memakai `python` dan `powershell`. |
+| D3, L7 | CRLF memecah `sh` POSIX. | **Diperbaiki.** `.gitattributes` (`*.sh text eol=lf`). |
+| D4 | Path collector tidak cocok dengan path comparator. | **Terbuka.** `compare`/`persistence` atas evidence mentah selalu FAIL closed sampai lapisan binding didesain ([differential checker](../tools/differential_checker/README.md)). |
+| D5 | README collector menulis ke `$env:TEMP` lalu membaca dari root repo (tidak di-ignore). | **Diperbaiki.** Semua contoh memakai `lab-output\`. |
+| D8 | Reader JSON menerima kunci duplikat (profil berisi `"physical_identity_fallback": true` tetap PASS). | **Diperbaiki.** Kunci duplikat ditolak di semua kedalaman. |
+| D10 | BOM UTF-8 dan UTF-16 ditolak dengan error codec yang membingungkan. | **Diperbaiki.** BOM UTF-8 diterima; UTF-16/32 ditolak dengan pesan jelas. |
+| D11 | Digest `baseline` disebut "fingerprint host", padahal mencakup `case_id` acak dan `collected_at`. | **Diperbaiki** di dokumentasi: digest mengidentifikasi isi file, bukan host. |
+| D13 | Status `unsupported` pada `tpm.cert.endorsement` dilaporkan sebagai leak. | **Diperbaiki.** Dilaporkan "absence not proven". |
+| D14, D15 | Fixture ditulis CRLF; generator crash bila folder belum ada; test memakai code page locale. | **Diperbaiki.** |
+
+Rincian lengkap tiap temuan disimpan di luar repo, karena memuat catatan probe; ringkasan di atas sudah mencakup isinya.
+
+### 3.3 Completeness critic
+
+Critic menemukan celah integrasi dan privasi yang tidak terlihat per dimensi:
+
+| Celah | Status |
+|---|---|
+| Perbaikan antar-dimensi saling bertabrakan (gate tiap dimensi menolak collector dimensi lain). | **Diperbaiki.** Satu desain kanonis; allowlist gate diturunkan ulang dari collector hasil gabungan. |
+| Tidak ada aturan yang mencegah agen AI membaca `lab-output/*` ke dalam konteks model. | **Diperbaiki.** Aturan keras di `CLAUDE.md`, `AGENTS.md`, `docs/09`; perintah baru `lapisid_diff.py summary` yang tidak pernah mencetak nilai. |
+| Sumber SMBIOS mentah tanpa `Add-Type` (`MSSmBios_RawSMBiosTables`) belum dipertimbangkan. | **Diadopsi** sebagai sumber default. |
+| `Add-Type` di PS 5.1 selalu gagal bila path `%TEMP%` memuat karakter di luar code page ANSI. | **Diperbaiki.** Diperiksa sebelum `Add-Type`; bila tidak lolos, baris dicatat `error` dengan catatan "Not attempted". |
+| Module shadowing: modul di folder Documents pengguna bisa menggantikan cmdlet yang sudah disertifikasi gate. | **Diperbaiki.** `PSModulePath` dipin ke `$PSHOME\Modules` sebelum perintah pertama, dan semua perintah ditulis lengkap dengan nama modul. |
+| Klasifikasi kejujuran `lapisid_diff` gagal-terbuka (selain label `synthetic-public` dianggap host). | **Diperbaiki.** `host-collected` hanya bila keempat syarat terpenuhi. |
+| Tidak ada regression test PowerShell/C# di repo. | **Diperbaiki.** `tests/powershell/` (§4.3). |
+| Evidence tidak mencatat collector mana yang membuatnya. | **Diperbaiki.** Blok `collector`: `source_sha256_lf`, versi, edisi PowerShell, `process_64bit`, `language_mode`, switch, daftar perintah. |
+| Status hypervisor/VBS tidak tercatat. | **Diperbaiki.** `platform.hypervisor_present`, `platform.device_guard`, `cpu.virtualization.N`. |
+| Efek samping logging PowerShell (Module Logging dapat merekam PnP ID dari pipeline). | **Dikurangi.** Tidak ada pipeline atas objek CIM/observasi. Pemeriksaan kebijakan logging ditambahkan ke pre-flight ([09](09-lab-readiness-checklist.md) §D). |
+| Python melaporkan FAIL palsu pada path non-ANSI saat stdout di-pipe. | **Diperbaiki.** stdout dikonfigurasi ulang. |
+| Evidence tanpa ACL; hanya dilindungi `.gitignore`. | **Terbuka.** Hanya dokumentasi (simpan di folder privat, tidak tersinkron). |
+| Build MSVC `cpuid_policy.c` diam-diam menjadi stub nol. | **Terbuka.** Butuh desain fail-closed yang tidak memecah build macOS. |
+
+### 3.4 Review akhir
+
+Setelah perbaikan, satu workflow review menemukan 8 masalah. Workflow itu terdiri dari 3 reviewer (collector, gate, serta dokumentasi dan test) dan 1 verifier adversarial. Semua temuan dikonfirmasi verifier dan sudah diperbaiki:
+
+| ID | Temuan | Perbaikan |
+|---|---|---|
+| GATE-1 (tinggi) | Objek yang di-pipe ke `Get-CimInstance` bisa mengisi `-ComputerName`, `-Namespace`, atau `-Filter` lewat binding *by property name*. Akibatnya pin parameter dan query terlewati, dan gate tetap PASS. | Gate menolak setiap pipeline yang meneruskan input ke perintah. Collector sendiri tidak memakai pipeline. |
+| GATE-2 (tinggi) | `switch -File <path>` membaca path apa pun, termasuk UNC, dan gate tetap PASS. | Gate kini memakai allowlist jenis statement/ekspresi: hanya 41 tipe node AST yang dipakai collector. `switch`, `trap`, `do`, `$using:`, redirection, dan jenis lain ditolak. |
+| COL-1 (sedang) | Klaim "satu-satunya yang ditulis adalah file evidence" tidak benar untuk switch opt-in, karena `Add-Type` menulis lalu menghapus file compiler sementara di `%TEMP%`. | Deskripsi collector dan README dikoreksi. |
+| COL-2 (rendah) | PowerShell 32-bit (SysWOW64) lolos pre-flight, karena yang dicek hanya arsitektur OS. | Collector menolak proses 32-bit; ada unit test baru. |
+| COL-3 (rendah) | `tpm.cert.metadata` tidak punya baris sama sekali bila switch-nya tidak dipakai. | Kini tercatat `unsupported`, sama seperti opt-in lain. |
+| DOC-1 (rendah) | `docs/09` dan README menyebut runtime tidak didukung = exit 3, padahal gate keluar dengan exit 1. | Kode exit gate didokumentasikan ulang. |
+| DOC-2 (rendah) | Exit 1 collector hanya dijelaskan sebagai "koleksi tidak lengkap", padahal penolakan pre-flight juga exit 1 dan tidak menulis file. | Semua arti exit 1 kini didokumentasikan: pre-flight, penulisan akhir ditolak, dan koleksi tidak lengkap. |
+| DOC-3 (rendah) | Rincian jumlah cek unit di §4.3 salah: kasus SMBIOS ada 31, bukan 32, dan penolakan ConstrainedLanguage terpisah dari proses anak. | Dikoreksi (§4.3). |
+
+**Celah tambahan dari pengujian ulang gate.** Saat memperbaiki GATE-1/2, ditemukan empat variasi C# yang lolos gate walau hanya memakai identifier yang sudah diizinkan:
+- pointer hasil aritmetika (`IntPtr.Zero + 4096`);
+- `Marshal.Copy` dengan arah terbalik;
+- `cbOutput` yang lebih besar dari buffer;
+- variabel `buffer` yang diganti sebelum dipakai.
+
+Keempatnya membuat kode native menulis di luar buffer yang dimaksud, yaitu di memori proses collector sendiri.
+
+Perbaikannya: setiap blok C# kini dipin dengan SHA-256 teksnya yang sudah direview, sehingga perubahan C# apa pun butuh review ulang. Keempat variasi itu, ditambah 8 mutan untuk aturan baru di atas, masuk ke suite mutasi.
+
+**Putaran serangan kedua tidak menghasilkan data.** Dua agent AI ditugasi mencari mutan collector yang tidak read-only tetapi tetap PASS di gate yang sudah diperketat. Keduanya dihentikan oleh pemeriksaan keamanan platform sebelum menjalankan gate satu kali pun.
+
+Sebagai gantinya, aturan gate untuk jalur yang bisa mengubah variabel tanpa assignment biasa diperiksa dengan membaca kode. Hasilnya:
+- **Sudah ditolak:**
+  - variabel loop `foreach`;
+  - parameter yang membayangi variabel pin;
+  - assignment dengan cast atau prefix scope (`[string]$target`, `$global:target`);
+  - `[ref]` diikuti `.Value =` (assignment ke member ditolak);
+  - common parameter seperti `-OutVariable` dan `-ErrorVariable` (nama parameter di-allowlist persis per perintah);
+  - panggilan statis lewat variabel yang menyimpan tipe;
+  - data section.
+- **Tidak ditolak, tetapi tidak berdampak:** `++`/`--` pada variabel pin tidak dihitung sebagai assignment. Semua variabel pin berupa string, koleksi, atau objek encoder/hash, dan di PowerShell 5.1 operator itu gagal pada tipe tersebut (diuji: string path, string angka, dan `List`). Akibatnya target tulis tidak bisa diubah lewat jalur ini.
+- **Argumen method C#:** dua method C# yang boleh dipanggil (`ReadRsmb()`, `Export()`) tidak menerima argumen, dan nama provider, tabel serta properti tertanam di C# yang di-pin.
+
+Empat mutan regresi ditambahkan untuk jalur yang belum punya mutan: `asg-target-outvariable`, `asg-target-errorvariable`, `asg-target-ref-value`, dan `asg-target-global-scope`.
+
+## 4. Perubahan
+
+### 4.1 Collector `Collect-LapisIdBaseline.ps1` v0.2.0
+
+- **Runtime:** hanya Windows PowerShell 5.1 Desktop x64. PowerShell 7 ditolak dengan pesan eksplisit, karena belum diaudit.
+- **Pre-flight**, berurutan:
+  1. ConstrainedLanguage ditolak.
+  2. `PSModulePath` dipin.
+  3. StrictMode.
+  4. Cek edisi, arsitektur OS, dan proses 64-bit (PowerShell 32-bit ditolak).
+  5. Validasi `-CaseId`.
+  6. Resolusi `-OutputPath` lewat lokasi PowerShell, hanya FileSystem provider.
+  7. UNC/drive jaringan ditolak sebelum ada akses.
+  8. Di dalam repo, wajib di bawah `lab-output\`.
+  9. File yang sudah ada wajib `-Force`.
+- **Sumber default:** CIM dengan `-OperationTimeoutSec 120`, `NetAdapter\Get-NetAdapter -IncludeHidden` (tanpa timeout), dan SMBIOS mentah dari WMI yang diparse di PowerShell sesuai DSP0134.
+- **Run default tidak mengompilasi kode.** `Add-Type` hanya dipakai pada opt-in `-IncludeFirmwareTableApi` (RSMB cross-check) dan `-IncludeTpmPublic` (`PCP_EKPUB`).
+- **Tulisan:** run default hanya menulis file evidence dan foldernya. Dua switch `Add-Type` juga membuat compiler C# menulis lalu menghapus file sementara di `%TEMP%`, berisi sumber C# yang sudah direview dan assembly-nya, tanpa data host.
+- **Status:** setiap path tercatat tepat satu kali dengan status eksplisit (`observed`/`unavailable`/`unsupported`/`error`/`absent`). Nilai kosong tidak pernah tercatat `observed`.
+- **Hasil:** collector mencetak jumlah per status, sha256 evidence, dan sha256 sumbernya.
+- **Exit 1** punya tiga arti:
+  - pre-flight menolak ("No data was collected"): tidak ada file yang ditulis;
+  - penulisan akhir ditolak karena file evidence muncul selama koleksi dan `-Force` tidak dipakai: hasil run tidak ditulis;
+  - koleksi tidak lengkap (`collector.aborted.<seksi>`): file tetap ditulis, tetapi tidak boleh dipakai sebagai baseline.
+
+### 4.2 Gate `audit-collector-readonly.ps1`
+
+Gate tetap **statis**: mem-parse collector dengan AST PowerShell dan tidak pernah menjalankannya. Gate kini berupa **allowlist**; semua hal berikut harus tercantum persis:
+
+- perintah lengkap dengan nama modul, beserta parameternya;
+- query CIM sebagai kombinasi namespace, kelas, dan filter;
+- tipe .NET;
+- pemanggilan member statis dan instance, dengan argumen path dipin;
+- receiver untuk `GetString`, `GetBytes`, dan `ComputeHash`;
+- target assignment;
+- pin `PSModulePath`: tepat satu, top-level, sebelum perintah pertama;
+- jenis statement/ekspresi: hanya 41 tipe node AST yang dipakai collector;
+- tidak ada pipeline yang meneruskan input ke perintah;
+- DLL, `extern`, dan identifier C# tertanam (lexer C#, pasangan DllImport/extern, 80 identifier);
+- teks setiap blok C#, dipin dengan SHA-256 versi yang sudah direview.
+
+Selain itu = pelanggaran (exit 2). Error parse = exit 3. Runtime tidak didukung atau target tidak ditemukan = exit 1, tanpa verdict. Redirection, invocation dinamis non-literal, dan `using module` ditolak. Gate juga menolak runtime selain Windows PowerShell 5.1 Desktop, dan mencetak sha256 LF-normalised collector.
+
+### 4.3 Test baru dan tooling Python
+
+- `tests/powershell/Test-ReadOnlyGate.ps1`: suite mutasi. Collector asli harus PASS, dan setiap mutan harus ditolak dengan alasan yang ditargetkan. Total **160 cek**: 153 mutan, 3 varian positif, perintah default terdokumentasi, dan 3 cek exit code.
+- `tests/powershell/Test-CollectorUnits.ps1`: **95 cek** tanpa query host:
+  - helper collector;
+  - 31 kasus parser SMBIOS sintetis;
+  - kompilasi kedua blok C# (namespace diganti);
+  - 9 kasus `TpmPublic.CheckRsaPublic` sintetis (Export tidak pernah dipanggil);
+  - 8 penolakan pre-flight lewat proses anak di repo sintetis sementara, termasuk proses PowerShell 32-bit, ditambah 1 penolakan ConstrainedLanguage lewat runspace.
+- Python (tetap kompatibel 3.9):
+  - reader JSON bersama: tolak kunci duplikat dan UTF-16/32;
+  - validasi status dan nilai kosong;
+  - klasifikasi kejujuran yang ketat;
+  - perintah `summary`;
+  - `baseline` FAIL untuk evidence host yang tidak lengkap;
+  - normalisasi MAC ketat;
+  - EK via SPKI SHA-256;
+  - `persistence` mewajibkan `case_id` berbeda dan `collected_at` lebih lambat;
+  - writer LF;
+  - fixture deterministik dari profil yang sudah di-commit.
+- Hasilnya unit test 30 → **75**, dan negative control self-test 10 → **11**.
+
+## 5. Hasil aktual (2026-12-14, host §1)
+
+| Pemeriksaan | Hasil |
+|---|---|
+| Gate, perintah terdokumentasi tanpa `-Path` | **PASS**, exit 0. Ringkasan: 125 perintah, 91 pemanggilan member, 2 blok C#. sha256(LF) collector `b90c2fa1bd22e1588230f63fcf910527162ecedc9e1456061de7594a06833281`. |
+| `Test-ReadOnlyGate.ps1` | **PASS** 160 cek; 153 mutan ditolak dengan alasan yang ditargetkan. |
+| 116 sampel negatif lama (parse-only, tidak pernah dieksekusi) | Semua ditolak, baik oleh gate sebelum review akhir maupun gate final: exit 2 = 110, exit 3 = 6 pada kedua run. Sampel ditulis untuk desain lama, jadi sebagian ditolak karena alasan insidental. |
+| `Test-CollectorUnits.ps1` | **PASS** 95 cek. |
+| `lapisid_profiles.py validate` | **PASS** |
+| `python -m unittest discover -s tests/unit` | **75 OK**; juga OK di bawah `-W error -X dev`. |
+| `lapisid_diff.py self-test` | **PASS_NEGATIVE_CONTROLS**, 11 kontrol. |
+| `compare` fixture leak (`--allow-fixtures`) | **FAIL** (exit 1) sesuai harapan: leak NIC permanent terdeteksi. |
+| Kompatibilitas Python 3.9 | Tata bahasa OK: 5 file diparse dengan `ast.parse(feature_version=(3, 9))`. API pustaka hanya diperiksa manual; tidak ada interpreter 3.9 di host ini. |
+
+**Run terkontrol collector (non-elevated, tanpa opt-in).**
+
+Perintah: `powershell -NoProfile -ExecutionPolicy RemoteSigned -File tools\baseline_collector\Collect-LapisIdBaseline.ps1 -OutputPath .\lab-output\baseline.nonelevated.json`. Run final menambahkan `-Force`, karena file dari run pertama sudah ada.
+
+- Exit 0, ±10 detik.
+- 74 observasi: **observed 48, unavailable 13, unsupported 12, error 1, absent 0**.
+- `collection_complete=true`, `elevated=false`.
+- sha256 sumber di evidence (`b90c2fa1…`) sama dengan digest gate.
+- Run pertama, sebelum review akhir (sumber `c5533ee6…`), memberi 73 observasi dengan 11 `unsupported`. Selisihnya hanya baris `tpm.cert.metadata` yang baru (COL-3).
+
+Rincian status:
+- **1 `error`:** `wmi.tpm.properties` (AccessDenied). Ini wajar tanpa elevasi.
+- **13 `unavailable`:**
+  - `raw.smbios.type2.asset_tag`: firmware mengosongkan field ini.
+  - 12 baris `nic.active.N`/`nic.permanent.N`: adapter tersembunyi tanpa alamat MAC.
+- **12 `unsupported`:**
+  - jalur yang memang belum diimplementasi: 4 protokol storage, PSN CPU, command TPM, raw NV sertifikat TPM, USB descriptor, NIC EEPROM;
+  - tiga jalur opt-in yang switch-nya tidak dipakai: `raw.smbios.rsmb_crosscheck`, `tpm.ek.rsa_public`, `tpm.cert.metadata`.
+
+`lapisid_diff.py summary` dan `baseline` atas file itu: **PASS**, `evidence_kind=host-collected`.
+
+**Konsistensi tanpa nilai.** Skrip pembanding mencetak boolean saja. Pembandingan ini dihitung pada run pertama; kode SMBIOS dan WMI tidak berubah sesudahnya.
+- serial SMBIOS mentah Type 1/2/3 sama persis dengan nilai WMI;
+- Type 4 Version sama dengan `cpu.brand_string.0`;
+- `raw.smbios.uuid_le` sama dengan `wmi.system.uuid` **hanya** bila tiga field pertamanya dibaca little-endian (dibaca big-endian: tidak sama).
+
+Ini konsisten dengan DSP0134 2.6+ dan dengan aturan endianness proyek. Ini bukti L1 (perangkat lunak atas data nyata), **bukan** bukti mediasi.
+
+Nilai digest evidence sengaja tidak dicantumkan. File evidence tetap privat di `lab-output/` (di-ignore Git).
+
+## 6. Batas dan yang belum diuji
+
+- **PowerShell 7 belum diuji** (`pwsh` tidak terpasang). Collector dan gate menolak runtime selain Windows PowerShell 5.1 Desktop sampai audit PS 7 dilakukan. Aturan C# khusus PS 7 di gate berdasarkan spesifikasi, bukan uji.
+- **Run elevated dan ketiga switch opt-in belum dijalankan** oleh audit ini. Ketiganya adalah `-IncludeFirmwareTableApi`, `-IncludeTpmPublic`, dan `-IncludeTpmCertificateMetadata`. Run elevated dijalankan pemilik host sesuai [09](09-lab-readiness-checklist.md) §D. Blok C#-nya hanya diuji kompilasi dan, untuk `CheckRsaPublic`, dengan data sintetis.
+- **Aturan struktural baru di gate belum diserang secara independen.** Aturan itu adalah allowlist tipe node, larangan pipeline, dan pin SHA-256 C#. Putaran serangan kedua tidak berjalan (§3.4), jadi cakupannya saat ini adalah 153 mutan, korpus 116 sampel lama, dan pembacaan kode.
+- **Gate adalah bukti statis.** Gate tidak membuktikan perilaku fungsi native atau provider CIM saat runtime; asumsi read-only P/Invoke (`GetSystemFirmwareTable`, `NCrypt*`) tetap review manual.
+- **Pengaman jaringan terbatas.** Penolakan UNC/drive jaringan tidak mendeteksi junction/symlink lokal yang menunjuk ke share.
+- **Tanpa timeout:** `Get-NetAdapter` (tidak punya parameter timeout).
+- **Path collector ≠ path comparator (D4).** `compare`/`persistence` atas evidence mentah selalu FAIL closed sampai lapisan binding didesain. Keduanya memang belum boleh dijalankan sebelum ada mediasi nyata.
+- **Binding USB/NIC** di comparator masih memakai perangkat pertama profil.
+- **Pemeriksaan C native** (`test-native.sh`, `compile-check.sh`) tidak bisa dijalankan di host ini (tanpa clang). Hasil PASS terakhir berasal dari macOS.
+- **Masih terbuka:** ACL evidence dan stub CPUID MSVC (§3.3).
+
+Item yang diblokir hardware (#3, #4, #5) tidak disentuh dan tidak diklaim.

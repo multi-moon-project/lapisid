@@ -1,5 +1,98 @@
 # Progress
 
+## 2026-12-14 — Audit runtime Windows PowerShell 5.1: collector, gate, tooling Python
+
+Roadmap #2 dikerjakan pada host Windows 10 x64 nyata, non-elevated: Windows PowerShell 5.1.19041 dan Python 3.14.3. Rincian lengkap, termasuk tabel temuan, ada di [`docs/10-windows-runtime-audit-2026-12-14.md`](docs/10-windows-runtime-audit-2026-12-14.md). Semua hasil di bawah adalah **L0/L1**; tidak ada boot, VMM, atau mediasi.
+
+**Temuan.**
+- Probe langsung menemukan 8 masalah (L1–L8). Yang terberat:
+  - perintah gate yang didokumentasikan gagal di PS 5.1;
+  - C# SMBIOS di collector tidak terkompilasi, sehingga **collector mati tanpa output**;
+  - header SMBIOS 8 byte tidak dilewati;
+  - `raw.smbios.table` tercatat ganda;
+  - execution policy bawaan `Restricted` menolak semua perintah dokumentasi;
+  - nama NCrypt EK salah.
+- Workflow audit 4 dimensi (finder + verifier adversarial + completeness critic) menghasilkan 55 temuan bernomor. Semua terkonfirmasi kecuali D7, yang dibantah.
+- Klaim lama "gate fail-closed, kompatibel PS 5.1/7" **tidak benar**: gate memakai denylist yang bisa diakali, dan PS 7 tidak pernah diuji. Koreksi dicatat di `docs/08`.
+
+**Perbaikan.**
+- **Collector v0.2.0**, hanya Windows PowerShell 5.1 Desktop:
+  - SMBIOS mentah dari WMI `MSSmBios_RawSMBiosTables`, diparse di PowerShell sesuai DSP0134, sehingga run default tidak mengompilasi kode;
+  - RSMB dan EK publik (`PCP_EKPUB`) hanya lewat switch opt-in;
+  - `PSModulePath` dipin dan semua perintah ditulis lengkap dengan nama modul;
+  - mode bahasa dicek paling awal; PowerShell 7, OS non-x64, dan proses PowerShell 32-bit ditolak;
+  - setiap path tepat satu kali dengan status eksplisit; kegagalan hanya membatalkan seksinya;
+  - pengaman `-OutputPath`: UNC ditolak, wajib `lab-output\` di dalam repo, `-Force` untuk menimpa;
+  - provenance: `source_sha256_lf`, runtime, switch;
+  - status VBS/hypervisor dicatat.
+- **Gate** didesain ulang menjadi allowlist statis:
+  - perintah lengkap dengan nama modul beserta parameter, dan query CIM (namespace/kelas/filter);
+  - member, tipe, receiver, dan assignment yang dipin;
+  - pin `PSModulePath`;
+  - lexer C# dengan allowlist identifier, ditambah pin SHA-256 untuk setiap blok C# yang sudah direview;
+  - allowlist jenis statement/ekspresi (41 tipe node AST) dan larangan pipeline;
+  - menolak runtime selain PS 5.1 Desktop;
+  - mencetak sha256 sumber.
+- **Python** (tetap kompatibel 3.9):
+  - reader JSON bersama yang menolak kunci duplikat dan UTF-16/32;
+  - validasi status dan nilai kosong;
+  - klasifikasi kejujuran ketat (`host-collected` hanya bila keempat syarat terpenuhi);
+  - perintah baru `summary` yang tidak pernah mencetak nilai;
+  - `baseline` FAIL untuk evidence host yang tidak lengkap;
+  - MAC ketat (menerima format `PermanentAddress`);
+  - EK dibandingkan lewat SPKI SHA-256;
+  - `persistence` mewajibkan `case_id` berbeda dan waktu lebih lambat;
+  - writer LF dan fixture deterministik.
+- **Repo:**
+  - `.gitattributes` (`*.sh` LF) dan `.vscode/` di-ignore;
+  - aturan baru di `CLAUDE.md`/`AGENTS.md`: evidence host **tidak pernah** dibaca ke konteks AI;
+  - perintah Windows memakai `powershell -NoProfile -ExecutionPolicy RemoteSigned` dan `python`.
+
+**Review akhir.**
+- Workflow review (3 reviewer dan 1 verifier, effort medium) menemukan 8 masalah. Semuanya terkonfirmasi dan sudah diperbaiki.
+- Dua di antaranya berderajat tinggi, dan keduanya membuat gate tetap PASS:
+  - objek yang di-pipe bisa mengisi `-ComputerName`/`-Namespace`/`-Filter` pada `Get-CimInstance` tanpa terlihat oleh pin;
+  - `switch -File` bisa membaca path apa pun.
+- Empat variasi C# yang hanya memakai identifier yang diizinkan juga lolos gate. Karena itu setiap blok C# kini dipin dengan SHA-256 teksnya.
+- Putaran serangan kedua oleh dua agent AI dihentikan oleh pemeriksaan keamanan platform sebelum menjalankan gate, jadi tidak ada data. Jalur yang bisa mengubah variabel tanpa assignment biasa diperiksa lewat pembacaan kode, lalu empat mutan regresi ditambahkan.
+- Rincian ada di `docs/10` §3.4.
+
+**Verifikasi (Windows, 2026-12-14).**
+
+| Pemeriksaan | Hasil |
+|---|---|
+| Gate, perintah terdokumentasi | **PASS**: 125 perintah, 91 pemanggilan member, 2 blok C#; sha256(LF) collector `b90c2fa1…` |
+| `tests/powershell/Test-ReadOnlyGate.ps1` (baru) | **PASS 160 cek**: 153 mutan ditolak dengan alasan yang ditargetkan |
+| 116 sampel negatif sintetis parse-only | semua ditolak (exit 2 = 110, exit 3 = 6) |
+| `tests/powershell/Test-CollectorUnits.ps1` (baru) | **PASS 95 cek**, tanpa query host |
+| `validate` | PASS |
+| unittest | **75 OK** (sebelumnya 30), juga di bawah `-W error -X dev` |
+| `self-test` | **11 kontrol** (sebelumnya 10) |
+
+**Run terkontrol collector** (non-elevated, tanpa opt-in):
+- Versi final: exit 0, 74 observasi: observed 48, unavailable 13, unsupported 12, error 1, absent 0.
+- Run pertama sebelum review akhir memberi 73 observasi dan 11 `unsupported`. Selisihnya hanya baris `tpm.cert.metadata` yang baru.
+- Satu-satunya `error` adalah `wmi.tpm.properties` (AccessDenied tanpa elevasi). `collection_complete=true`.
+- `summary`/`baseline`: PASS, `evidence_kind=host-collected`.
+- Perbandingan boolean tanpa nilai:
+  - serial SMBIOS mentah = WMI;
+  - UUID mentah = WMI **hanya** bila dibaca little-endian.
+- Evidence tetap privat di `lab-output/` dan tidak pernah dibuka ke konteks AI.
+
+**Belum diuji (tidak diklaim):**
+- **PowerShell 7:** `pwsh` tidak terpasang; collector dan gate menolaknya.
+- **Run elevated** dan **ketiga switch opt-in:** untuk dijalankan pemilik host.
+- **`test-native.sh`/`compile-check.sh` di Windows:** tanpa Clang; kode C tidak berubah.
+- **`compare`/`persistence`:** path collector belum dipetakan ke binding profil, dan memang belum boleh dijalankan sebelum ada mediasi.
+- **Aturan struktural baru di gate** (allowlist tipe node, larangan pipeline, pin SHA-256 C#) belum diserang secara independen; lihat `docs/10` §3.4.
+
+**Masih terbuka:**
+- ACL evidence (dokumentasi saja);
+- stub CPUID MSVC;
+- binding USB/NIC di comparator (`devices[0]`/`adapters[0]`).
+
+Masih diblokir hardware (tidak dikerjakan, tidak diklaim): #3, #4, #5.
+
 ## 2026-12-14 — Publikasi GitHub + dokumentasi onboarding agen AI
 
 Repo diinisialisasi sebagai Git dan dipublikasikan ke GitHub publik: <https://github.com/multi-moon-project/lapisid>.
@@ -82,7 +175,7 @@ Host pengembangan macOS, Python 3.9.6 dan Clang tersedia; PowerShell/Windows/UEF
 ### Pekerjaan berikutnya
 
 1. Selesaikan dan uji komponen fondasi serta perbaiki temuan unit test.
-2. Audit collector pada Windows PowerShell 5.1 dan PowerShell 7; review semua query tetap read-only.
+2. Audit collector pada Windows PowerShell 5.1 dan PowerShell 7; review semua query tetap read-only. **Status 2026-12-14:** Windows PowerShell 5.1 non-elevated selesai (`docs/10`); run elevated, switch opt-in, dan PowerShell 7 belum.
 3. Sediakan host UEFI development, tool-chain/signing, recovery USB, disk laboratorium kosong dan backup terverifikasi.
 4. Pilih satu controller NVMe laboratorium, dokumentasikan revision serta command/response aktual sebelum menulis mediator.
 5. Implementasikan UEFI loader minimal dengan CPUID read-through; boot/reboot/stability gate wajib lulus sebelum mediator.

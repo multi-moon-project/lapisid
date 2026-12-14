@@ -1,6 +1,8 @@
 import copy
 import importlib.util
 import json
+import subprocess
+import tempfile
 import unittest
 import sys
 import uuid
@@ -8,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
+from lapisid_profiles import read_utf8_json, write_json_lf
 
 if importlib.util.find_spec("cryptography") is not None:
     from lapisid_profiles import ProfileError, load_profile, validate_profile
@@ -21,10 +24,94 @@ def profile_data():
     return json.loads((ROOT / "tests/fixtures/lab-profile.json").read_text(encoding="utf-8"))
 
 
+class SharedJsonReaderTests(unittest.TestCase):
+    """The one JSON reader used for profiles and evidence (no cryptography needed)."""
+
+    def read(self, data):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "input.json"
+            path.write_bytes(data)
+            return read_utf8_json(path)
+
+    def test_utf8_bom_is_only_a_signature(self):
+        self.assertEqual(self.read(b'\xef\xbb\xbf{"a": [1, "x"]}'), self.read(b'{"a": [1, "x"]}'))
+
+    def test_wide_encodings_refused(self):
+        text = '{"a": 1}'
+        for data in (text.encode("utf-16"), text.encode("utf-16-le"), text.encode("utf-16-be"),
+                     text.encode("utf-32"), text.encode("utf-32-le")):
+            with self.assertRaisesRegex(ValueError, "UTF-16/UTF-32 file refused"):
+                self.read(data)
+
+    def test_invalid_utf8_refused_without_echoing_bytes(self):
+        with self.assertRaises(ValueError) as caught:
+            self.read('{"a": "caf\u00e9"}'.encode("cp1252"))
+        self.assertIn("not valid UTF-8 (byte offset", str(caught.exception))
+        self.assertNotIn("0xe9", str(caught.exception))
+
+    def test_duplicate_keys_refused_at_any_depth(self):
+        for data in (b'{"a": 1, "a": 2}', b'{"a": {"b": 1, "b": 1}}', b'[{"x": {"y": [{"k": 1, "k": 2}]}}]'):
+            with self.assertRaisesRegex(ValueError, "duplicate JSON object key"):
+                self.read(data)
+
+    def test_deeply_nested_json_refused_without_recursion_error(self):
+        depth = 50000
+        data = ('{"schema":' + "[" * depth + "]" * depth + "}").encode("ascii")
+        with self.assertRaisesRegex(ValueError, "JSON nesting too deep"):
+            self.read(data)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "deep.json"
+            path.write_bytes(data)
+            command = [sys.executable, str(ROOT / "tools/lapisid_profiles.py"), "validate", str(path)]
+            result = subprocess.run(command, text=True, encoding="utf-8", capture_output=True, check=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("[FAIL]", result.stderr)
+        self.assertIn("nesting too deep", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_invalid_json_reports_position(self):
+        with self.assertRaisesRegex(ValueError, "invalid JSON .*line 1"):
+            self.read(b'{"a": }')
+
+    def test_writer_uses_lf_and_creates_directories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "a" / "b" / "out.json"
+            write_json_lf(path, {"k": ["v", 1]})
+            data = path.read_bytes()
+        self.assertNotIn(b"\r", data)
+        self.assertTrue(data.endswith(b"}\n"))
+
+
 @unittest.skipUnless(load_profile is not None, "cryptography package needed for synthetic public-key validation")
 class ProfileTests(unittest.TestCase):
     def test_valid_fixture(self):
         self.assertEqual(load_profile(ROOT / "tests/fixtures/lab-profile.json")["mode"], "stable")
+
+    def test_duplicate_fallback_key_fails_validate(self):
+        text = (ROOT / "tests/fixtures/lab-profile.json").read_bytes().decode("utf-8")
+        needle = '"physical_identity_fallback": false,'
+        self.assertEqual(text.count(needle), 1)
+        doubled = text.replace(needle, '"physical_identity_fallback": true, ' + needle)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "dup-profile.json"
+            path.write_bytes(doubled.encode("utf-8"))
+            with self.assertRaisesRegex(ProfileError, "duplicate JSON object key"):
+                load_profile(path)
+            command = [sys.executable, str(ROOT / "tools/lapisid_profiles.py"), "validate", str(path)]
+            result = subprocess.run(command, text=True, encoding="utf-8", capture_output=True, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("[FAIL]", result.stderr)
+        self.assertNotIn("[PASS]", result.stdout)
+
+    def test_profile_with_utf8_bom_validates(self):
+        data = (ROOT / "tests/fixtures/lab-profile.json").read_bytes()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bom-profile.json"
+            path.write_bytes(b"\xef\xbb\xbf" + data)
+            self.assertEqual(load_profile(path), profile_data())
+            path.write_bytes(data.decode("utf-8").encode("utf-16"))
+            with self.assertRaisesRegex(ProfileError, "UTF-16"):
+                load_profile(path)
 
     def assert_invalid(self, mutate):
         data = copy.deepcopy(profile_data())

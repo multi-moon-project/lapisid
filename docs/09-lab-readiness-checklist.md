@@ -2,7 +2,7 @@
 
 Status: **pre-flight, belum ada yang tervalidasi.** Dokumen ini merangkum prasyarat dari [07 — Recovery](07-recovery.md) dan [05 — Storage](05-storage-command-coverage.md) menjadi satu daftar actionable, lalu menjelaskan langkah tooling read-only yang **bisa** dijalankan di host Windows pada tahap fondasi sekarang. Keberadaan dokumen ini tidak membuktikan boot, mediasi, atau rollback apa pun (lihat [01 — Acceptance gates](01-requirements.md) dan [06 — Test plan](06-test-plan.md)).
 
-Pada tahap sekarang, yang dapat dijalankan di Windows hanyalah **observasi read-only** (collector + gate + fingerprint baseline). Loader UEFI, hypervisor, dan mediator masih skeleton inert; tidak ada yang mem-boot atau mengubah identitas. Jangan menjalankan apa pun dari dokumen ini pada mesin produksi atau mesin utama.
+Pada tahap sekarang, yang dapat dijalankan di Windows hanyalah **observasi read-only** (gate, collector, lalu ringkasan dan digest baseline). Loader UEFI, hypervisor, dan mediator masih skeleton inert; tidak ada yang mem-boot atau mengubah identitas. Jangan menjalankan apa pun dari dokumen ini pada mesin produksi atau mesin utama.
 
 ## A. Pra-syarat keselamatan (wajib sebelum eksperimen UEFI)
 
@@ -19,7 +19,7 @@ Ini belum diperlukan untuk observasi read-only, tetapi **wajib** sebelum tahap b
 
 - [ ] Mesin lab khusus (bukan Mac utama, bukan PC produksi), boleh gagal boot tanpa dampak.
 - [ ] Disk/namespace **kosong milik lab** untuk slice storage; dipastikan tidak memuat data penting.
-- [ ] Penyimpanan evidence rahasia disiapkan: output collector memuat serial/EK/MAC dan **di-ignore Git** (`lab-output/`), bukan backup.
+- [ ] Penyimpanan evidence rahasia disiapkan: output collector memuat serial/EK/MAC dan **di-ignore Git** (`lab-output/`), bukan backup. Evidence tidak pernah dibuka di asisten AI atau editor dengan fitur AI (lihat §D).
 
 ## C. Pemilihan controller NVMe (prasyarat sebelum menulis mediator storage)
 
@@ -37,27 +37,86 @@ Catatan: allowlist mediator adalah **controller + firmware persis**, bukan sekad
 
 ## D. Langkah read-only yang bisa dijalankan sekarang (Windows)
 
-Urutan ini aman di tahap fondasi — semuanya read-only dan tidak menyentuh boot chain. PowerShell 5.1 bawaan Windows sudah cukup; PowerShell 7 juga didukung.
+Semua langkah di bawah read-only dan tidak menyentuh boot chain.
 
-1. **Verifikasi gate read-only collector** (fail-closed; harus `PASS`):
+**Runtime yang didukung:** hanya **Windows PowerShell 5.1** bawaan Windows (`powershell.exe`, edisi Desktop, x64). PowerShell 7 belum diaudit, dan collector maupun gate menolaknya. Hasil audit runtime: [10 — Audit runtime Windows](10-windows-runtime-audit-2026-12-14.md).
+
+**Cara menjalankan:**
+- Jalankan dari root repo, selalu lewat **proses `powershell.exe` baru** seperti pada perintah di bawah.
+- `-ExecutionPolicy RemoteSigned` hanya berlaku untuk proses itu; kebijakan mesin (bawaan `Restricted`) tidak diubah.
+- Jangan menjalankan collector dengan dot-source atau `&` di sesi yang sudah terbuka, karena collector mem-pin `PSModulePath` untuk prosesnya sendiri.
+
+> **Privasi (wajib, juga untuk agen AI).**
+> - File evidence (`lab-output\…`) berisi serial, UUID, MAC, dan data TPM host nyata. Jangan membukanya di asisten AI atau editor dengan fitur AI (Read/cat/Get-Content/preview), jangan menempelkannya ke chat, dan jangan commit.
+> - Yang boleh dibagikan hanya baris status di akhir run collector serta keluaran `python tools\lapisid_diff.py summary <file>` dan `baseline <file>`. Keduanya tidak memuat nilai.
+
+0. **Pre-flight host.** Sekali per host; semuanya read-only.
+   - **Kebijakan logging PowerShell.** Jika Module Logging, Script Block Logging, atau Transcription aktif, log Windows dapat ikut merekam isi run; putuskan dulu apakah itu dapat diterima. Perintah ini tidak mencetak apa pun bila tidak ada kebijakan:
+     ```powershell
+     Get-ChildItem -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell', 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\PowerShell' -ErrorAction SilentlyContinue
+     ```
+   - **Path `%TEMP%`.** Path ini harus bisa direpresentasikan dalam code page ANSI. Jika tidak, switch opt-in yang memakai `Add-Type` dicatat `error` ("Not attempted"); run default tidak terpengaruh. Hasil `True` berarti aman:
+     ```powershell
+     $t = [IO.Path]::GetTempPath(); $e = [Text.Encoding]::Default; $e.GetString($e.GetBytes($t)) -ceq $t
+     ```
+   - **Lokasi evidence.** `lab-output\` di-ignore Git, tetapi tidak dilindungi ACL. Jika repo berada di folder tersinkron (OneDrive dan sejenisnya) atau di lokasi yang bisa dibaca semua pengguna, tulis evidence ke folder lokal privat di luar repo. Collector menerima path lokal mana pun di luar repo.
+   - **Status hypervisor/VBS** tidak perlu dicek terpisah. Collector mencatatnya sendiri (`platform.hypervisor_present`, `platform.device_guard`, `cpu.virtualization.N`).
+
+1. **Gate read-only.** Harus `PASS`, exit 0:
    ```powershell
-   powershell -NoProfile -File tools\audit-collector-readonly.ps1
+   powershell -NoProfile -ExecutionPolicy RemoteSigned -File tools\audit-collector-readonly.ps1
    ```
-   (PowerShell 7 juga bisa: ganti `powershell` dengan `pwsh`.)
-   Gate mem-*parse* (bukan menjalankan) collector dan gagal bila ada cmdlet/anggota/P-Invoke non-read-only. Jalankan ini **sebelum** mempercayai collector.
+   - Gate mem-*parse* collector, tidak menjalankannya, lalu memeriksa setiap perintah, query CIM, member .NET, assignment, dan token C# tertanam terhadap allowlist.
+   - Catat `sha256(LF-normalised)` yang dicetak.
+   - Kode exit:
+     - 2 = pelanggaran;
+     - 3 = error parse;
+     - 1 = runtime tidak didukung atau target tidak ditemukan (tanpa verdict).
+   - Selain exit 0, **jangan** jalankan collector.
 
-2. **Ambil baseline fisik** (jalankan sebagai Administrator; tulis ke lokasi lab, bukan repo):
+   Opsional, regression suite gate dan collector (tidak ada query host):
    ```powershell
-   powershell -NoProfile -File tools\baseline_collector\Collect-LapisIdBaseline.ps1 -OutputPath .\lab-output\baseline.json
+   powershell -NoProfile -ExecutionPolicy RemoteSigned -File tests\powershell\Test-ReadOnlyGate.ps1
+   powershell -NoProfile -ExecutionPolicy RemoteSigned -File tests\powershell\Test-CollectorUnits.ps1
    ```
-   Di layar hanya tampil 2 baris status + ringkasan error query bila ada; seluruh hasil masuk ke file JSON. Perlakukan file sebagai **data host privat**.
 
-3. **Fingerprint baseline** (deterministik, tanpa membocorkan nilai):
+2. **Baseline fisik.** Tulis ke lokasi lab, bukan ke file yang dilacak Git:
    ```powershell
+   powershell -NoProfile -ExecutionPolicy RemoteSigned -File tools\baseline_collector\Collect-LapisIdBaseline.ps1 -OutputPath .\lab-output\baseline.json
+   ```
+   Ada dua jenis run:
+   - **Non-elevated** (PowerShell biasa): sudah diaudit ([10](10-windows-runtime-audit-2026-12-14.md) §5). Yang diharapkan: `wmi.tpm.properties` = `error` (AccessDenied), baris lain `observed`, `unavailable`, atau `unsupported`.
+   - **Elevated** ("Run as Administrator"): baseline lengkap, **belum diaudit**. Laporkan hasil pertamanya sebagai temuan, dengan status saja.
+
+   Collector menolak, dengan pesan eksplisit:
+   - ConstrainedLanguage;
+   - runtime selain Windows PowerShell 5.1 Desktop, OS selain x64, atau proses PowerShell 32-bit;
+   - path UNC atau drive jaringan;
+   - path di dalam repo di luar `lab-output\`;
+   - file yang sudah ada, kecuali diberi `-Force`.
+
+   Switch opt-in **belum diaudit runtime**; pakai hanya bila diperlukan:
+   - `-IncludeFirmwareTableApi`: cross-check tabel SMBIOS lewat RSMB.
+   - `-IncludeTpmPublic`: EK publik via `PCP_EKPUB`.
+   - `-IncludeTpmCertificateMetadata`: metadata sertifikat EK; butuh elevated.
+
+   Di layar tampil jumlah per status, `collection_complete`, sha256 evidence, dan sha256 sumber collector. **sha256 sumber harus sama dengan digest gate di langkah 1.**
+
+   Exit 1 berarti run ini tidak menghasilkan baseline yang layak. Penyebabnya salah satu dari tiga:
+   - **Pre-flight menolak.** Pesannya diakhiri "No data was collected", dan tidak ada file yang ditulis.
+   - **Penulisan akhir ditolak.** Tanpa `-Force`, collector tidak menimpa file evidence yang muncul selama koleksi berlangsung, jadi hasil run ini tidak ditulis.
+   - **Koleksi tidak lengkap.** Setelah ringkasan status tercetak `Aborted sections: …`, dan evidence mencatat `collector.aborted.<seksi>`. File tetap ditulis, tetapi jangan dipakai sebagai baseline.
+
+3. **Ringkasan tanpa nilai dan digest:**
+   ```powershell
+   python tools\lapisid_diff.py summary .\lab-output\baseline.json
    python tools\lapisid_diff.py baseline .\lab-output\baseline.json
    ```
+   - `summary` mencetak status, path, group, dan source per observasi, **tanpa nilai**.
+   - `baseline` memvalidasi struktur lalu mencetak sha256 atas JSON kanonis seluruh file. Digest ini mengidentifikasi **isi file** dan berubah tiap run karena `case_id` dan `collected_at`; ia **bukan** fingerprint host.
+   - Keduanya FAIL bila evidence host tidak lengkap (`collection_complete` bukan `true`).
 
-4. **Belum bisa dijalankan** (butuh loader/mediator aktif, tahap berikutnya): `compare` (baseline vs active) dan `persistence` (lintas reboot). Jangan laporkan hasil ini sampai ada mediasi nyata.
+4. **Belum bisa dijalankan** (butuh loader/mediator aktif, tahap berikutnya): `compare` (baseline vs active) dan `persistence` (lintas reboot). Jangan laporkan hasil keduanya sampai ada mediasi nyata. Atas evidence mentah collector, keduanya memang FAIL closed karena lapisan binding path belum ada ([differential checker](../tools/differential_checker/README.md)).
 
 ## E. Acceptance gate & tingkat bukti (pengingat)
 
@@ -67,14 +126,16 @@ Tingkat bukti ([06](06-test-plan.md) §Tingkat bukti):
 
 | Level | Dibuktikan | Status sekarang |
 |---|---|---|
-| L0 | Schema/unit/negative test sintetis | ✅ tercapai (di macOS) |
-| L1 | Static compile + parser/fixture + gate read-only statis | ✅ tercapai |
+| L0 | Schema/unit/negative test sintetis | ✅ tercapai (macOS; Windows 2026-12-14) |
+| L1 | Static compile + parser/fixture + gate read-only statis | ✅ tercapai: compile-check di macOS; gate + run collector non-elevated di Windows PS 5.1 ([10](10-windows-runtime-audit-2026-12-14.md)) |
 | L2 | UEFI+VMM read-through, boot/reboot stability lab | ❌ butuh hardware |
 | L3 | Differential observed + persistence + negative leak | ❌ butuh hardware |
 | L4 | Compatibility/function/integrity pada matrix didukung | ❌ butuh hardware |
 
-**Dilarang melaporkan L3/L4 dari bukti L0/L1.** Observasi read-only di bagian D adalah L0/L1; ia memberi baseline + fingerprint, bukan bukti mediasi.
+**Dilarang melaporkan L3/L4 dari bukti L0/L1.** Observasi read-only di bagian D adalah L0/L1; ia memberi baseline dan digest isi file, bukan bukti mediasi.
 
 ## F. Gate lanjutan
 
-Boot normal dan recovery sama-sama harus diverifikasi di lab sebelum mengklaim deployment/boot/rollback. Audit runtime collector pada Windows nyata tetap disyaratkan sebelum baseline produksi — gate statis `audit-collector-readonly.ps1` tidak menggantikannya.
+Boot normal dan recovery sama-sama harus diverifikasi di lab sebelum mengklaim deployment/boot/rollback.
+
+Audit runtime collector sudah dilakukan untuk Windows PowerShell 5.1 non-elevated tanpa switch opt-in ([10](10-windows-runtime-audit-2026-12-14.md)). Run elevated, ketiga switch opt-in, dan PowerShell 7 **belum diaudit**; ketiganya disyaratkan sebelum baseline produksi. Gate statis `audit-collector-readonly.ps1` tidak menggantikan audit runtime.

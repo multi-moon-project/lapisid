@@ -9,17 +9,24 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import secrets
+import sys
 import uuid
 from pathlib import Path
+
+# tools/ goes on sys.path BEFORE the sibling imports, so they also work under `python -P`.
+_TOOLS_DIR = Path(__file__).resolve().parent
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from lapisid_diff import negative_leak_case, synthetic_case
+from lapisid_profiles import configure_console, device_instance_marker, load_profile, write_json_lf
+
 
 def derived(binding, value):
-    from lapisid_profiles import device_instance_marker
     return device_instance_marker(binding, value)
 
 
@@ -94,27 +101,35 @@ def profile_fixture(case="lab-profile-001"):
     return p
 
 
+def write_example_fixtures(profile, output_dir):
+    """Deterministic example evidence derived from an existing profile (LF, UTF-8)."""
+    baseline_path = Path(output_dir) / "baseline.example.json"
+    leak_path = Path(output_dir) / "negative-leak.example.json"
+    write_json_lf(baseline_path, synthetic_case(profile))
+    write_json_lf(leak_path, negative_leak_case(profile))
+    return baseline_path, leak_path
+
+
 def main():
+    configure_console()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path)
+    parser.add_argument("--from-profile", type=Path, metavar="PROFILE",
+                        help="do not create a new profile; regenerate only the two example fixtures "
+                             "deterministically from this existing synthetic profile")
     args = parser.parse_args()
+    if args.from_profile is not None:
+        baseline_path, leak_path = write_example_fixtures(load_profile(args.from_profile), args.output_dir)
+        print(f"Regenerated synthetic example fixtures from {args.from_profile}: {baseline_path}, {leak_path}")
+        print("No host identity was read; the profile was not changed.")
+        return 0
     profile = profile_fixture()
     profile_path = args.output_dir / "lab-profile.json"
-    profile_path.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
-    root = Path(__file__).resolve().parent.parent
-    import sys
-    sys.path.insert(0, str(root / "tools"))
-    from lapisid_diff import synthetic_case
-    baseline_path = args.output_dir / "baseline.example.json"
-    baseline_path.write_text(json.dumps(synthetic_case(profile), indent=2) + "\n", encoding="utf-8")
-    leak_path = args.output_dir / "negative-leak.example.json"
-    leak = synthetic_case(profile, "active")
-    for item in leak["observations"]:
-        if item["path"] == "nic.permanent":
-            item.update(relation="same_physical", note="Deliberate synthetic leak for negative control")
-    leak_path.write_text(json.dumps(leak, indent=2) + "\n", encoding="utf-8")
+    write_json_lf(profile_path, profile)
+    baseline_path, leak_path = write_example_fixtures(profile, args.output_dir)
     print(f"Generated synthetic-only fixtures: {profile_path}, {baseline_path}, {leak_path}")
     print("No host identity was read and no private key was persisted.")
+    return 0
 
 
 if __name__ == "__main__":
