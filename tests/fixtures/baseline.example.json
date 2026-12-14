@@ -1,0 +1,173 @@
+{
+  "schema": "lapisid.baseline.v1",
+  "case_id": "synthetic-baseline",
+  "mode": "baseline",
+  "platform": "synthetic-lab",
+  "collected_at": "2026-01-01T00:00:00Z",
+  "disposition": "reference",
+  "sensitivity": "synthetic-public",
+  "observations": [
+    {
+      "path": "wmi.system.uuid",
+      "value": "10000000-2000-4000-8000-000000000001",
+      "group": "wmi.system.uuid",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "raw.smbios.uuid_le",
+      "value": "00000010002000408000000000000001",
+      "group": "raw.smbios.uuid_le",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "wmi.system.serial",
+      "value": "LAB-PHYSICAL-SYSTEM",
+      "group": "wmi.system.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "pnp.system.serial",
+      "value": "LAB-PHYSICAL-SYSTEM",
+      "group": "pnp.system.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "smbios.system.serial",
+      "value": "D8ADD2311C8AE9A848E854DD6877CF68",
+      "group": "smbios.system.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "smbios.baseboard.serial",
+      "value": "397A65AC79E4D4B6B37BC7BAEBFC4EA1",
+      "group": "smbios.baseboard.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "smbios.chassis.serial",
+      "value": "CF53B601064B9FC5C09D58F4A04B715B",
+      "group": "smbios.chassis.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "tpm.ek.rsa_public",
+      "value": "LAB-SYNTHETIC-BASELINE-PUBLIC-KEY-NOT-FOR-CRYPTO",
+      "group": "tpm.ek.rsa_public",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "tpm.properties.manufacturer",
+      "value": {
+        "manufacturer": "LAB-BASELINE",
+        "vendor_string": "LAB-BASELINE",
+        "firmware_version": "LAB-BASELINE"
+      },
+      "group": "tpm.properties.manufacturer",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "smbios.bios",
+      "value": {
+        "vendor": "LAB-BASELINE",
+        "version": "LAB-BASELINE",
+        "release_date": "LAB-BASELINE"
+      },
+      "group": "smbios.bios",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "cpu.brand_string",
+      "value": "LAB-BASELINE-PROCESSOR",
+      "group": "cpu.brand_string",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "smbios.type4.version",
+      "value": "LAB-BASELINE-PROCESSOR",
+      "group": "smbios.type4.version",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "cpu.functional_policy",
+      "value": "read-through",
+      "group": "cpu.functional_policy",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "usb.serial",
+      "value": "LAB-PHYSICAL-USB",
+      "group": "usb.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "nic.active",
+      "value": "02:10:20:30:40:50",
+      "group": "nic.active",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "nic.permanent",
+      "value": "02:10:20:30:40:50",
+      "group": "nic.permanent",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "gpu.display_name",
+      "value": "LAB-BASELINE-GPU",
+      "group": "gpu.display_name",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "gpu.pci_functional_ids",
+      "value": "LAB-VENDOR/LAB-DEVICE",
+      "group": "gpu.pci_functional_ids",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "storage.geometry",
+      "value": "LAB-UNCHANGED-GEOMETRY",
+      "group": "storage.geometry",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "storage.lab-nvme-boot.serial",
+      "value": "F969C0305D0AA1C75690F6F2DEE50223",
+      "group": "storage.lab-nvme-boot.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "storage.lab-raid-array.serial",
+      "value": "DD9B59D8AC37711A6DE73CBFA2457EB6",
+      "group": "storage.lab-raid-array.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "tpm.cert.endorsement",
+      "status": "absent",
+      "value": null,
+      "group": "tpm.cert.endorsement",
+      "source": "synthetic-fixture"
+    }
+  ]
+}

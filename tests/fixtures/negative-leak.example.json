@@ -1,0 +1,175 @@
+{
+  "schema": "lapisid.baseline.v1",
+  "case_id": "synthetic-active",
+  "mode": "active",
+  "platform": "synthetic-lab",
+  "collected_at": "2026-01-01T00:00:00Z",
+  "disposition": "reference",
+  "sensitivity": "synthetic-public",
+  "observations": [
+    {
+      "path": "wmi.system.uuid",
+      "value": "9b56d283-f763-4fb7-baad-2bbf9aac0b92",
+      "group": "wmi.system.uuid",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "raw.smbios.uuid_le",
+      "value": "83d2569b63f7b74fbaad2bbf9aac0b92",
+      "group": "raw.smbios.uuid_le",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "wmi.system.serial",
+      "value": "LAB-LAB-PROFILE-001-SYSTEM-SERIAL",
+      "group": "wmi.system.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "pnp.system.serial",
+      "value": "LAB-LAB-PROFILE-001-SYSTEM-SERIAL",
+      "group": "pnp.system.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "smbios.system.serial",
+      "value": "5C38539771B287089F6A109826999938",
+      "group": "smbios.system.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "smbios.baseboard.serial",
+      "value": "EE04611ABA0952645AC2E57FFE5B7359",
+      "group": "smbios.baseboard.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "smbios.chassis.serial",
+      "value": "888113C77F8CBCA93E25634E4281E315",
+      "group": "smbios.chassis.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "tpm.ek.rsa_public",
+      "value": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvlT9iUU3O4TFBeYbNWC6\nmScJLX/YosBDGW04AYlCSunOHfXrHYHhUJ+HgeMi3nMZ9APT2YNqVvsGrNFUuGeH\nOCVxIuX34U+qYmVEhK5kYQZbLKXxDAPROm4yGtdqNs10nYWe9OsxVtXAJSz3I70E\nuUvCUAEdeYzy3+t/tDHjz76HjdhE5I6TXlR0TKG3TwDMh4ZPOntXSQEUznlvnu8g\nwX7vcJjmwuQ7b3MQmfLKzJSocQ54FhtbnPZ2wkucEc0ZkRH3eW5rKR08wcgEvKAo\naktTxXaCPVf0BKF2C23yUZnG0+zEjYxWhTFye35qlTdh6qVjUHT+IgOdL8iH7RfC\ntwIDAQAB\n-----END PUBLIC KEY-----\n",
+      "group": "tpm.ek.rsa_public",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "tpm.properties.manufacturer",
+      "value": {
+        "manufacturer": "LAB-LAB-PROFILE-001-TPM-MANUFACTURER",
+        "vendor_string": "LAB-LAB-PROFILE-001-TPM-VENDOR",
+        "firmware_version": "LAB-LAB-PROFILE-001-TPM-FW"
+      },
+      "group": "tpm.properties.manufacturer",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "smbios.bios",
+      "value": {
+        "vendor": "LAB-LAB-PROFILE-001-BIOS-VENDOR",
+        "version": "LAB-LAB-PROFILE-001-BIOS-VERSION",
+        "release_date": "LAB-LAB-PROFILE-001-BIOS-DATE"
+      },
+      "group": "smbios.bios",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "cpu.brand_string",
+      "value": "LAPISID-lab-profile-001-PROCESSOR",
+      "group": "cpu.brand_string",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "smbios.type4.version",
+      "value": "LAPISID-lab-profile-001-CPU",
+      "group": "smbios.type4.version",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "cpu.functional_policy",
+      "value": "read-through",
+      "group": "cpu.functional_policy",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "usb.serial",
+      "value": "LAB-LAB-PROFILE-001-USB-SERIAL",
+      "group": "usb.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "nic.active",
+      "value": "8e:a2:c8:3d:7d:f7",
+      "group": "nic.active",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "nic.permanent",
+      "value": "8e:a2:c8:3d:7d:f7",
+      "group": "nic.permanent",
+      "source": "synthetic-fixture",
+      "status": "observed",
+      "relation": "same_physical",
+      "note": "Deliberate synthetic leak for negative control"
+    },
+    {
+      "path": "gpu.display_name",
+      "value": "LAPISID-lab-profile-001-GPU",
+      "group": "gpu.display_name",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "gpu.pci_functional_ids",
+      "value": "LAB-VENDOR/LAB-DEVICE",
+      "group": "gpu.pci_functional_ids",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "storage.geometry",
+      "value": "LAB-UNCHANGED-GEOMETRY",
+      "group": "storage.geometry",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "storage.lab-nvme-boot.serial",
+      "value": "5FE3D585C6DD0921A8B78A520C98678B",
+      "group": "storage.lab-nvme-boot.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "storage.lab-raid-array.serial",
+      "value": "EA443B8FB48BBCC1E29B60EC8D7DAD8B",
+      "group": "storage.lab-raid-array.serial",
+      "source": "synthetic-fixture",
+      "status": "observed"
+    },
+    {
+      "path": "tpm.cert.endorsement",
+      "status": "absent",
+      "value": null,
+      "group": "tpm.cert.endorsement",
+      "source": "synthetic-fixture"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+# Machine-generated files and sensitive host inventory must stay outside the repository.
+lab-output/
+*.efiesp
+*.raw
+*.pcap
+*.evtx
+*.dmp
+*.cab
+.DS_Store
+__pycache__/
+*.py[cod]
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.log

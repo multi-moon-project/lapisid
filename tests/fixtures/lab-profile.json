@@ -1,0 +1,123 @@
+{
+  "schema_version": 2,
+  "profile_id": "lab-profile-001",
+  "mode": "stable",
+  "physical_identity_fallback": false,
+  "sensitivity": "synthetic-public",
+  "tpm": {
+    "identity_profile": "tpm-logical-lab-profile-001",
+    "rsa_ek_public_pem": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvlT9iUU3O4TFBeYbNWC6\nmScJLX/YosBDGW04AYlCSunOHfXrHYHhUJ+HgeMi3nMZ9APT2YNqVvsGrNFUuGeH\nOCVxIuX34U+qYmVEhK5kYQZbLKXxDAPROm4yGtdqNs10nYWe9OsxVtXAJSz3I70E\nuUvCUAEdeYzy3+t/tDHjz76HjdhE5I6TXlR0TKG3TwDMh4ZPOntXSQEUznlvnu8g\nwX7vcJjmwuQ7b3MQmfLKzJSocQ54FhtbnPZ2wkucEc0ZkRH3eW5rKR08wcgEvKAo\naktTxXaCPVf0BKF2C23yUZnG0+zEjYxWhTFye35qlTdh6qVjUHT+IgOdL8iH7RfC\ntwIDAQAB\n-----END PUBLIC KEY-----\n",
+    "certificate_policy": "absent",
+    "vendor_identity": {
+      "manufacturer": "LAB-LAB-PROFILE-001-TPM-MANUFACTURER",
+      "vendor_string": "LAB-LAB-PROFILE-001-TPM-VENDOR",
+      "firmware_version": "LAB-LAB-PROFILE-001-TPM-FW"
+    },
+    "unaudited_command_policy": "fail-closed"
+  },
+  "smbios": {
+    "identity_profile": "smbios-logical-lab-profile-001",
+    "uuid": "9b56d283-f763-4fb7-baad-2bbf9aac0b92",
+    "bios": {
+      "vendor": "LAB-LAB-PROFILE-001-BIOS-VENDOR",
+      "version": "LAB-LAB-PROFILE-001-BIOS-VERSION",
+      "release_date": "LAB-LAB-PROFILE-001-BIOS-DATE"
+    },
+    "system": {
+      "manufacturer": "LAB-LAB-PROFILE-001-SYSTEM-MANUFACTURER",
+      "product_name": "LAB-LAB-PROFILE-001-SYSTEM-PRODUCT_NAME",
+      "version": "LAB-LAB-PROFILE-001-SYSTEM-VERSION",
+      "serial": "LAB-LAB-PROFILE-001-SYSTEM-SERIAL",
+      "sku": "LAB-LAB-PROFILE-001-SYSTEM-SKU",
+      "family": "LAB-LAB-PROFILE-001-SYSTEM-FAMILY"
+    },
+    "baseboard": {
+      "manufacturer": "LAB-LAB-PROFILE-001-BASEBOARD-MANUFACTURER",
+      "product": "LAB-LAB-PROFILE-001-BASEBOARD-PRODUCT",
+      "version": "LAB-LAB-PROFILE-001-BASEBOARD-VERSION",
+      "serial": "LAB-LAB-PROFILE-001-BASEBOARD-SERIAL",
+      "asset_tag": "LAB-LAB-PROFILE-001-BASEBOARD-ASSET_TAG"
+    },
+    "chassis": {
+      "manufacturer": "LAB-LAB-PROFILE-001-CHASSIS-MANUFACTURER",
+      "version": "LAB-LAB-PROFILE-001-CHASSIS-VERSION",
+      "serial": "LAB-LAB-PROFILE-001-CHASSIS-SERIAL",
+      "asset_tag": "LAB-LAB-PROFILE-001-CHASSIS-ASSET_TAG"
+    },
+    "processor": {
+      "manufacturer": "LAB-LAB-PROFILE-001-CPU-VENDOR",
+      "version": "LAPISID-lab-profile-001-CPU"
+    },
+    "audit_oem_strings": true
+  },
+  "cpu": {
+    "identity_profile": "cpu-logical-lab-profile-001",
+    "brand_string": "LAPISID-lab-profile-001-PROCESSOR",
+    "psn": "not_available",
+    "ppn": "not_available",
+    "pat": "not_available",
+    "functional_policy": "read-through"
+  },
+  "storage": {
+    "identity_profile": "storage-logical-lab-profile-001",
+    "enabled": true,
+    "controller_selector": "lab-unselected",
+    "controller_revision": "unverified",
+    "coverage_document": "docs/05-storage-command-coverage.md",
+    "unaudited_command_policy": "fail-closed",
+    "devices": [
+      {
+        "binding_id": "lab-nvme-boot",
+        "role": "nvme-controller",
+        "model": "LAB-LAB-PROFILE-001-NVME-MODEL",
+        "serial": "LAB-LAB-NVME-BOOT-SERIAL",
+        "namespace_id": null
+      },
+      {
+        "binding_id": "lab-raid-array",
+        "role": "raid-array",
+        "model": "LAB-LAB-PROFILE-001-STORAGE-MODEL",
+        "serial": "LAB-LAB-RAID-ARRAY-SERIAL",
+        "namespace_id": null
+      }
+    ]
+  },
+  "usb": {
+    "identity_profile": "usb-logical-lab-profile-001",
+    "unaudited_descriptor_policy": "fail-closed",
+    "devices": [
+      {
+        "binding_id": "lab-usb-hid",
+        "class": "hid",
+        "serial": "LAB-LAB-PROFILE-001-USB-SERIAL"
+      }
+    ]
+  },
+  "network": {
+    "identity_profile": "network-logical-lab-profile-001",
+    "adapters": [
+      {
+        "binding_id": "lab-nic",
+        "logical_mac": "8e:a2:c8:3d:7d:f7"
+      }
+    ],
+    "unaudited_read_policy": "fail-closed"
+  },
+  "gpu": {
+    "identity_profile": "gpu-logical-lab-profile-001",
+    "policy": "compatibility-baseline",
+    "display_name": "LAPISID-lab-profile-001-GPU"
+  },
+  "expected_views": {
+    "smbios.system.serial": "5C38539771B287089F6A109826999938",
+    "smbios.uuid": "9b56d283-f763-4fb7-baad-2bbf9aac0b92",
+    "storage.serial": "LAB-LAB-NVME-BOOT-SERIAL",
+    "network.mac": "8e:a2:c8:3d:7d:f7",
+    "tpm.ek.rsa_sha256": "8d821c19bb51dd62fd2081e27c923f26599a75a2101bea663c914ebfb924f8bc",
+    "smbios.baseboard.serial": "EE04611ABA0952645AC2E57FFE5B7359",
+    "smbios.chassis.serial": "888113C77F8CBCA93E25634E4281E315",
+    "storage.lab-nvme-boot.serial": "5FE3D585C6DD0921A8B78A520C98678B",
+    "storage.lab-raid-array.serial": "EA443B8FB48BBCC1E29B60EC8D7DAD8B",
+    "usb.lab-usb-hid.serial": "0D2598BE704E004A7CBC1DAC316128A6"
+  }
+}

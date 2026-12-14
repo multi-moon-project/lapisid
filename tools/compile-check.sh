@@ -1,0 +1,17 @@
+#!/bin/sh
+# Explicit cross-target syntax gate, not a UEFI or Windows build.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+CC=${CC:-clang}
+"$CC" -target x86_64-unknown-windows-msvc -ffreestanding -fsyntax-only \
+    -Wall -Wextra -Werror -Wconversion \
+    "$ROOT/src/boot/uefi_loader/uefi_loader.c" \
+    "$ROOT/src/vmm/core/vmm_core.c" \
+    "$ROOT/src/vmm/vmx/vmx_backend.c" \
+    "$ROOT/src/vmm/svm/svm_backend.c" \
+    "$ROOT/src/vmm/ept_npt/memory_isolation.c" \
+    "$ROOT/src/vmm/vmexit/dispatch_policy.c" \
+    "$ROOT/src/cpu/cpuid_policy/cpuid_policy.c" \
+    "$ROOT/src/tpm/identity_mediator/tpm_command_policy.c" \
+    "$ROOT/src/devices/storage/nvme/request_gate.c" \
+    "$ROOT/src/firmware/smbios/smbios_table_builder.c"
