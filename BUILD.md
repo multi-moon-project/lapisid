@@ -14,7 +14,11 @@ Ini hanya compile-check C ke syntax AST target Windows x64, tidak menghasilkan e
 
 ## Host Windows
 
-- **Pemeriksaan C native.** `tools/test-native.sh` dan `tools/compile-check.sh` butuh Clang dan `sh` POSIX, dan Windows bawaan tidak punya keduanya. Jalankan di macOS/Linux. Di Windows keduanya belum pernah diuji, termasuk lewat LLVM + Git Bash/WSL.
+- **Pemeriksaan C native.** `tools/test-native.sh` dan `tools/compile-check.sh` butuh Clang dan `sh` POSIX. Windows bawaan tidak punya keduanya; `sh` tersedia lewat Git Bash. Cara yang sudah dicoba di Windows (2026-12-14, `CHECKPOINT.md` #3.10):
+  1. Unduh paket portable resmi `clang+llvm-<versi>-x86_64-pc-windows-msvc.tar.zst` dari rilis GitHub `llvm/llvm-project`. Cek SHA-256-nya dan tanda tangan GPG (`.sig`, kunci rilis dari `releases.llvm.org/release-keys.asc`).
+  2. Ekstrak ke folder per pengguna, misalnya `%LOCALAPPDATA%\Programs\LLVM\<versi>`. Tidak perlu hak Administrator, dan PATH tidak diubah. Arsipnya memakai jendela zstd 1 GiB, jadi dekompresornya harus mengizinkan `window_log` 30: misalnya `zstd -d --long=30`, atau `tarfile` Python 3.14 dengan `options={DecompressionParameter.window_log_max: 30}`.
+  3. Dari Git Bash: `CC=<folder LLVM>/bin/clang.exe sh tools/compile-check.sh`. Hasil dengan LLVM 23.1.7: **PASS**.
+  4. `tools/test-native.sh` membangun dan menjalankan program biasa, jadi butuh C runtime: Visual Studio Build Tools + Windows SDK, atau MinGW-w64. Tanpa itu gagal di `#include <stdio.h>`. Host audit/lab belum punya C runtime (K5).
 - **Line ending.** Checkout Windows memakai `core.autocrlf=true`. `.gitattributes` memaksa `*.sh` ber-LF agar `sh` POSIX yang ketat (dash) tidak gagal.
 - **Python.** Di Windows perintahnya `python` (Python 3 dari python.org). `python3` di Windows bawaan adalah alias Microsoft Store. Paket `cryptography` hanya dibutuhkan untuk `validate` dan generator fixture.
 - **PowerShell.** Tooling Windows (gate, collector, `tests/powershell/`) hanya mendukung Windows PowerShell 5.1 bawaan dan tidak punya build step. C# tertanam pada dua switch opt-in collector dikompilasi `Add-Type` saat runtime oleh csc .NET Framework (C# 5). Itu bukan artefak build.

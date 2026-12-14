@@ -2,6 +2,18 @@
 
 > Log hasil aktual, entri terbaru di atas. Rencana dan status tugas berikutnya ada di [`CHECKPOINT.md`](CHECKPOINT.md): papan tugas, keputusan yang menunggu pemilik, dan laporan checkpoint terkini. Entri baru menyebut ID tugasnya di judul, misalnya `#3.2` ([aturan](CHECKPOINT.md#6-integrasi-dengan-progressmd)).
 
+## 2026-12-14 — #3.10 LLVM/Clang di Windows: compile-check PASS, test-native butuh C runtime
+
+- **K5 sebagian diputuskan:** pemilik mengizinkan pemasangan LLVM/Clang di PC audit/lab.
+- **Yang dipasang:** paket portable resmi LLVM 23.1.7 (`clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.zst`, rilis GitHub `llvmorg-23.1.7`) di `%LOCALAPPDATA%\Programs\LLVM\23.1.7`. Tanpa hak Administrator, tanpa installer, dan PATH tidak diubah; skrip dipanggil dengan `CC=<folder LLVM>/bin/clang.exe`.
+- **Verifikasi unduhan:** SHA-256 arsip cocok dengan digest rilis di GitHub (`525654af…c5322`). Tanda tangan GPG-nya valid terhadap kunci rilis LLVM dari releases.llvm.org (`VALIDSIG FFB3368980F3E6BB5737145A316C56D064CACBA5`).
+- **Ekstraksi:** arsip memakai jendela zstd 1 GiB (`window_log` 30), di atas batas bawaan modul zstd Python (27). Percobaan pertama gagal dengan "Frame requires too much memory for decoding". Percobaan kedua dengan `window_log_max=30` dan `tarfile` `filter='data'` berhasil (4.701 file).
+- **Hasil dari Git Bash:**
+  - `sh tools/compile-check.sh`: **PASS** (exit 0). Sepuluh file C lolos `-target x86_64-unknown-windows-msvc -ffreestanding -fsyntax-only -Wall -Wextra -Werror -Wconversion`. Ini run pertama di Windows, dan pertama dengan Clang 23.
+  - `sh tools/test-native.sh`: **gagal** (exit 1) di baris pertama `tests/unit/test_native.c`: `fatal error: 'stdio.h' file not found`. Test ini membangun dan menjalankan program biasa, jadi butuh C runtime (header dan library C). Host ini belum punya Visual Studio Build Tools/Windows SDK maupun MinGW-w64. Ini masalah lingkungan, bukan kode; kode C tidak berubah.
+- **Status 3.10:** `berjalan`, menunggu keputusan C runtime (K5; pilihannya di CHECKPOINT.md §4).
+- Tetap L0/L1: compile-check hanya memeriksa sintaks. Tidak ada binary yang dibuat, tidak ada boot, dan hardware tidak disentuh.
+
 ## 2026-12-14 — #3.5 SSD lab dibeli; keputusan K1
 
 - Pemilik membeli **satu** SSD NVMe M.2 untuk lab. Kapasitasnya cukup untuk Windows lab; detail perangkat hanya ada di catatan lokal (docs/09 §A). Status 3.5 menjadi `berjalan`, karena SSD belum dipasang.

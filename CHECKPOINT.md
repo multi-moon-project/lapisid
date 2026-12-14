@@ -52,7 +52,7 @@
 `main` di GitHub ternyata sudah memuat 2 commit lain yang lebih awal (ikhtisar `docs/00`). Keduanya digabung lewat merge commit `ea74b96` tanpa membuang teks.
 
 **Belum diuji dan celah yang diketahui** (rincian di [docs/10](docs/10-windows-runtime-audit-2026-12-14.md) §6):
-- `test-native.sh` dan `compile-check.sh` belum pernah dijalankan di Windows karena butuh Clang (#3.10). PASS terakhir di macOS, dan kode C belum berubah sejak itu.
+- `test-native.sh` belum bisa dijalankan di Windows. Clang sudah terpasang dan `compile-check.sh` PASS (#3.10), tetapi C runtime belum ada (K5). PASS terakhir `test-native.sh` di macOS, dan kode C belum berubah sejak itu.
 - Jalur proyeksi metadata sertifikat EK belum teruji dengan sertifikat nyata, karena host tidak punya sertifikat EK.
 - Penolakan engine PowerShell di bawah 5.1 dirancang lewat `#Requires -Version 5.1`, tetapi belum diuji: PowerShell 2.0 tidak bisa dijalankan di host ini.
 - Aturan struktural gate belum pernah diserang secara independen. Putaran serangan kedua tidak menghasilkan data.
@@ -89,7 +89,7 @@ Sumber: [docs/09](docs/09-lab-readiness-checklist.md) §A–§B, §D langkah 0; 
 | 3.8 | Latih recovery dan rollback [docs/07](docs/07-recovery.md) di mesin lab: boot dari media recovery, pilih Windows Boot Manager asli, pastikan Windows pulih | pemilik | latihan berhasil dan dicatat (status saja) | belum |
 | 3.13 | Media boot UEFI shell (removable), berlabel dan disimpan terpisah, untuk recovery dan untuk menjalankan loader (5.8) | keduanya: agen menyiapkan langkahnya, pemilik membuatnya | media terbukti bisa boot di mesin lab; selesai sebelum #5 | belum |
 | 3.9 | Pilih toolchain UEFI dan strategi signing/Secure Boot (K3), lalu dokumentasikan di [BUILD.md](BUILD.md) | agen mengusulkan, pemilik memutuskan | BUILD.md memuat toolchain, versi, metadata build reprodusibel, dan keputusan signing | belum |
-| 3.10 | Pasang LLVM/Clang di PC Windows audit/lab (K5), lalu jalankan `tools/test-native.sh` dan `tools/compile-check.sh` dari Git Bash | agen, setelah instalasi disetujui pemilik | keduanya PASS di Windows, atau kegagalannya tercatat | belum |
+| 3.10 | Pasang LLVM/Clang di PC Windows audit/lab (K5), lalu jalankan `tools/test-native.sh` dan `tools/compile-check.sh` dari Git Bash | agen, setelah instalasi disetujui pemilik | keduanya PASS di Windows, atau kegagalannya tercatat | berjalan: LLVM 23.1.7 terpasang dan `compile-check.sh` PASS; `test-native.sh` gagal karena C runtime belum ada (`stdio.h` tidak ditemukan), menunggu K5 |
 | 3.11 | Pre-flight host: kebijakan logging PowerShell dan lokasi evidence privat | pemilik | keputusan tercatat (lokal) | belum |
 
 ### #4 — Satu controller NVMe, direkam secara read-only
@@ -185,7 +185,7 @@ Butir bertanda *(saran)* adalah inferensi, bukan aturan repo.
 | K2 | Cara mengisolasi disk OS utama | Lepas secara fisik: paling aman, dan untuk M.2 berarti modulnya dicabut. Alternatifnya, menonaktifkan slot di BIOS, hanya dengan persetujuan tertulis dan tercatat. Mengandalkan boot order saja tidak cukup. | 3.6 |
 | K3 | Strategi Secure Boot dan signing untuk loader lab | Kunci sendiri (custom keys), mode test-signing, atau Secure Boot dinonaktifkan sementara dengan persetujuan tertulis. Tidak pernah otomatis ([docs/07](docs/07-recovery.md) butir 5). | 3.9, 5.1 |
 | K4 | Versi Windows dan VBS pada instalasi lab | Rencana tetap: uji #5 dulu tanpa VBS, lalu nested VBS sebagai tahap terpisah sebelum ada klaim untuk host ber-VBS. Pilihan Windows untuk 3.7: **Windows 10 22H2**, yang mematikan VBS/HVCI secara bawaan pada instalasi bersih. Dukungannya berakhir 14 Oktober 2025; sesudah itu update keamanan hanya lewat program ESU, yang untuk konsumen berlaku sampai 12 Oktober 2027 dan perlu didaftarkan ([Microsoft](https://www.microsoft.com/en-us/windows/extended-security-updates)); atau **Windows 11**, yang masih didukung, tetapi pada instalasi bersih menyalakan memory integrity (HVCI, dan karena itu VBS) secara bawaan bila hardware memenuhi syarat ([Microsoft Learn](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/oem-hvci-enablement)). Dengan Windows 11, memory integrity harus dimatikan secara eksplisit dan dicatat untuk tahap pertama #5. Mematikan VBS hanya boleh sebagai konfigurasi tahap pertama di instalasi lab, bukan cara untuk mendukung host ber-VBS ([docs/02](docs/02-architecture.md)). | 3.4, 3.7, 5.6, 5.7 |
-| K5 | Izin memasang software build di PC Windows audit/lab | LLVM/Clang (3.10) dan toolchain UEFI pilihan 3.9 | 3.9, 3.10 |
+| K5 | Izin memasang software build di PC Windows audit/lab | **LLVM/Clang diizinkan pemilik (2026-12-14)** dan sudah terpasang (3.10). Masih menunggu: (a) C runtime agar `test-native.sh` bisa dibangun di Windows, yaitu llvm-mingw (portable, tanpa hak Administrator, distribusi pihak ketiga) atau Visual Studio Build Tools + Windows SDK (resmi Microsoft, besar, butuh hak Administrator); (b) toolchain UEFI pilihan 3.9. | 3.9, 3.10 |
 | K6 | Perapihan repo | Branch audit (H3) dan rujukan `../01.md` (H4) | H3, H4 |
 
 ## 5. Yang tidak boleh dilakukan sekarang
