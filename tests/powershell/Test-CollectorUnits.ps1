@@ -311,6 +311,13 @@ $null = [IO.Directory]::CreateDirectory($fakeCollectorDir)
 $null = [IO.Directory]::CreateDirectory([IO.Path]::Combine($fakeRepo, 'lab-output'))
 $fakeCollector = [IO.Path]::Combine($fakeCollectorDir, 'Collect-LapisIdBaseline.ps1')
 [IO.File]::Copy($collector, $fakeCollector)
+# A copy without its '#Requires -Version 5.1 -PSEdition Desktop' line exercises the second layer, the
+# runtime-engine guard in the pre-flight, which the #Requires line otherwise keeps PowerShell 7 from reaching.
+$requiresLine = '#Requires -Version 5.1 -PSEdition Desktop'
+$collectorText = [IO.File]::ReadAllText($collector)
+if (([regex]::Matches($collectorText, '(?m)^' + [regex]::Escape($requiresLine) + '\r?$')).Count -ne 1) { throw "Test setup: the collector must contain the line '$requiresLine' exactly once." }
+$fakeCollectorNoRequires = [IO.Path]::Combine($fakeCollectorDir, 'Collect-NoRequires.ps1')
+[IO.File]::WriteAllText($fakeCollectorNoRequires, ($collectorText -replace ('(?m)^' + [regex]::Escape($requiresLine) + '\r?\n'), ''), (New-Object System.Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText([IO.Path]::Combine($fakeRepo, 'PROJECT_BRIEF.md'), 'Synthetic marker for the repository output guard test.')
 $marker = '{"marker":"synthetic, must stay unchanged"}'
 $repoExisting = [IO.Path]::Combine($fakeRepo, 'existing.json')
@@ -318,7 +325,7 @@ $labExisting = [IO.Path]::Combine($fakeRepo, 'lab-output', 'existing.json')
 [IO.File]::WriteAllText($repoExisting, $marker)
 [IO.File]::WriteAllText($labExisting, $marker)
 function Get-FileList { return ((@([IO.Directory]::GetFiles($work, '*', [IO.SearchOption]::AllDirectories)) | Sort-Object) -join '|') }
-function Invoke-Refusal([string[]]$Arguments, [string]$Shell = 'powershell.exe') {
+function Invoke-Refusal([string[]]$Arguments, [string]$Shell = 'powershell.exe', [string]$Script = $fakeCollector) {
     # Native stderr lines become ErrorRecords in Windows PowerShell 5.1; 'Continue' keeps them as output.
     $ErrorActionPreference = 'Continue'
     $savedDirectory = [Environment]::CurrentDirectory
@@ -329,7 +336,7 @@ function Invoke-Refusal([string[]]$Arguments, [string]$Shell = 'powershell.exe')
         # A relative fallback path would resolve inside the synthetic repository (repository guard).
         [Environment]::CurrentDirectory = $fakeRepo
         $env:NO_COLOR = '1'
-        $out = & $Shell -NoProfile -ExecutionPolicy RemoteSigned -File $fakeCollector @Arguments 2>&1 | Out-String -Width 4096
+        $out = & $Shell -NoProfile -ExecutionPolicy RemoteSigned -File $Script @Arguments 2>&1 | Out-String -Width 4096
         $code = $LASTEXITCODE
     } finally {
         [Environment]::CurrentDirectory = $savedDirectory
@@ -356,48 +363,75 @@ if ([IO.File]::Exists($wow64Shell)) {
 } else {
     Write-Host 'skip  refuse-32-bit-process (no SysWOW64 powershell.exe on this host; not counted)'
 }
-# PowerShell 7 (Core) is not audited; the collector must refuse it too. Hosts without pwsh skip.
+# PowerShell 7 (Core) was audited and is deliberately rejected (docs/10). Two layers: the #Requires
+# line refuses it before parameter binding (PowerShell's own message; no collector code runs, so the
+# collector's 'No data was collected' must be absent), and the runtime-engine guard in the pre-flight
+# refuses it when that line is missing. Hosts without pwsh skip both.
 $pwshCmd = Microsoft.PowerShell.Core\Get-Command 'pwsh.exe' -ErrorAction SilentlyContinue
 $pwshShell = if ($pwshCmd) { $pwshCmd.Source } else { [IO.Path]::Combine($env:ProgramFiles, 'PowerShell', '7', 'pwsh.exe') }
 if ([IO.File]::Exists($pwshShell)) {
-    $refusals += @{ Id = 'refuse-powershell7'; Args = @('-OutputPath', $repoExisting); Shell = $pwshShell; Expect = 'PowerShell 7 is not audited yet' }
+    $refusals += @{ Id = 'refuse-powershell7'; Args = @('-OutputPath', $repoExisting); Shell = $pwshShell; Expect = 'cannot be run because it contained a "#requires" statement for PowerShell editions ''Desktop'''; EngineRefusal = $true }
+    $refusals += @{ Id = 'refuse-powershell7-engine-guard'; Args = @('-OutputPath', $repoExisting); Shell = $pwshShell; Script = $fakeCollectorNoRequires; Expect = 'PowerShell 7 was audited and is deliberately rejected' }
 } else {
-    Write-Host 'skip  refuse-powershell7 (no pwsh.exe on this host; not counted)'
+    Write-Host 'skip  refuse-powershell7, refuse-powershell7-engine-guard (no pwsh.exe on this host; not counted)'
 }
-try {
-    foreach ($case in $refusals) {
-        $before = Get-FileList
-        $r = if ($case.ContainsKey('Shell')) { Invoke-Refusal $case.Args $case.Shell } else { Invoke-Refusal $case.Args }
-        $after = Get-FileList
-        $unchanged = ([IO.File]::ReadAllText($repoExisting) -ceq $marker) -and ([IO.File]::ReadAllText($labExisting) -ceq $marker)
-        # PowerShell 7 renders a script throw in ConciseView: a '|' gutter with the message wrapped
-        # across lines, which splits phrases such as 'No data was collected'. Rejoin gutter lines and
-        # collapse whitespace so the refusal text is matched the same way under 5.1 and 7.
-        $flat = (($r.Output -replace "`r?`n[ \t]*\|[ \t]?", ' ') -replace '\s+', ' ')
-        $ok = ($r.Code -eq 1) -and ($flat -match [regex]::Escape($case.Expect)) -and ($flat -match 'No data was collected') -and ($before -eq $after) -and $unchanged
-        $firstLine = (@($r.Output -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1)
-        Test-Check $case.Id $ok ("exit {0}; files unchanged {1}; markers unchanged {2}; output: {3}" -f $r.Code, ($before -eq $after), $unchanged, $firstLine)
-    }
+function Invoke-ConstrainedCollector([string]$Variant) {
     # ConstrainedLanguage: a process-level __PSLockdownPolicy is not honoured by current Windows
     # PowerShell 5.1 builds, so the collector runs in a runspace whose language mode is set to
     # ConstrainedLanguage (as under an enforced WDAC/AppLocker policy). Its output path is in the
-    # synthetic repository and exists, so two later guards would also refuse.
-    $before = Get-FileList
+    # synthetic repository and exists, so two later guards would also refuse. Returns the runspace's
+    # language mode and the message of the error that stopped the collector.
     $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
     $sessionState.LanguageMode = [System.Management.Automation.PSLanguageMode]::ConstrainedLanguage
     $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($sessionState)
     $runspace.Open()
     $shell = [System.Management.Automation.PowerShell]::Create()
     $shell.Runspace = $runspace
-    $null = $shell.AddCommand($fakeCollector).AddParameter('OutputPath', $repoExisting)
-    $clmMessage = 'no refusal'
-    try { $null = $shell.Invoke() } catch { $clmMessage = $_.Exception.GetBaseException().Message }
-    $clmMode = [string]$runspace.SessionStateProxy.LanguageMode
+    switch ($Variant) {
+        'plain' { $null = $shell.AddCommand($fakeCollector).AddParameter('OutputPath', $repoExisting) }
+        'erroraction-silentlycontinue' { $null = $shell.AddCommand($fakeCollector).AddParameter('OutputPath', $repoExisting).AddParameter('ErrorAction', 'SilentlyContinue') }
+        'erroraction-ignore' { $null = $shell.AddCommand($fakeCollector).AddParameter('OutputPath', $repoExisting).AddParameter('ErrorAction', 'Ignore') }
+        # A caller's preference, inherited by a script started with '&'.
+        'inherited-preference' { $null = $shell.AddScript('$ErrorActionPreference = "SilentlyContinue"; & $args[0] -OutputPath $args[1]').AddArgument($fakeCollector).AddArgument($repoExisting) }
+        default { throw "Test setup: unknown ConstrainedLanguage variant $Variant" }
+    }
+    $message = 'no refusal'
+    try { $null = $shell.Invoke() } catch { $message = $_.Exception.GetBaseException().Message }
+    $mode = [string]$runspace.SessionStateProxy.LanguageMode
     $shell.Dispose(); $runspace.Dispose()
-    $after = Get-FileList
-    $unchanged = ([IO.File]::ReadAllText($repoExisting) -ceq $marker)
-    $ok = ($clmMode -eq 'ConstrainedLanguage') -and ($clmMessage -match 'requires FullLanguage mode; current mode: ConstrainedLanguage\. No data was collected\.') -and ($before -eq $after) -and $unchanged
-    Test-Check 'refuse-constrained-language' $ok ("runspace mode {0}; files unchanged {1}; marker unchanged {2}; message: {3}" -f $clmMode, ($before -eq $after), $unchanged, $clmMessage)
+    return [pscustomobject]@{ Mode = $mode; Message = $message }
+}
+try {
+    foreach ($case in $refusals) {
+        $before = Get-FileList
+        $r = if ($case.ContainsKey('Script')) { Invoke-Refusal $case.Args $case.Shell $case.Script } elseif ($case.ContainsKey('Shell')) { Invoke-Refusal $case.Args $case.Shell } else { Invoke-Refusal $case.Args }
+        $after = Get-FileList
+        $unchanged = ([IO.File]::ReadAllText($repoExisting) -ceq $marker) -and ([IO.File]::ReadAllText($labExisting) -ceq $marker)
+        # PowerShell 7 renders a script throw in ConciseView: a '|' gutter with the message wrapped
+        # across lines, which splits phrases such as 'No data was collected'. Rejoin gutter lines and
+        # collapse whitespace so the refusal text is matched the same way under 5.1 and 7.
+        $flat = (($r.Output -replace "`r?`n[ \t]*\|[ \t]?", ' ') -replace '\s+', ' ')
+        # A refusal by the collector ends with 'No data was collected'; a refusal by the engine itself
+        # (#Requires) runs no collector code, so that text must be absent.
+        $collectorRan = ($flat -match 'No data was collected')
+        $textOk = if ($case.ContainsKey('EngineRefusal')) { -not $collectorRan } else { $collectorRan }
+        $ok = ($r.Code -eq 1) -and ($flat -match [regex]::Escape($case.Expect)) -and $textOk -and ($before -eq $after) -and $unchanged
+        $firstLine = (@($r.Output -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1)
+        Test-Check $case.Id $ok ("exit {0}; files unchanged {1}; markers unchanged {2}; output: {3}" -f $r.Code, ($before -eq $after), $unchanged, $firstLine)
+    }
+    # The language-mode refusal must stop the collector whatever the caller's error preference: Windows
+    # PowerShell 5.1 skips a script-level throw under SilentlyContinue/Ignore, so the collector sets
+    # $ErrorActionPreference = "Stop" before that refusal (review A-3; collector v0.2.0 set it after, and
+    # these three variants then got past the refusal).
+    foreach ($variant in 'plain', 'erroraction-silentlycontinue', 'erroraction-ignore', 'inherited-preference') {
+        $before = Get-FileList
+        $c = Invoke-ConstrainedCollector $variant
+        $after = Get-FileList
+        $unchanged = ([IO.File]::ReadAllText($repoExisting) -ceq $marker)
+        $ok = ($c.Mode -eq 'ConstrainedLanguage') -and ($c.Message -match 'requires FullLanguage mode; current mode: ConstrainedLanguage\. No data was collected\.') -and ($before -eq $after) -and $unchanged
+        $id = if ($variant -eq 'plain') { 'refuse-constrained-language' } else { 'refuse-constrained-language-' + $variant }
+        Test-Check $id $ok ("runspace mode {0}; files unchanged {1}; marker unchanged {2}; message: {3}" -f $c.Mode, ($before -eq $after), $unchanged, $c.Message)
+    }
 } finally {
     [IO.Directory]::Delete($work, $true)
 }

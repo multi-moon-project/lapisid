@@ -1,6 +1,6 @@
 # Read-only baseline collector (Windows)
 
-`Collect-LapisIdBaseline.ps1` (v0.2.0) mengumpulkan inventori identitas lokal secara **read-only** untuk baseline LapisID.
+`Collect-LapisIdBaseline.ps1` (v0.2.1) mengumpulkan inventori identitas lokal secara **read-only** untuk baseline LapisID.
 
 Yang **tidak** dilakukan collector:
 - mengubah registry, hostname, EEPROM, state TPM, state storage, atau state jaringan;
@@ -10,7 +10,10 @@ Yang **tidak** dilakukan collector:
 Run default hanya menulis file evidence `-OutputPath`, beserta foldernya bila belum ada. Dua switch yang memakai `Add-Type` (`-IncludeFirmwareTableApi`, `-IncludeTpmPublic`) juga membuat compiler C# menulis lalu menghapus file sementara di `%TEMP%`, berisi sumber C# yang sudah direview dan assembly-nya, tanpa data host.
 
 **Status audit** (2026-12-14, [docs/10](../../docs/10-windows-runtime-audit-2026-12-14.md)):
-- **Sudah:** dijalankan pada Windows PowerShell 5.1 nyata (bukti L1): non-elevated (agen), dan dua run elevated oleh pemilik host — tanpa opt-in (0 `error`) dan dengan ketiga switch opt-in.
+- **Sudah:** dijalankan pada Windows PowerShell 5.1 nyata (bukti L1):
+  - non-elevated oleh agen, dengan v0.2.0 dan v0.2.1; status per path kedua run identik;
+  - dua run elevated oleh pemilik host dengan v0.2.0: tanpa opt-in (0 `error`) dan dengan ketiga switch opt-in.
+- **Belum:** kedua run elevated dengan v0.2.1. Perbaikan A-3 di v0.2.1 mengubah digest sumber, tetapi tidak mengubah jalur koleksi.
 - **Diaudit; sengaja ditolak:** PowerShell 7 (keep rejecting — lihat `docs/10` §3.5).
 
 ## Menjalankan
@@ -25,12 +28,12 @@ python tools\lapisid_diff.py summary .\lab-output\baseline.json
 ```
 
 Catatan:
-- **Runtime:** hanya **Windows PowerShell 5.1** (Desktop, proses 64-bit). PowerShell 7 ditolak secara sadar (sudah diaudit — `docs/10` §3.5), dan PowerShell 32-bit (SysWOW64) juga ditolak.
+- **Runtime:** hanya **Windows PowerShell 5.1** (Desktop, proses 64-bit). PowerShell 7 ditolak secara sadar (sudah diaudit — `docs/10` §3.5). Penolakannya dua lapis: `#Requires -Version 5.1 -PSEdition Desktop` menolak skrip sebelum binding parameter, lalu guard di pre-flight menjadi lapis kedua. PowerShell 32-bit (SysWOW64) juga ditolak.
 - **Execution policy:** `-ExecutionPolicy RemoteSigned` hanya berlaku untuk proses itu. Kebijakan bawaan Windows (`Restricted`) menolak skrip.
 - **Jangan dot-source atau `&`** di sesi yang sudah terbuka. Collector mem-pin `PSModulePath` untuk prosesnya sendiri.
 - **Di akhir run** tercetak jumlah per status, `collection_complete`, sha256 evidence, dan sha256 sumber collector. **sha256 sumber harus sama dengan digest gate.**
 - **Exit 1** berarti run ini tidak menghasilkan baseline yang layak. Penyebabnya salah satu dari tiga:
-  - **Pre-flight menolak.** Pesannya diakhiri "No data was collected", dan tidak ada file yang ditulis.
+  - **Pre-flight menolak.** Pesannya diakhiri "No data was collected", dan tidak ada file yang ditulis. Bila skrip terlanjur dijalankan di PowerShell 7, penolakan datang lebih awal dari `#Requires`, dengan pesan PowerShell sendiri ("…cannot be run because it contained a "#requires" statement…"). Di kasus ini pun tidak ada file yang ditulis.
   - **Penulisan akhir ditolak.** Tanpa `-Force`, collector tidak menimpa file evidence yang muncul selama koleksi berlangsung, jadi hasil run ini tidak ditulis.
   - **Koleksi tidak lengkap.** Satu seksi gagal tak terduga: konsol mencetak `Aborted sections: …` dan evidence mencatat `collector.aborted.<seksi>`. File tetap ditulis, tetapi jangan dipakai sebagai baseline.
 
@@ -47,7 +50,8 @@ Catatan:
 
 ## Pengerasan
 
-- **Mode bahasa** dicek paling awal. ConstrainedLanguage (WDAC/AppLocker) ditolak dengan pesan jelas.
+- **Pre-flight diawali `$ErrorActionPreference = "Stop"`.** Windows PowerShell 5.1 melewati `throw` tingkat skrip bila preferensinya `SilentlyContinue`/`Ignore`. Preferensi itu bisa berasal dari `-ErrorAction` pemanggil, atau diwarisi skrip yang dijalankan dengan `&`. Dengan baris ini di depan, setiap penolakan tetap menghentikan skrip (A-3, sejak v0.2.1).
+- **Mode bahasa** dicek sesudahnya. ConstrainedLanguage (WDAC/AppLocker) ditolak dengan pesan jelas.
 - **Modul:** `PSModulePath` dipin ke `$PSHOME\Modules` sebelum perintah pertama, dan setiap perintah ditulis lengkap dengan nama modulnya (`CimCmdlets\Get-CimInstance`, `NetAdapter\Get-NetAdapter`, …). Dengan begitu, modul atau fungsi dari folder lain tidak dapat menggantikan perintah yang sudah direview.
 - **Timeout:** query CIM memakai `-OperationTimeoutSec 120`. `Get-NetAdapter` tidak punya parameter timeout.
 - **Tanpa pipeline** atas objek CIM atau observasi. Ini mengurangi apa yang bisa direkam Module Logging.

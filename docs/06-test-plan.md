@@ -71,13 +71,13 @@ Kode exit:
 - runtime tidak didukung atau target tidak ditemukan = exit 1, tanpa verdict.
 
 Diverifikasi di Windows PowerShell 5.1 pada 2026-12-14:
-- PASS pada collector v0.2.0 (sha256 LF-normalised `b90c2fa1…`);
-- 174 mutan `tests/powershell/Test-ReadOnlyGate.ps1` ditolak dengan alasan yang ditargetkan (182 cek total, termasuk penolakan `pwsh` dan aturan struktural guard runtime-engine PS7-05 beserta perbaikan review-nya, lihat `docs/10` §3.5);
+- PASS pada collector v0.2.1 (sha256 LF-normalised `25453797…`), dan sebelumnya juga pada v0.2.0 (`b90c2fa1…`);
+- 180 mutan `tests/powershell/Test-ReadOnlyGate.ps1` ditolak dengan alasan yang ditargetkan (188 cek total). Termasuk di dalamnya penolakan `pwsh`, aturan struktural guard runtime-engine PS7-05 beserta perbaikan review-nya, serta aturan `#Requires` (tanpa klausa lain) dan urutan pre-flight dari perbaikan A-3 (lihat `docs/10` §3.5);
 - 117 sampel negatif sintetis parse-only ditolak (exit 2 = 111, exit 3 = 6, tanpa crash).
 
 PowerShell 7 sudah diaudit dan sengaja ditolak ([10](10-windows-runtime-audit-2026-12-14.md) §3.5); gate dan collector menolak runtime selain Windows PowerShell 5.1 Desktop. Ini bukti statis (L0/L1): gate tidak membuktikan perilaku fungsi native atau provider CIM saat runtime.
 
-Audit runtime Windows PowerShell 5.1 non-elevated sudah dilakukan ([10](10-windows-runtime-audit-2026-12-14.md)), ditambah dua run elevated oleh pemilik host — tanpa opt-in (0 `error`) dan dengan ketiga switch opt-in. PowerShell 7 sudah diaudit dan sengaja ditolak ([10](10-windows-runtime-audit-2026-12-14.md) §3.5), jadi baseline produksi tetap dijalankan di Windows PowerShell 5.1.
+Audit runtime Windows PowerShell 5.1 non-elevated sudah dilakukan ([10](10-windows-runtime-audit-2026-12-14.md)), juga dengan collector v0.2.1. Pemilik host menambah dua run elevated dengan v0.2.0: tanpa opt-in (0 `error`) dan dengan ketiga switch opt-in. Kedua run elevated itu perlu diulang dengan v0.2.1. PowerShell 7 sudah diaudit dan sengaja ditolak ([10](10-windows-runtime-audit-2026-12-14.md) §3.5), jadi baseline produksi tetap dijalankan di Windows PowerShell 5.1.
 
 Differential checker membandingkan path dan surface yang sama pada baseline dan active, serta membedakan `same`, `changed`, `unavailable` dan `inconsistent`. Profile logis tidak pernah dipakai sebagai pengganti nilai pengukuran hardware. Kebocoran sengaja (`same_physical`) harus gagal walau expected profile valid. Missing path gagal closed tanpa autofill.
 

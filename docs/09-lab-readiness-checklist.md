@@ -85,17 +85,17 @@ Semua langkah di bawah read-only dan tidak menyentuh boot chain.
    powershell -NoProfile -ExecutionPolicy RemoteSigned -File tools\baseline_collector\Collect-LapisIdBaseline.ps1 -OutputPath .\lab-output\baseline.json
    ```
    Ada dua jenis run:
-   - **Non-elevated** (PowerShell biasa): sudah diaudit ([10](10-windows-runtime-audit-2026-12-14.md) §5). Yang diharapkan: `wmi.tpm.properties` = `error` (AccessDenied), baris lain `observed`, `unavailable`, atau `unsupported`.
-   - **Elevated** ("Run as Administrator"): baseline lengkap. Sudah dijalankan pemilik host dua kali ([10](10-windows-runtime-audit-2026-12-14.md) §5) — tanpa opt-in (`wmi.tpm.properties` = `observed`, 0 `error`) dan dengan ketiga switch opt-in (`rsmb_crosscheck`/`tpm.ek.rsa_public` = `observed`, `tpm.cert.metadata` = `unavailable`). Laporkan run berikutnya juga dengan status saja.
+   - **Non-elevated** (PowerShell biasa): sudah diaudit, termasuk dengan collector v0.2.1 ([10](10-windows-runtime-audit-2026-12-14.md) §5). Yang diharapkan: `wmi.tpm.properties` = `error` (AccessDenied), baris lain `observed`, `unavailable`, atau `unsupported`.
+   - **Elevated** ("Run as Administrator"): baseline lengkap. Sudah dijalankan pemilik host dua kali dengan collector v0.2.0 ([10](10-windows-runtime-audit-2026-12-14.md) §5) — tanpa opt-in (`wmi.tpm.properties` = `observed`, 0 `error`) dan dengan ketiga switch opt-in (`rsmb_crosscheck`/`tpm.ek.rsa_public` = `observed`, `tpm.cert.metadata` = `unavailable`). **Keduanya perlu diulang dengan v0.2.1**, karena perbaikan A-3 mengubah digest sumber. Laporkan run berikutnya juga dengan status saja.
 
    Collector menolak, dengan pesan eksplisit:
    - ConstrainedLanguage;
-   - runtime selain Windows PowerShell 5.1 Desktop, OS selain x64, atau proses PowerShell 32-bit;
+   - runtime selain Windows PowerShell 5.1 Desktop, OS selain x64, atau proses PowerShell 32-bit. PowerShell 7 sudah ditolak oleh `#Requires` sebelum collector berjalan, dengan pesan PowerShell sendiri;
    - path UNC atau drive jaringan;
    - path di dalam repo di luar `lab-output\`;
    - file yang sudah ada, kecuali diberi `-Force`.
 
-   Switch opt-in sudah dijalankan sekali oleh pemilik host (elevated, [10](10-windows-runtime-audit-2026-12-14.md) §5); pakai bila diperlukan:
+   Switch opt-in sudah dijalankan sekali oleh pemilik host (elevated, collector v0.2.0, [10](10-windows-runtime-audit-2026-12-14.md) §5); pakai bila diperlukan:
    - `-IncludeFirmwareTableApi`: cross-check tabel SMBIOS lewat RSMB.
    - `-IncludeTpmPublic`: EK publik via `PCP_EKPUB`.
    - `-IncludeTpmCertificateMetadata`: metadata sertifikat EK; butuh elevated.
@@ -103,7 +103,7 @@ Semua langkah di bawah read-only dan tidak menyentuh boot chain.
    Di layar tampil jumlah per status, `collection_complete`, sha256 evidence, dan sha256 sumber collector. **sha256 sumber harus sama dengan digest gate di langkah 1.**
 
    Exit 1 berarti run ini tidak menghasilkan baseline yang layak. Penyebabnya salah satu dari tiga:
-   - **Pre-flight menolak.** Pesannya diakhiri "No data was collected", dan tidak ada file yang ditulis.
+   - **Pre-flight menolak.** Pesannya diakhiri "No data was collected", dan tidak ada file yang ditulis. Bila skrip terlanjur dijalankan di PowerShell 7, penolakan datang lebih awal dari `#Requires`, dengan pesan PowerShell sendiri ("…cannot be run because it contained a "#requires" statement…"). Di kasus ini pun tidak ada file yang ditulis.
    - **Penulisan akhir ditolak.** Tanpa `-Force`, collector tidak menimpa file evidence yang muncul selama koleksi berlangsung, jadi hasil run ini tidak ditulis.
    - **Koleksi tidak lengkap.** Setelah ringkasan status tercetak `Aborted sections: …`, dan evidence mencatat `collector.aborted.<seksi>`. File tetap ditulis, tetapi jangan dipakai sebagai baseline.
 
@@ -127,7 +127,7 @@ Tingkat bukti ([06](06-test-plan.md) §Tingkat bukti):
 | Level | Dibuktikan | Status sekarang |
 |---|---|---|
 | L0 | Schema/unit/negative test sintetis | ✅ tercapai (macOS; Windows 2026-12-14) |
-| L1 | Static compile + parser/fixture + gate read-only statis | ✅ tercapai: compile-check di macOS; gate + run collector non-elevated, dan satu run elevated oleh pemilik host, di Windows PS 5.1 ([10](10-windows-runtime-audit-2026-12-14.md)) |
+| L1 | Static compile + parser/fixture + gate read-only statis | ✅ tercapai: compile-check di macOS; gate + run collector non-elevated (v0.2.0 dan v0.2.1), dan dua run elevated oleh pemilik host (v0.2.0), di Windows PS 5.1 ([10](10-windows-runtime-audit-2026-12-14.md)) |
 | L2 | UEFI+VMM read-through, boot/reboot stability lab | ❌ butuh hardware |
 | L3 | Differential observed + persistence + negative leak | ❌ butuh hardware |
 | L4 | Compatibility/function/integrity pada matrix didukung | ❌ butuh hardware |
@@ -138,4 +138,4 @@ Tingkat bukti ([06](06-test-plan.md) §Tingkat bukti):
 
 Boot normal dan recovery sama-sama harus diverifikasi di lab sebelum mengklaim deployment/boot/rollback.
 
-Audit runtime collector sudah dilakukan untuk Windows PowerShell 5.1 non-elevated tanpa switch opt-in ([10](10-windows-runtime-audit-2026-12-14.md)), ditambah dua run elevated oleh pemilik host (tanpa opt-in dan dengan ketiga switch opt-in). PowerShell 7 sudah **diaudit dan sengaja ditolak** ([10](10-windows-runtime-audit-2026-12-14.md) §3.5), jadi baseline produksi tetap di Windows PowerShell 5.1. Gate statis `audit-collector-readonly.ps1` tidak menggantikan audit runtime.
+Audit runtime collector sudah dilakukan untuk Windows PowerShell 5.1 non-elevated tanpa switch opt-in ([10](10-windows-runtime-audit-2026-12-14.md)), ditambah dua run elevated oleh pemilik host (tanpa opt-in dan dengan ketiga switch opt-in) dengan collector v0.2.0. Kedua run elevated itu perlu diulang dengan v0.2.1. PowerShell 7 sudah **diaudit dan sengaja ditolak** ([10](10-windows-runtime-audit-2026-12-14.md) §3.5), jadi baseline produksi tetap di Windows PowerShell 5.1. Gate statis `audit-collector-readonly.ps1` tidak menggantikan audit runtime.

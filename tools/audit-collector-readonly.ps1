@@ -28,14 +28,16 @@
 
   Runtime-engine guard: this proof is engine-scoped (valid for Windows PowerShell 5.1, which
   parsed the file, not for PowerShell 7), so the collector must refuse other engines before
-  it runs anything else. The guard is checked structurally, not by text: exactly one
-  top-level 'if (<reviewed $PSVersionTable condition>) { throw ... }' with one clause and a
-  single throw whose message only joins string literals (nothing in it may assign, call or
-  convert); before it, exactly the reviewed pre-flight sequence, in order, ending with
-  $ErrorActionPreference = "Stop" (Windows PowerShell 5.1 skips a script-level throw under
-  SilentlyContinue/Ignore); no begin/process/dynamicparam block; parameter binding runs
-  nothing but the reviewed CaseId default; and no parameter shadows $PSVersionTable or
-  $ExecutionContext (parameter names are never scope-qualified).
+  it runs anything else. It must declare '#Requires -Version 5.1 -PSEdition Desktop' and no
+  other #Requires clause (other engines then refuse it before parameter binding), and its own
+  guard is checked structurally, not by text: exactly one top-level 'if (<reviewed $PSVersionTable
+  condition>) { throw ... }' with one clause and a single throw whose message only joins
+  string literals (nothing in it may assign, call or convert); before it, exactly the
+  reviewed pre-flight sequence, in order, starting with $ErrorActionPreference = "Stop"
+  (Windows PowerShell 5.1 skips a script-level throw under SilentlyContinue/Ignore, so the
+  preference is set before the first refusal); no begin/process/dynamicparam block;
+  parameter binding runs nothing but the reviewed CaseId default; and no parameter shadows
+  $PSVersionTable or $ExecutionContext (parameter names are never scope-qualified).
 
   SCOPE / LIMITS: static analysis only. It cannot prove what a native function or a CIM
   provider does at run time; the allowlisted P/Invoke functions are listed for human
@@ -61,7 +63,7 @@ $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 $ErrorActionPreference = 'Stop'
 Microsoft.PowerShell.Core\Set-StrictMode -Version 3.0
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1) {
-    Microsoft.PowerShell.Utility\Write-Host '[ERROR] This gate is verified on Windows PowerShell 5.1 (powershell.exe) only; PowerShell 7 is not audited yet. No verdict.'
+    Microsoft.PowerShell.Utility\Write-Host '[ERROR] This gate runs on Windows PowerShell 5.1 (powershell.exe) only; PowerShell 7 was audited and is deliberately rejected (docs/10). No verdict.'
     exit 1
 }
 # Windows PowerShell 5.1 leaves $PSScriptRoot empty inside param() defaults of an advanced
@@ -81,7 +83,7 @@ if ($perr -and $perr.Count) {
 }
 
 # ---------------------------------------------------------------- allowlists
-# Derived from the reviewed collector (v0.2.0) AST. Extending any list is a review decision.
+# Derived from the reviewed collector (v0.2.1) AST. Extending any list is a review decision.
 $helperFunctions = @('Test-EmptyEvidence', 'Get-FailureNote', 'Add-Observation', 'Get-Observation',
     'Add-Unsupported', 'Get-QueryResult', 'Get-CollectionItems', 'Invoke-CollectorSection',
     'ConvertFrom-SmbiosTable', 'Get-SmbiosString')
@@ -687,26 +689,28 @@ if ($cmds.Count -eq 0 -and $members.Count -eq 0 -and $allAssignments.Count -eq 0
 # collector must refuse any other engine before it runs anything else. Matching the guard's text
 # is not enough (a comment, a dead branch, a non-throwing body or a late copy would match), so the
 # guard is checked structurally:
+#  - the script declares '#Requires -Version 5.1 -PSEdition Desktop' and no other #Requires clause
+#    (every other ScriptRequirements property must be empty; an unknown property counts as set):
+#    PowerShell 7 and older engines refuse it before parameter binding, and the guard below is the
+#    second layer;
 #  - exactly one top-level statement of the script body (runs unconditionally, in order) is
 #    'if (<reviewed condition>) { throw <message> }': one clause, no else/elseif, no trap, a
 #    single throw whose message only joins string literals (Test-MessageExpression);
-#  - before it, exactly the reviewed pre-flight sequence, in order, ending with
+#  - before it, exactly the reviewed pre-flight sequence, in order, starting with
 #    $ErrorActionPreference = "Stop": Windows PowerShell 5.1 skips a script-level throw when the
 #    preference is SilentlyContinue or Ignore (a caller's -ErrorAction, a preference inherited by a
-#    script started with '&', or an assignment inside the throw message itself);
+#    script started with '&', or an assignment inside the throw message itself), so the preference
+#    is set before the first refusal (language mode) runs;
 #  - no begin/process/dynamicparam block runs before the body, and parameter binding runs nothing
 #    but the reviewed CaseId default (no script block or command in the param block).
 # Shadowing $PSVersionTable/$ExecutionContext with a parameter is refused in section 4.
-# Known limit (docs/10, PS7 audit, review A-3): the language-mode refusal runs before
-# $ErrorActionPreference = "Stop", so it inherits the caller's preference; moving it changes the
-# collector and its evidence digest, which needs the host owner's re-runs.
 $requiredEngineGuard = '$PSVersionTable.PSEdition -ne "Desktop" -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1'
 $languageModeGuard = '$ExecutionContext.SessionState.LanguageMode -ne "FullLanguage"'
 $preGuardSequence = @(
+    @{ Label = '$ErrorActionPreference = "Stop"'; Text = '$ErrorActionPreference = "Stop"' }
     @{ Label = 'language-mode refusal'; Condition = $languageModeGuard; Reads = @('$ExecutionContext.SessionState.LanguageMode') }
     @{ Label = 'PSModulePath pin'; Text = $modulePathPin }
     @{ Label = 'Set-StrictMode -Version Latest'; Text = 'Microsoft.PowerShell.Core\Set-StrictMode -Version Latest' }
-    @{ Label = '$ErrorActionPreference = "Stop"'; Text = '$ErrorActionPreference = "Stop"' }
 )
 $preGuardOrder = [string]::Join('; ', [string[]]@(for ($i = 0; $i -lt $preGuardSequence.Count; $i++) { $preGuardSequence[$i].Label }))
 $reviewedParameterDefaults = @{ 'CaseId' = '([guid]::NewGuid().ToString("N"))' }
@@ -738,6 +742,27 @@ function Test-RefusalStatement($Statement, [string]$Condition, [string[]]$Reads)
     if ($body.Count -ne 1 -or -not ($body[0] -is [System.Management.Automation.Language.ThrowStatementAst]) -or $null -eq $body[0].Pipeline) { return $false }
     return (Test-MessageExpression $body[0].Pipeline $Reads)
 }
+function Test-PreGuardStatement($Statement, $Want) {
+    if ($Want.ContainsKey('Condition')) { return (Test-RefusalStatement $Statement $Want.Condition $Want.Reads) }
+    return ($Statement.Extent.Text -ceq $Want.Text)
+}
+$editions = @(if ($rq -and $rq.RequiredPSEditions) { $rq.RequiredPSEditions })
+if (-not ($rq -and $rq.RequiredPSVersion -eq [version]'5.1' -and $editions.Count -eq 1 -and $editions[0] -eq 'Desktop')) {
+    Add-Violation $null "collector must declare '#Requires -Version 5.1 -PSEdition Desktop' (PowerShell 7 and older engines then refuse it before parameter binding; the runtime-engine guard is the second layer)"
+} else {
+    $review.Add("#Requires -Version 5.1 -PSEdition Desktop : PowerShell 7 and engines older than 5.1 refuse the collector before parameter binding")
+}
+if ($rq) {
+    # Allowlist: only the version and the edition may be declared. Modules, assemblies and snap-ins
+    # are also reported above (they load code); -RunAsAdministrator, -ShellId and any property a
+    # later engine adds are unreviewed changes to when the collector runs.
+    foreach ($p in $rq.PSObject.Properties) {
+        if ($p.Name -ceq 'RequiredPSVersion' -or $p.Name -ceq 'RequiredPSEditions') { continue }
+        $v = $p.Value
+        $set = if ($null -eq $v) { $false } elseif ($v -is [bool]) { $v } elseif ($v -is [string]) { $v.Length -gt 0 } elseif ($v -is [System.Collections.IEnumerable]) { @($v).Count -gt 0 } else { $true }
+        if ($set) { Add-Violation $null ("#Requires may declare only '-Version 5.1 -PSEdition Desktop'; unreviewed clause: {0}" -f $p.Name) }
+    }
+}
 foreach ($blockName in 'BeginBlock', 'ProcessBlock', 'DynamicParamBlock') {
     if ($null -ne $ast.$blockName) { Add-Violation $ast.$blockName ("the script must have no {0}: it would run before the runtime-engine guard" -f $blockName) }
 }
@@ -746,17 +771,19 @@ $guardIndexes = @(for ($i = 0; $i -lt $topStatements.Count; $i++) { if (Test-Ref
 if ($guardIndexes.Count -ne 1) {
     Add-Violation $null ("collector is missing its runtime-engine guard: exactly one top-level statement 'if ({0}) {{ throw <message> }}' (one clause, no else, a single throw whose message only joins string literals) is required; a read-only PASS is only valid for the parsing engine" -f $requiredEngineGuard)
 } else {
+    # The body must start with the reviewed sequence, then the guard. Report the first statement
+    # that differs (one violation, not a cascade), then every extra statement before the guard.
     $g = $guardIndexes[0]
-    for ($i = 0; $i -lt [Math]::Max($g, $preGuardSequence.Count); $i++) {
-        if ($i -ge $g) {
-            Add-Violation $topStatements[$g] ("the reviewed pre-flight statement '{0}' must run before the runtime-engine guard, in the reviewed order ({1})" -f $preGuardSequence[$i].Label, $preGuardOrder)
-        } elseif ($i -ge $preGuardSequence.Count) {
-            Add-Violation $topStatements[$i] 'statement runs before the runtime-engine guard but is not a reviewed pre-flight statement'
-        } else {
-            $want = $preGuardSequence[$i]
-            $matched = if ($want.ContainsKey('Condition')) { Test-RefusalStatement $topStatements[$i] $want.Condition $want.Reads } else { $topStatements[$i].Extent.Text -ceq $want.Text }
-            if (-not $matched) { Add-Violation $topStatements[$i] ("statement runs before the runtime-engine guard but is not a reviewed pre-flight statement (expected the {0} at position {1})" -f $want.Label, ($i + 1)) }
+    $n = $preGuardSequence.Count
+    for ($i = 0; $i -lt $n; $i++) {
+        if ($i -ge $g -or -not (Test-PreGuardStatement $topStatements[$i] $preGuardSequence[$i])) {
+            $at = if ($i -lt $g) { $topStatements[$i] } else { $topStatements[$g] }
+            Add-Violation $at ("the statements before the runtime-engine guard must be exactly the reviewed pre-flight sequence ({0}); statement {1} should be: {2}" -f $preGuardOrder, ($i + 1), $preGuardSequence[$i].Label)
+            break
         }
+    }
+    for ($i = $n; $i -lt $g; $i++) {
+        Add-Violation $topStatements[$i] 'statement runs before the runtime-engine guard but is not a reviewed pre-flight statement'
     }
     $review.Add(("line {0} : runtime-engine guard (Windows PowerShell 5.1 Desktop only) runs after the reviewed pre-flight sequence ({1}) and before anything else" -f $topStatements[$g].Extent.StartLineNumber, $preGuardOrder))
 }

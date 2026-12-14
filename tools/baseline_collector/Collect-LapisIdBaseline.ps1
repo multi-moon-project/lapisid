@@ -55,6 +55,9 @@
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy RemoteSigned -File tools\baseline_collector\Collect-LapisIdBaseline.ps1 -OutputPath .\lab-output\baseline.json
 #>
+# PowerShell 7 and engines older than 5.1 refuse the script here, before parameter binding; the
+# runtime-engine guard in the pre-flight below is the second layer.
+#Requires -Version 5.1 -PSEdition Desktop
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$OutputPath,
@@ -64,16 +67,19 @@ param(
     [switch]$IncludeTpmCertificateMetadata,
     [switch]$Force
 )
-# ---- Pre-flight. The language-mode check needs no command, so it comes first; then the module
-# path is pinned before the first command (all commands below are module-qualified).
+# ---- Pre-flight. $ErrorActionPreference comes first: Windows PowerShell 5.1 skips a script-level
+# throw when the preference is SilentlyContinue or Ignore (a caller's -ErrorAction, or a preference
+# inherited by a script started with '&'), and every refusal below must stop the script. The
+# language-mode check needs no command, so it comes next; then the module path is pinned before the
+# first command (all commands below are module-qualified).
+$ErrorActionPreference = "Stop"
 if ($ExecutionContext.SessionState.LanguageMode -ne "FullLanguage") {
     throw ("LapisID collector requires FullLanguage mode; current mode: " + $ExecutionContext.SessionState.LanguageMode + ". No data was collected.")
 }
 $env:PSModulePath = [IO.Path]::Combine($PSHOME, "Modules")
 Microsoft.PowerShell.Core\Set-StrictMode -Version Latest
-$ErrorActionPreference = "Stop"
 if ($PSVersionTable.PSEdition -ne "Desktop" -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1) {
-    throw "This collector is verified on Windows PowerShell 5.1 (powershell.exe) only; PowerShell 7 is not audited yet. No data was collected."
+    throw "This collector runs on Windows PowerShell 5.1 (powershell.exe) only; PowerShell 7 was audited and is deliberately rejected (docs/10). No data was collected."
 }
 if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [System.Runtime.InteropServices.Architecture]::X64) {
     throw "LapisID targets Windows x64; this operating system is not x64. No data was collected."
@@ -802,7 +808,7 @@ $payload = [ordered]@{
     collection_complete = $collectionComplete
     elevated = $elevated
     collector = [ordered]@{
-        name = "lapisid-read-only-baseline"; version = "0.2.0"
+        name = "lapisid-read-only-baseline"; version = "0.2.1"
         source_sha256_lf = $sourceDigest
         powershell = $PSVersionTable.PSVersion.ToString(); edition = [string]$PSVersionTable.PSEdition
         process_64bit = [Environment]::Is64BitProcess

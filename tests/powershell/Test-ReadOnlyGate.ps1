@@ -42,7 +42,10 @@ $anchors = @{
 # the result. <NL> is a line break; <E9> and <U2028> are the non-ASCII characters U+00E9 and U+2028.
 # The collector's runtime-engine guard (PS7-05 mutants below), as reviewed:
 $engineCondition = '$PSVersionTable.PSEdition -ne "Desktop" -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1'
-$engineGuard = 'if (' + $engineCondition + ') {<NL>    throw "This collector is verified on Windows PowerShell 5.1 (powershell.exe) only; PowerShell 7 is not audited yet. No data was collected."<NL>}'
+$engineGuard = 'if (' + $engineCondition + ') {<NL>    throw "This collector runs on Windows PowerShell 5.1 (powershell.exe) only; PowerShell 7 was audited and is deliberately rejected (docs/10). No data was collected."<NL>}'
+# The reviewed pre-flight starts with these two statements (A-3: the preference is set before the first refusal).
+$preflightHead = '$ErrorActionPreference = "Stop"<NL>if ($ExecutionContext'
+$preflightTail = 'Microsoft.PowerShell.Core\Set-StrictMode -Version Latest<NL>if ($PSVersionTable'
 $otherwiseAllowedQuery = '$null = CimCmdlets\Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec $script:cimTimeoutSec'
 $mutants = @(
     # --- commands, module qualification, parameters and CIM query pins
@@ -164,7 +167,7 @@ $mutants = @(
     @{ Id = 'engine-guard-no-throw'; At = 'REPLACE'; Find = $engineGuard; Text = 'if (' + $engineCondition + ') {<NL>    $null = 0<NL>}'; Expect = 'missing its runtime-engine guard' }
     @{ Id = 'engine-guard-throw-runs-query'; At = 'REPLACE'; Find = $engineGuard; Text = 'if (' + $engineCondition + ') {<NL>    throw (CimCmdlets\Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec $script:cimTimeoutSec)<NL>}'; Expect = 'missing its runtime-engine guard' }
     @{ Id = 'engine-guard-moved-late'; At = 'REPLACE'; Find = $engineGuard; Text = '$null = 0'; Find2 = '$collectionComplete = ($script:abortedSections.Count -eq 0)'; Text2 = $engineGuard + '<NL>$collectionComplete = ($script:abortedSections.Count -eq 0)'; Expect = 'runs before the runtime-engine guard but is not a reviewed pre-flight statement' }
-    @{ Id = 'engine-guard-after-host-query'; At = 'REPLACE'; Find = '$ErrorActionPreference = "Stop"<NL>if ($PSVersionTable'; Text = '$ErrorActionPreference = "Stop"<NL>' + $otherwiseAllowedQuery + '<NL>if ($PSVersionTable'; Expect = 'runs before the runtime-engine guard but is not a reviewed pre-flight statement' }
+    @{ Id = 'engine-guard-after-host-query'; At = 'REPLACE'; Find = $preflightTail; Text = 'Microsoft.PowerShell.Core\Set-StrictMode -Version Latest<NL>' + $otherwiseAllowedQuery + '<NL>if ($PSVersionTable'; Expect = 'runs before the runtime-engine guard but is not a reviewed pre-flight statement' }
     @{ Id = 'engine-guard-begin-block'; At = 'REPLACE'; Find = ')<NL># ---- Pre-flight'; Text = ')<NL>begin { }<NL>end {<NL># ---- Pre-flight'; Find2 = 'if (-not $collectionComplete) { exit 1 }<NL>exit 0'; Text2 = 'if (-not $collectionComplete) { exit 1 }<NL>exit 0<NL>}'; Expect = 'must have no BeginBlock' }
     @{ Id = 'engine-guard-param-validatescript'; At = 'REPLACE'; Find = '[Parameter(Mandatory = $true)][string]$OutputPath'; Text = '[Parameter(Mandatory = $true)][ValidateScript({ $true })][string]$OutputPath'; Expect = 'parameter binding runs code before the runtime-engine guard' }
     # An otherwise-allowed member as the CaseId default: caught only by the default-value pin (it would
@@ -173,17 +176,29 @@ $mutants = @(
     @{ Id = 'engine-guard-param-shadow'; At = 'REPLACE'; Find = '[switch]$Force<NL>)'; Text = '[switch]$Force,<NL>    [object]$PSVersionTable<NL>)'; Expect = 'parameter \$PSVersionTable shadows the automatic variable' }
     # --- Review of the hardening (docs/10, PS7 audit). A-1: an assignment in the throw message, e.g.
     # $ErrorActionPreference = 'SilentlyContinue', makes Windows PowerShell 5.1 skip the throw; the message
-    # may only join string literals. A-2: the pre-flight sequence before the guard is exact and ends with
-    # $ErrorActionPreference = "Stop" (a caller's -ErrorAction SilentlyContinue would cancel the throw).
+    # may only join string literals. A-2/A-3: the pre-flight sequence before the guard is exact and starts
+    # with $ErrorActionPreference = "Stop" (a caller's -ErrorAction SilentlyContinue would cancel a throw).
     # A-4: parameter names are checked bare, and scope-qualified ones are refused.
     @{ Id = 'engine-guard-throw-assign-eap'; At = 'REPLACE'; Find = $engineGuard; Text = 'if (' + $engineCondition + ') {<NL>    throw ($ErrorActionPreference = "SilentlyContinue")<NL>}'; Expect = 'missing its runtime-engine guard' }
     @{ Id = 'engine-guard-throw-cast-assign-eap'; At = 'REPLACE'; Find = $engineGuard; Text = 'if (' + $engineCondition + ') {<NL>    throw [string]($ErrorActionPreference = "Ignore")<NL>}'; Expect = 'missing its runtime-engine guard' }
     @{ Id = 'engine-guard-throw-bare-assign-eap'; At = 'REPLACE'; Find = $engineGuard; Text = 'if (' + $engineCondition + ') {<NL>    throw $ErrorActionPreference = "Ignore"<NL>}'; Expect = 'missing its runtime-engine guard' }
     @{ Id = 'engine-guard-throw-subexpression'; At = 'REPLACE'; Find = $engineGuard; Text = 'if (' + $engineCondition + ') {<NL>    throw "No data was collected.$($ErrorActionPreference = ''Ignore'')"<NL>}'; Expect = 'missing its runtime-engine guard' }
-    @{ Id = 'language-mode-throw-assign-eap'; At = 'REPLACE'; Find = 'throw ("LapisID collector requires FullLanguage mode; current mode: " + $ExecutionContext.SessionState.LanguageMode + ". No data was collected.")'; Text = 'throw ($ErrorActionPreference = "SilentlyContinue")'; Expect = 'not a reviewed pre-flight statement \(expected the language-mode refusal at position 1\)' }
-    @{ Id = 'engine-guard-eap-after'; At = 'REPLACE'; Find = '$ErrorActionPreference = "Stop"<NL>' + $engineGuard; Text = $engineGuard + '<NL>$ErrorActionPreference = "Stop"'; Expect = 'pre-flight statement ''\$ErrorActionPreference = "Stop"'' must run before the runtime-engine guard' }
-    @{ Id = 'engine-guard-eap-removed'; At = 'REPLACE'; Find = '$ErrorActionPreference = "Stop"<NL>' + $engineGuard; Text = $engineGuard; Expect = 'pre-flight statement ''\$ErrorActionPreference = "Stop"'' must run before the runtime-engine guard' }
-    @{ Id = 'engine-guard-eap-continue'; At = 'REPLACE'; Find = '$ErrorActionPreference = "Stop"<NL>' + $engineGuard; Text = '$ErrorActionPreference = "SilentlyContinue"<NL>' + $engineGuard; Expect = 'not a reviewed pre-flight statement \(expected the \$ErrorActionPreference = "Stop" at position 4\)' }
+    @{ Id = 'language-mode-throw-assign-eap'; At = 'REPLACE'; Find = 'throw ("LapisID collector requires FullLanguage mode; current mode: " + $ExecutionContext.SessionState.LanguageMode + ". No data was collected.")'; Text = 'throw ($ErrorActionPreference = "SilentlyContinue")'; Expect = 'statement 2 should be: language-mode refusal' }
+    @{ Id = 'engine-guard-eap-after'; At = 'REPLACE'; Find = $preflightHead; Text = 'if ($ExecutionContext'; Find2 = $engineGuard; Text2 = $engineGuard + '<NL>$ErrorActionPreference = "Stop"'; Expect = 'statement 1 should be: \$ErrorActionPreference = "Stop"' }
+    @{ Id = 'engine-guard-eap-removed'; At = 'REPLACE'; Find = $preflightHead; Text = 'if ($ExecutionContext'; Expect = 'statement 1 should be: \$ErrorActionPreference = "Stop"' }
+    @{ Id = 'engine-guard-eap-continue'; At = 'REPLACE'; Find = $preflightHead; Text = '$ErrorActionPreference = "SilentlyContinue"<NL>if ($ExecutionContext'; Expect = 'statement 1 should be: \$ErrorActionPreference = "Stop"' }
+    # A-3: collector v0.2.0 ran the language-mode refusal before setting the preference, so a caller's
+    # -ErrorAction SilentlyContinue (or an inherited preference) skipped that refusal. The v0.2.0 order:
+    @{ Id = 'language-mode-before-eap'; At = 'REPLACE'; Find = $preflightHead; Text = 'if ($ExecutionContext'; Find2 = $preflightTail; Text2 = 'Microsoft.PowerShell.Core\Set-StrictMode -Version Latest<NL>$ErrorActionPreference = "Stop"<NL>if ($PSVersionTable'; Expect = 'statement 1 should be: \$ErrorActionPreference = "Stop"' }
+    # '#Requires -Version 5.1 -PSEdition Desktop' makes PowerShell 7 and older engines refuse the collector
+    # before parameter binding; dropping or widening it leaves only the guard in the body.
+    @{ Id = 'requires-dropped'; At = 'REPLACE'; Find = '#Requires -Version 5.1 -PSEdition Desktop<NL>'; Text = ''; Expect = 'must declare ''#Requires -Version 5\.1 -PSEdition Desktop''' }
+    @{ Id = 'requires-version-lowered'; At = 'REPLACE'; Find = '#Requires -Version 5.1 -PSEdition Desktop'; Text = '#Requires -Version 3.0'; Expect = 'must declare ''#Requires -Version 5\.1 -PSEdition Desktop''' }
+    @{ Id = 'requires-edition-core'; At = 'REPLACE'; Find = '#Requires -Version 5.1 -PSEdition Desktop'; Text = '#Requires -Version 5.1 -PSEdition Core'; Expect = 'must declare ''#Requires -Version 5\.1 -PSEdition Desktop''' }
+    # Only the reviewed version and edition may be declared: another #Requires clause changes when the
+    # collector runs (review D-1).
+    @{ Id = 'requires-run-as-administrator'; At = 'REPLACE'; Find = '#Requires -Version 5.1 -PSEdition Desktop<NL>'; Text = '#Requires -Version 5.1 -PSEdition Desktop<NL>#Requires -RunAsAdministrator<NL>'; Expect = 'unreviewed clause: IsElevationRequired' }
+    @{ Id = 'requires-shellid'; At = 'REPLACE'; Find = '#Requires -Version 5.1 -PSEdition Desktop<NL>'; Text = '#Requires -Version 5.1 -PSEdition Desktop<NL>#Requires -ShellId Microsoft.PowerShell<NL>'; Expect = 'unreviewed clause: RequiredApplicationId' }
     @{ Id = 'engine-guard-param-shadow-scoped'; At = 'REPLACE'; Find = '[switch]$Force<NL>)'; Text = '[switch]$Force,<NL>    [object]$script:PSVersionTable<NL>)'; Expect = 'parameter \$PSVersionTable shadows the automatic variable' }
     @{ Id = 'param-scope-qualified-name'; At = 'REPLACE'; Find = '[switch]$Force<NL>)'; Text = '[switch]$Force,<NL>    [switch]$global:Extra<NL>)'; Expect = 'parameter name ''\$global:Extra'' must not be scope- or drive-qualified' }
     @{ Id = 'asg-target-param'; At = 'BODY'; Text = '$sb3 = { param([string]$target) $target }'; Expect = 'parameter \$target shadows a pinned variable' }

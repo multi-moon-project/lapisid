@@ -4,8 +4,8 @@ Status: **bukti L0/L1 saja.** Dokumen ini mencatat audit dan perbaikan tooling r
 
 Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") **selesai** untuk tahap read-only (L0/L1):
 
-- **Windows PowerShell 5.1:** run non-elevated (oleh agen), dan dua run elevated oleh pemilik host — tanpa opt-in, dan dengan ketiga switch opt-in (§5).
-- **PowerShell 7:** diaudit (§3.5). Keputusannya **menolak PS7 secara sadar** (keep rejecting): collector dan gate menolaknya dengan pesan eksplisit, dan penolakan itu kini dikunci regression test. Bukan "belum diuji", melainkan "diuji dan sengaja ditolak".
+- **Windows PowerShell 5.1:** run non-elevated oleh agen, dengan collector v0.2.0 dan v0.2.1. Ditambah dua run elevated oleh pemilik host dengan v0.2.0: tanpa opt-in, dan dengan ketiga switch opt-in (§5). Kedua run elevated perlu diulang dengan v0.2.1 (perbaikan A-3, §3.5).
+- **PowerShell 7:** diaudit (§3.5). Keputusannya **menolak PS7 secara sadar** (keep rejecting). Collector menolaknya lewat `#Requires` sejak v0.2.1, dengan guard pre-flight sebagai lapis kedua; gate menolaknya dengan pesan eksplisit. Penolakan itu kini dikunci regression test. Bukan "belum diuji", melainkan "diuji dan sengaja ditolak".
 
 ## 1. Lingkungan
 
@@ -78,7 +78,7 @@ Temuan utama dan statusnya:
 | B10 | File evidence lama ditimpa diam-diam. | **Diperbaiki.** Wajib `-Force`. |
 | B11, D12 | Dokumentasi menjanjikan ringkasan error di layar yang tidak pernah dicetak. | **Diperbaiki.** Collector mencetak jumlah per status; dokumentasi diselaraskan. |
 | B13 | Format `PermanentAddress` Windows (12 hex) ditolak `mac_normalize`. | **Diperbaiki.** |
-| B14 | Di bawah ConstrainedLanguage (WDAC/AppLocker), collector mati dengan error yang tidak jelas. | **Diperbaiki.** Mode bahasa diperiksa paling awal, dengan pesan eksplisit. |
+| B14 | Di bawah ConstrainedLanguage (WDAC/AppLocker), collector mati dengan error yang tidak jelas. | **Diperbaiki.** Mode bahasa diperiksa di awal pre-flight, dengan pesan eksplisit. Sejak v0.2.1 cek ini didahului `$ErrorActionPreference = "Stop"`, agar penolakannya tidak bisa dilewati (A-3, §3.5). |
 | C1, L1 | Gate gagal tanpa `-Path`. | **Diperbaiki.** Path default dihitung di badan skrip. |
 | C8 | PASS vacuous pada target kosong; hasil gate tidak terikat ke isi collector. | **Diperbaiki.** Target kosong = pelanggaran; gate mencetak sha256 LF-normalised yang sama dengan yang dicatat collector di evidence. |
 | C9, D1, L5 | Execution policy `Restricted` menolak perintah dokumentasi. | **Diperbaiki** di dokumentasi: `-ExecutionPolicy RemoteSigned` (hanya untuk proses itu; kebijakan mesin tidak diubah). |
@@ -186,14 +186,14 @@ Empat mutan regresi ditambahkan untuk jalur yang belum punya mutan: `asg-target-
 | F3 | `[Text.Encoding]::Default`→utf-8 hanya memengaruhi guard `$addTypeTempUsable` (yang vacuous); decode SMBIOS memakai UTF-8 ketat (`strictUtf8`), tidak terpengaruh. | Info. |
 | F4 | `Add-Type` memakai Roslyn (.NET Core) di PS 7 vs `csc.exe` (C# 5) di 5.1. Gate sudah menolak raw/verbatim string C# 11 (lexer C#), dan teks C# dipin SHA-256. | Minor. |
 | F5 (PS7-04) | Bukti gate bersifat **engine-scoped**: allowlist AST diturunkan di bawah 5.1 dan tidak otomatis sahih di PS 7 (mis. `??` memetakan ke `BinaryExpressionAst` yang ada di allowlist). Karena itu gate **wajib** dijalankan di 5.1. | Didokumentasikan sebagai batas (§6). |
-| PS7-05 | Gate **tidak** mengunci guard runtime-engine milik collector: mutan yang menghapus guard `$PSVersionTable` (Desktop/5.1) tetap lolos gate, padahal PASS read-only hanya sah untuk engine yang mem-parse. | **Diperbaiki, lalu diperkeras dua kali** (lihat di bawah): guard kini diperiksa **secara struktural**, bukan teks; review adversarial atas pengerasan itu menutup tiga celah lagi (A-1, A-2, A-4). Satu temuan di collector (A-3) masih terbuka. |
+| PS7-05 | Gate **tidak** mengunci guard runtime-engine milik collector: mutan yang menghapus guard `$PSVersionTable` (Desktop/5.1) tetap lolos gate, padahal PASS read-only hanya sah untuk engine yang mem-parse. | **Diperbaiki, lalu diperkeras dua kali** (lihat di bawah): guard kini diperiksa **secara struktural**, bukan teks; review adversarial atas pengerasan itu menutup tiga celah lagi (A-1, A-2, A-4). Temuan di collector (A-3) diperbaiki di collector v0.2.1, bersama `#Requires -Version 5.1 -PSEdition Desktop` (lihat di bawah). |
 
 Hal yang dimunculkan verifier sebagai "mungkin terlewat", lalu diperiksa: cek byte non-ASCII di gate sudah mendahului divergensi decode 5.1-vs-7; `CreateDirectory` adalah mutasi filesystem pertama (sesudah `throw`); delta `ConvertTo-Json` antar-edisi akan mengubah bentuk evidence bila PS 7 diaktifkan; `Set-StrictMode -Version Latest` jalan sebelum cek edisi (tidak berdampak, karena guard tetap menolak).
 
 **Pengerasan PS7-05 (self-check sesudah commit pertama).** Perbaikan pertama hanya mencari **teks** kondisi guard di source. Probe parse-only (mutan tidak pernah dijalankan) membuktikan itu lemah: **4 dari 5** mutan yang mematikan guard tetap PASS — teks guard hanya di komentar, guard di cabang mati `if ($false) { … }`, guard tanpa `throw`, dan guard dipindah ke sesudah semua query host. (Yang kelima, guard di fungsi yang tak pernah dipanggil, sudah ditolak aturan helper lama.) Penggantinya adalah aturan struktural di gate (seksi 5):
 
 - **R1 — bentuk:** tepat satu statement top-level badan skrip (berjalan tanpa syarat, berurutan) berbentuk `if (<kondisi terreview>) { throw <pesan> }`: satu klausa, tanpa `else`/`elseif`, tanpa `trap`, badan satu `throw`. Pesannya hanya boleh menggabungkan literal string (tanpa variabel atau subexpression) dengan `+` dan kurung; penolakan LanguageMode boleh membaca `$ExecutionContext.SessionState.LanguageMode`. Tidak boleh ada assignment, konversi, method, atau perintah di dalamnya (A-1, lihat review di bawah).
-- **R2 — urutan:** sebelum guard harus ada **persis** urutan pre-flight terreview, tidak lebih dan tidak kurang: penolakan LanguageMode (bentuk sama dengan R1), pin `PSModulePath`, `Set-StrictMode -Version Latest`, lalu `$ErrorActionPreference = "Stop"` (A-2).
+- **R2 — urutan:** sebelum guard harus ada **persis** urutan pre-flight terreview, tidak lebih dan tidak kurang (A-2). Sejak v0.2.1 urutannya `$ErrorActionPreference = "Stop"`, penolakan LanguageMode (bentuk sama dengan R1), pin `PSModulePath`, lalu `Set-StrictMode -Version Latest` (A-3). Sebelumnya `$ErrorActionPreference = "Stop"` berada di urutan terakhir.
 - **R3:** tidak ada blok `begin`/`process`/`dynamicparam` (jalan sebelum badan skrip).
 - **R4 — binding parameter:** default parameter hanya default CaseId terreview (`[guid]::NewGuid()`); tidak ada script block atau perintah di blok param.
 - **R5:** tidak ada parameter yang membayangi `$PSVersionTable` atau `$ExecutionContext` (input kedua penolakan pre-flight). Nama parameter dibandingkan tanpa scope, dan nama ber-scope seperti `$script:X` ditolak (A-4).
@@ -208,7 +208,7 @@ Sekalian ditemukan kerapuhan harness: suite menangkap output lewat `Out-String`,
 |---|---|---|---|
 | A-1 | high | Pesan `throw` guard boleh memuat assignment, mis. `throw ($ErrorActionPreference = "SilentlyContinue")`, juga bentuk cast. Windows PowerShell 5.1 melewati `throw` tingkat skrip bila preferensinya `SilentlyContinue`/`Ignore`, jadi guard tidak menolak, tetapi gate tetap PASS. Probe parser menemukan bentuk lain tanpa kurung: `throw $ErrorActionPreference = "Ignore"`. Refusal LanguageMode punya celah yang sama. | **Ditutup** (R1: pesan hanya dari literal). |
 | A-2 | medium | Aturan pre-flight lama tidak mewajibkan ada dan urutan. `$ErrorActionPreference = "Stop"` bisa dihapus, dipindah ke sesudah guard, atau diganti `SilentlyContinue` dan gate tetap PASS. Akibatnya `-ErrorAction SilentlyContinue` dari pemanggil (skrip `[CmdletBinding()]`), atau preferensi yang diwarisi skrip yang dijalankan dengan `&`, membuat guard terlewati. | **Ditutup** (R2: urutan persis). |
-| A-3 | low (sudah ada sebelumnya) | Di **collector**, refusal LanguageMode (statement pertama) berjalan **sebelum** `$ErrorActionPreference = "Stop"` (statement keempat). Dengan `-ErrorAction SilentlyContinue` di ConstrainedLanguage, refusal itu terlewati; verifier mengonfirmasinya dengan skrip mainan di ConstrainedLanguage. | **Terbuka.** Perbaikannya (EAP=Stop jadi statement pertama) mengubah collector dan digest `b90c2fa1…`, sehingga run evidence pemilik host perlu diulang. Menunggu keputusan pemilik. |
+| A-3 | low (sudah ada sebelumnya) | Di **collector**, refusal LanguageMode (statement pertama) berjalan **sebelum** `$ErrorActionPreference = "Stop"` (statement keempat). Dengan `-ErrorAction SilentlyContinue` di ConstrainedLanguage, refusal itu terlewati; verifier mengonfirmasinya dengan skrip mainan di ConstrainedLanguage. | **Diperbaiki di collector v0.2.1**: `$ErrorActionPreference = "Stop"` kini statement pertama, dan gate mengunci urutan baru (R2). Lihat "Perbaikan A-3" di bawah. |
 | A-4 | info | Cek parameter memakai nama ber-scope: `$script:PSVersionTable` lolos cek pembayangan. Tidak berbahaya saat runtime (binding gagal karena variabel read-only). | **Ditutup** (R5: nama tanpa scope; nama ber-scope ditolak). |
 | B-1 | medium | Dijalankan dari Git Bash (`TERM=xterm-256color`), `pwsh` mewarnai error view dengan escape ANSI (terukur: 53 byte ESC per run; 0 dengan `NO_COLOR=1`), sehingga `refuse-powershell7` gagal palsu (95/96). Gagalnya ke arah aman (fail-closed). | **Ditutup**: uji penolakan menjalankan `pwsh` dengan `NO_COLOR=1` dan membuang escape yang tersisa. Kedua suite kini lulus dari host PowerShell **dan** dari Git Bash. |
 | B-2 | low | Angka korpus usang ("116 … exit 2 = 110") di `PROGRESS.md` dan `docs/06`. | **Diperbaiki.** |
@@ -225,25 +225,61 @@ Terhadap gate commit `61f4e91`, 9 dari 10 mutan ini lolos (exit 0); hanya `-thro
 
 Keputusan desain: bentuk yang aman tetapi bukan literal murni (mis. string expandable `"$CaseId …"`) **sengaja ikut ditolak** di pesan guard. String expandable bisa memuat subexpression yang menjalankan kode, dan pesan penolakan tidak butuh nilai dinamis selain mode bahasa.
 
-Catatan: pesan `throw` collector masih berbunyi "PowerShell 7 is not audited yet". Pesan itu **sengaja tidak diubah**, karena mengubah collector mengubah digest sumbernya (`b90c2fa1…`) yang terikat ke evidence run pemilik host. Revisi collector berikutnya sebaiknya menambah `#Requires -Version 5.1 -PSEdition Desktop`, sehingga PS 7 menolak skrip **sebelum** binding parameter. Diuji di host ini dengan skrip sintetis: di 5.1 skrip berjalan; di PS 7 ditolak (exit 1) tanpa default parameter maupun badan skrip sempat jalan. Gate juga PASS pada salinan collector yang diberi baris itu (parse-only), karena gate hanya menolak `#requires` yang memuat modul/assembly/snap-in.
+**Perbaikan A-3 dan `#Requires` (collector v0.2.1).** Pemilik host memilih memperbaiki A-3 daripada membiarkannya sebagai batas. Karena perbaikan itu pasti mengubah digest collector, dua perubahan collector yang sudah direncanakan digabung dalam satu revisi. Digest berubah dari v0.2.0 `b90c2fa1…` menjadi v0.2.1 `25453797…`. Selain nomor versi dan komentar, perubahannya hanya tiga:
+
+- **`$ErrorActionPreference = "Stop"` menjadi statement pertama**, sebelum refusal LanguageMode. Refusal itu tidak memanggil perintah apa pun, jadi urutan baru tidak melonggarkan aturan "pin `PSModulePath` sebelum perintah pertama".
+- **Baris `#Requires -Version 5.1 -PSEdition Desktop` ditambahkan.** PS 7 kini menolak skrip **sebelum** binding parameter, dengan pesan PowerShell sendiri ("…contained a "#requires" statement for PowerShell editions 'Desktop'…", exit 1). Default parameter dan badan skrip tidak sempat jalan. Guard runtime-engine di pre-flight tetap ada sebagai lapis kedua. Engine di bawah 5.1 secara desain juga ditolak, tetapi **tidak diuji**: engine PowerShell 2.0 tidak bisa berjalan di host ini karena .NET 2.0/3.5 tidak terpasang.
+- **Pesan penolakan PS 7** berubah dari "PowerShell 7 is not audited yet" menjadi "PowerShell 7 was audited and is deliberately rejected (docs/10)", sesuai keputusan di bawah.
+
+Jalur koleksi tidak berubah. Run non-elevated v0.2.1 (§5) menghasilkan 74 pasangan status/path yang sama persis dengan run v0.2.0.
+
+Probe A-3 dijalankan di runspace ConstrainedLanguage dengan repo sintetis. Pada kedua versi, file marker tidak berubah dan tidak ada file yang ditulis:
+
+| Pemanggilan | v0.2.0 | v0.2.1 |
+|---|---|---|
+| polos | refusal LanguageMode | refusal LanguageMode |
+| `-ErrorAction SilentlyContinue` | refusal **terlewati**; skrip baru berhenti belakangan oleh error tipe khas ConstrainedLanguage | refusal LanguageMode |
+| `-ErrorAction Ignore` | refusal **terlewati**, sama seperti baris di atas (ditambah satu error lain soal nilai `Ignore`) | refusal LanguageMode |
+| `$ErrorActionPreference = "SilentlyContinue"` diwarisi lewat `&` | refusal **terlewati**, dan pemanggil **tidak menerima exception sama sekali** | refusal LanguageMode |
+| warisan yang sama, tetapi pemanggil memakai `try/catch` | refusal tertangkap | refusal tertangkap |
+
+Perubahan di gate:
+- **R0 (baru):** collector wajib mendeklarasikan `#Requires -Version 5.1 -PSEdition Desktop`, dan **tidak boleh** ada klausa `#Requires` lain. Aturannya berupa allowlist atas properti `ScriptRequirements`: selain versi dan edisi, semua properti wajib kosong, dan properti yang tidak dikenal dianggap terisi. Larangan klausa lain ditambahkan sesudah review (D-1, di bawah).
+- **R2** mengunci urutan baru dan kini melaporkan statement **pertama** yang menyimpang ("statement N should be: …"). Satu perubahan menghasilkan satu pelanggaran, bukan berantai.
+- Gate PASS pada v0.2.1 dengan ringkasan yang sama: 125 perintah, 91 pemanggilan member, 2 blok C#.
+
+Dikunci oleh:
+- **6 mutan baru:** `language-mode-before-eap` (urutan v0.2.0), `requires-dropped`, `requires-version-lowered`, `requires-edition-core`, `requires-run-as-administrator`, dan `requires-shellid`. Masing-masing ditolak dengan tepat satu pelanggaran, dari aturan sasarannya. `language-mode-before-eap` masih **lolos** gate commit `1cfecad` (exit 0); jadi mutan itu memang mewakili celah A-3 yang kini tertutup.
+- **5 mutan yang disesuaikan ke urutan baru:** `engine-guard-eap-after`, `-eap-removed`, `-eap-continue`, `language-mode-throw-assign-eap`, dan `engine-guard-after-host-query`.
+- **Unit collector:**
+  - `refuse-powershell7` kini mengharapkan penolakan `#Requires`, sekaligus memastikan teks "No data was collected" **tidak** muncul, yang berarti badan skrip tidak jalan;
+  - `refuse-powershell7-engine-guard` menjalankan salinan collector tanpa `#Requires` untuk menguji lapis kedua;
+  - 3 varian ConstrainedLanguage baru (`-ErrorAction SilentlyContinue`, `-ErrorAction Ignore`, dan preferensi warisan). Ketiganya *load-bearing*: menurut probe di atas, ketiganya gagal pada v0.2.0.
+
+**Review adversarial atas perbaikan A-3** (2 reviewer + 1 verifier, effort medium, ±2 menit):
+- **Reviewer kode: tidak ada cacat.** Probenya memakai skrip sintetis dengan bentuk pre-flight yang sama. Bentuk A-3 lain tetap berujung penolakan: `$PSDefaultParameterValues` dengan `*:ErrorAction`, `-ErrorAction Inquire`, dot-source dengan preferensi `Ignore`, dan preferensi `SilentlyContinue` yang ReadOnly/AllScope. Bila pemanggil memakai `trap { continue }` atau `try/catch`, penolakan tertangkap di sisi pemanggil, dan badan skrip tetap tidak lanjut. Varian `#Requires` juga diuji di `pwsh`: huruf kecil, dua baris terpisah, di dalam fungsi atau scriptblock, di dalam komentar blok atau here-string. Setiap bentuk yang diloloskan R0 memang ditolak PowerShell 7; bentuk di dalam komentar atau here-string ditolak R0, dan `pwsh` memang menjalankannya. Bentuk duplikat dan kontradiktif adalah parse error (gate exit 3). Satu catatan: R0 menolak `#Requires -Version 5.1.0` yang setara. Ini ketat ke arah aman, jadi dibiarkan.
+- **D-1 (info, dikonfirmasi verifier):** dokumen menyebut R0 mewajibkan *tepat* deklarasi itu, padahal kode hanya mengecek versi dan edisi, sehingga `#Requires -RunAsAdministrator` tambahan lolos. Tidak berdampak keamanan, karena klausa tambahan hanya menambah syarat. **Yang diperbaiki kodenya, bukan kalimatnya**, sesuai prinsip allowlist proyek: R0 kini menolak klausa lain (lihat R0 di atas), dikunci `requires-run-as-administrator` dan `requires-shellid`. Perubahan ini hanya di gate; digest collector tidak berubah.
+
+Konsekuensinya, kedua run elevated pemilik host di §5 memakai v0.2.0 dan perlu diulang dengan v0.2.1. Run ulang itu **belum** dilakukan.
 
 **Keputusan: tetap menolak PowerShell 7.** Mengaktifkannya menuntut, minimal: (a) strategi `PSModulePath` untuk modul CDXML yang tidak ada di path PS 7 tanpa memicu compat shim (F1/F2), (b) review ulang C# tertanam di bawah Roslyn (F4), dan (c) validasi ulang allowlist AST gate di bawah PS 7 (F5). Sampai itu dikerjakan, kedua tool menolak PS 7 sesuai desain, kini dikunci regression test (bukan sekadar spesifikasi).
 
 ## 4. Perubahan
 
-### 4.1 Collector `Collect-LapisIdBaseline.ps1` v0.2.0
+### 4.1 Collector `Collect-LapisIdBaseline.ps1` v0.2.1
 
-- **Runtime:** hanya Windows PowerShell 5.1 Desktop x64. PowerShell 7 ditolak dengan pesan eksplisit (diaudit; ditolak secara sadar — §3.5).
+- **Runtime:** hanya Windows PowerShell 5.1 Desktop x64. Sejak v0.2.1 skrip mendeklarasikan `#Requires -Version 5.1 -PSEdition Desktop`, sehingga PowerShell 7 menolaknya sebelum binding parameter. Guard runtime-engine di pre-flight, dengan pesan eksplisit (diaudit; ditolak secara sadar — §3.5), menjadi lapis kedua.
 - **Pre-flight**, berurutan:
-  1. ConstrainedLanguage ditolak.
-  2. `PSModulePath` dipin.
-  3. StrictMode.
-  4. Cek edisi, arsitektur OS, dan proses 64-bit (PowerShell 32-bit ditolak).
-  5. Validasi `-CaseId`.
-  6. Resolusi `-OutputPath` lewat lokasi PowerShell, hanya FileSystem provider.
-  7. UNC/drive jaringan ditolak sebelum ada akses.
-  8. Di dalam repo, wajib di bawah `lab-output\`.
-  9. File yang sudah ada wajib `-Force`.
+  1. `$ErrorActionPreference = "Stop"`, agar setiap penolakan di bawahnya benar-benar menghentikan skrip (sejak v0.2.1, A-3).
+  2. ConstrainedLanguage ditolak.
+  3. `PSModulePath` dipin.
+  4. StrictMode.
+  5. Cek edisi, arsitektur OS, dan proses 64-bit (PowerShell 32-bit ditolak).
+  6. Validasi `-CaseId`.
+  7. Resolusi `-OutputPath` lewat lokasi PowerShell, hanya FileSystem provider.
+  8. UNC/drive jaringan ditolak sebelum ada akses.
+  9. Di dalam repo, wajib di bawah `lab-output\`.
+  10. File yang sudah ada wajib `-Force`.
 - **Sumber default:** CIM dengan `-OperationTimeoutSec 120`, `NetAdapter\Get-NetAdapter -IncludeHidden` (tanpa timeout), dan SMBIOS mentah dari WMI yang diparse di PowerShell sesuai DSP0134.
 - **Run default tidak mengompilasi kode.** `Add-Type` hanya dipakai pada opt-in `-IncludeFirmwareTableApi` (RSMB cross-check) dan `-IncludeTpmPublic` (`PCP_EKPUB`).
 - **Tulisan:** run default hanya menulis file evidence dan foldernya. Dua switch `Add-Type` juga membuat compiler C# menulis lalu menghapus file sementara di `%TEMP%`, berisi sumber C# yang sudah direview dan assembly-nya, tanpa data host.
@@ -267,7 +303,8 @@ Gate tetap **statis**: mem-parse collector dengan AST PowerShell dan tidak perna
 - pin `PSModulePath`: tepat satu, top-level, sebelum perintah pertama;
 - guard runtime-engine collector (penolakan `$PSVersionTable` Desktop/5.1), diperiksa **secara struktural** (PS7-05, §3.5):
   - tepat satu `if (<kondisi terreview>) { throw … }` top-level, dengan pesan yang hanya menggabungkan literal string;
-  - sebelumnya persis urutan pre-flight terreview, yang diakhiri `$ErrorActionPreference = "Stop"`;
+  - collector mendeklarasikan `#Requires -Version 5.1 -PSEdition Desktop`, tanpa klausa `#Requires` lain (R0, sejak v0.2.1);
+  - sebelumnya persis urutan pre-flight terreview, yang diawali `$ErrorActionPreference = "Stop"` (sejak v0.2.1);
   - tanpa blok `begin`/`process`/`dynamicparam`;
   - binding parameter tidak menjalankan apa pun selain default CaseId terreview;
   - tanpa parameter yang membayangi `$PSVersionTable`/`$ExecutionContext`, dan tanpa nama parameter ber-scope.
@@ -282,13 +319,14 @@ Selain itu = pelanggaran (exit 2). Error parse = exit 3. Runtime tidak didukung 
 
 ### 4.3 Test baru dan tooling Python
 
-- `tests/powershell/Test-ReadOnlyGate.ps1`: suite mutasi. Collector asli harus PASS, dan setiap mutan harus ditolak dengan alasan yang ditargetkan. Total **182 cek**: 174 mutan (termasuk `drop-engine-guard` dan 20 mutan guard runtime-engine untuk PS7-05 dan review-nya), 3 varian positif, perintah default terdokumentasi, dan 4 cek exit code/runtime (termasuk `refuse-powershell7-gate`: gate di bawah `pwsh` → exit 1; di-skip bila `pwsh` tidak ada). Mode mutan `REPLACE` menerima edit kedua opsional (`Find2`/`Text2`) untuk memindah statement atau menutup blok. Output gate ditangkap dengan `Out-String -Width 4096` agar baris panjang tidak terbungkus.
-- `tests/powershell/Test-CollectorUnits.ps1`: **96 cek** tanpa query host:
+- `tests/powershell/Test-ReadOnlyGate.ps1`: suite mutasi. Collector asli harus PASS, dan setiap mutan harus ditolak dengan alasan yang ditargetkan. Total **188 cek**: 180 mutan (termasuk `drop-engine-guard` dan 26 mutan guard runtime-engine untuk PS7-05, review-nya, dan perbaikan A-3 beserta review-nya), 3 varian positif, perintah default terdokumentasi, dan 4 cek exit code/runtime (termasuk `refuse-powershell7-gate`: gate di bawah `pwsh` → exit 1; di-skip bila `pwsh` tidak ada). Mode mutan `REPLACE` menerima edit kedua opsional (`Find2`/`Text2`) untuk memindah statement atau menutup blok. Output gate ditangkap dengan `Out-String -Width 4096` agar baris panjang tidak terbungkus.
+- `tests/powershell/Test-CollectorUnits.ps1`: **100 cek** tanpa query host:
   - helper collector;
   - 31 kasus parser SMBIOS sintetis;
   - kompilasi kedua blok C# (namespace diganti);
   - 9 kasus `TpmPublic.CheckRsaPublic` sintetis (Export tidak pernah dipanggil);
-  - 9 penolakan pre-flight lewat proses anak di repo sintetis sementara, termasuk proses PowerShell 32-bit dan PowerShell 7 (`refuse-powershell7`), ditambah 1 penolakan ConstrainedLanguage lewat runspace. Kasus 32-bit dan PS 7 di-skip bila SysWOW64/`pwsh` tidak ada; pada host §1 keduanya jalan. Proses anak dijalankan dengan `NO_COLOR=1`, dan escape ANSI yang tersisa dibuang sebelum pesan dicocokkan (B-1). Karena itu suite juga lulus bila dijalankan dari Git Bash, tempat `TERM` diset.
+  - 10 penolakan pre-flight lewat proses anak di repo sintetis sementara, termasuk proses PowerShell 32-bit dan dua kasus PowerShell 7: `refuse-powershell7` (ditolak `#Requires`) dan `refuse-powershell7-engine-guard` (salinan tanpa `#Requires`, menguji guard lapis kedua). Kasus 32-bit dan PS 7 di-skip bila SysWOW64/`pwsh` tidak ada; pada host §1 semuanya jalan. Proses anak dijalankan dengan `NO_COLOR=1`, dan escape ANSI yang tersisa dibuang sebelum pesan dicocokkan (B-1). Karena itu suite juga lulus bila dijalankan dari Git Bash, tempat `TERM` diset;
+  - 4 penolakan ConstrainedLanguage lewat runspace: polos, `-ErrorAction SilentlyContinue`, `-ErrorAction Ignore`, dan preferensi `SilentlyContinue` yang diwarisi lewat `&` (A-3).
 - Python (tetap kompatibel 3.9):
   - reader JSON bersama: tolak kunci duplikat dan UTF-16/32;
   - validasi status dan nilai kosong;
@@ -306,17 +344,17 @@ Selain itu = pelanggaran (exit 2). Error parse = exit 3. Runtime tidak didukung 
 
 | Pemeriksaan | Hasil |
 |---|---|
-| Gate, perintah terdokumentasi tanpa `-Path` | **PASS**, exit 0. Ringkasan: 125 perintah, 91 pemanggilan member, 2 blok C#. sha256(LF) collector `b90c2fa1bd22e1588230f63fcf910527162ecedc9e1456061de7594a06833281`. |
-| `Test-ReadOnlyGate.ps1` | **PASS** 182 cek; 174 mutan ditolak dengan alasan yang ditargetkan (termasuk `drop-engine-guard` dan 20 mutan guard runtime-engine dari pengerasan PS7-05 dan review-nya), plus `refuse-powershell7-gate` (gate di bawah `pwsh` → exit 1). Lulus dari host PowerShell dan dari Git Bash. |
-| 116 sampel negatif lama (parse-only, tidak pernah dieksekusi) | Semua ditolak, baik oleh gate sebelum review akhir maupun gate final: exit 2 = 110, exit 3 = 6 pada kedua run. Sampel ditulis untuk desain lama, jadi sebagian ditolak karena alasan insidental. Setelah pengerasan PS7-05, seluruh **117 file** di folder korpus dijalankan ulang (hitungan lama 116; folder juga memuat probe file kosong dan parse-error): semua ditolak, exit 2 = 111, exit 3 = 6, **tanpa exit 1** (aturan baru tidak crash pada bentuk AST tak lazim). Hasilnya sama setelah perbaikan review (A-1/A-2/A-4). |
-| `Test-CollectorUnits.ps1` | **PASS** 96 cek (termasuk `refuse-powershell7`: collector di bawah `pwsh` → exit 1, tanpa file ditulis). Lulus dari host PowerShell dan dari Git Bash (`TERM=xterm-256color`). |
+| Gate, perintah terdokumentasi tanpa `-Path` | **PASS**, exit 0. Ringkasan: 125 perintah, 91 pemanggilan member, 2 blok C#. sha256(LF) collector v0.2.1 `254537972fa5e971dc793fcbbdf6a63d7067ed2450310dee7cc658d7ed6ef738`. Sebelum perbaikan A-3, gate juga PASS pada v0.2.0 (`b90c2fa1bd22e1588230f63fcf910527162ecedc9e1456061de7594a06833281`). |
+| `Test-ReadOnlyGate.ps1` | **PASS** 188 cek; 180 mutan ditolak dengan alasan yang ditargetkan (termasuk `drop-engine-guard` dan 26 mutan guard runtime-engine dari pengerasan PS7-05, review-nya, dan perbaikan A-3 beserta review-nya), plus `refuse-powershell7-gate` (gate di bawah `pwsh` → exit 1). Lulus dari host PowerShell dan dari Git Bash. |
+| 116 sampel negatif lama (parse-only, tidak pernah dieksekusi) | Semua ditolak, baik oleh gate sebelum review akhir maupun gate final: exit 2 = 110, exit 3 = 6 pada kedua run. Sampel ditulis untuk desain lama, jadi sebagian ditolak karena alasan insidental. Setelah pengerasan PS7-05, seluruh **117 file** di folder korpus dijalankan ulang (hitungan lama 116; folder juga memuat probe file kosong dan parse-error): semua ditolak, exit 2 = 111, exit 3 = 6, **tanpa exit 1** (aturan baru tidak crash pada bentuk AST tak lazim). Hasilnya sama setelah perbaikan review (A-1/A-2/A-4) dan setelah perbaikan A-3 (R0 dan urutan R2 baru). |
+| `Test-CollectorUnits.ps1` | **PASS** 100 cek. Termasuk `refuse-powershell7`: collector di bawah `pwsh` ditolak `#Requires` (exit 1), badan skrip tidak jalan, dan tidak ada file ditulis. Juga termasuk 4 penolakan ConstrainedLanguage (A-3). Lulus dari host PowerShell dan dari Git Bash (`TERM=xterm-256color`). |
 | `lapisid_profiles.py validate` | **PASS** |
 | `python -m unittest discover -s tests/unit` | **75 OK**; juga OK di bawah `-W error -X dev`. |
 | `lapisid_diff.py self-test` | **PASS_NEGATIVE_CONTROLS**, 11 kontrol. |
 | `compare` fixture leak (`--allow-fixtures`) | **FAIL** (exit 1) sesuai harapan: leak NIC permanent terdeteksi. |
 | Kompatibilitas Python 3.9 | Tata bahasa OK: 5 file diparse dengan `ast.parse(feature_version=(3, 9))`. API pustaka hanya diperiksa manual; tidak ada interpreter 3.9 di host ini. |
 
-**Run terkontrol collector (non-elevated, tanpa opt-in).**
+**Run terkontrol collector (non-elevated, tanpa opt-in, collector v0.2.0).**
 
 Perintah: `powershell -NoProfile -ExecutionPolicy RemoteSigned -File tools\baseline_collector\Collect-LapisIdBaseline.ps1 -OutputPath .\lab-output\baseline.nonelevated.json`. Run final menambahkan `-Force`, karena file dari run pertama sudah ada.
 
@@ -346,7 +384,15 @@ Ini konsisten dengan DSP0134 2.6+ dan dengan aturan endianness proyek. Ini bukti
 
 Nilai digest evidence sengaja tidak dicantumkan. File evidence tetap privat di `lab-output/` (di-ignore Git).
 
-**Run elevated oleh pemilik host (tanpa opt-in).** Pemilik host menjalankan perintah terdokumentasi dari Windows PowerShell 5.1 64-bit "Run as Administrator" (UAC), dengan `-OutputPath .\lab-output\baseline.elevated.json`. Yang dilaporkan hanya baris status dan keluaran `summary`. Agen tidak menjalankan run elevated.
+**Run ulang non-elevated dengan collector v0.2.1 (agen).** Sesudah perbaikan A-3 (§3.5), agen menjalankan perintah yang sama dari sesi non-elevated dengan `-OutputPath .\lab-output\baseline.v021.nonelevated.json` (file baru, tanpa `-Force`).
+
+- Exit 0, ±9 detik.
+- 74 observasi: **observed 48, unavailable 13, unsupported 12, error 1, absent 0**; `collection_complete=true`, `elevated=false`.
+- sha256 sumber di evidence (`25453797…`) sama dengan digest gate; `collector.version` = 0.2.1.
+- 74 pasangan status/path **sama persis** dengan run v0.2.0. Pembandingannya memakai keluaran `summary`, yang tidak memuat nilai; selisihnya 0. Satu-satunya `error` tetap `wmi.tpm.properties` (AccessDenied).
+- `summary`: **PASS**. `baseline`: exit 0, "syntax-valid; scope and hardware success not evaluated".
+
+**Run elevated oleh pemilik host (tanpa opt-in, collector v0.2.0).** Pemilik host menjalankan perintah terdokumentasi dari Windows PowerShell 5.1 64-bit "Run as Administrator" (UAC), dengan `-OutputPath .\lab-output\baseline.elevated.json`. Yang dilaporkan hanya baris status dan keluaran `summary`. Agen tidak menjalankan run elevated.
 
 - Selesai normal: `collection_complete=true`, `elevated=true`, tanpa baris `Aborted sections`. Exit code tidak tercantum di laporan.
 - 74 observasi: **observed 49, unavailable 13, unsupported 12, error 0, absent 0**.
@@ -354,7 +400,7 @@ Nilai digest evidence sengaja tidak dicantumkan. File evidence tetap privat di `
 - `summary`: **PASS**, `evidence_kind=host-collected`. `baseline` (dijalankan agen; keluaran tanpa nilai): exit 0, "syntax-valid; scope and hardware success not evaluated".
 - Satu-satunya perbedaan dengan run non-elevated: `wmi.tpm.properties` berubah dari `error` (AccessDenied) menjadi `observed`. Path `unavailable` dan `unsupported` sama persis, termasuk tiga jalur opt-in yang tetap `unsupported` karena switch-nya tidak dipakai.
 
-**Run elevated + ketiga switch opt-in oleh pemilik host.** Pemilik host mengulang perintah terdokumentasi dengan `-OutputPath .\lab-output\baseline.optin.json -IncludeFirmwareTableApi -IncludeTpmPublic -IncludeTpmCertificateMetadata`, elevated. Yang dilaporkan hanya baris status dan keluaran `summary`.
+**Run elevated + ketiga switch opt-in oleh pemilik host (collector v0.2.0).** Pemilik host mengulang perintah terdokumentasi dengan `-OutputPath .\lab-output\baseline.optin.json -IncludeFirmwareTableApi -IncludeTpmPublic -IncludeTpmCertificateMetadata`, elevated. Yang dilaporkan hanya baris status dan keluaran `summary`.
 
 - Selesai normal: `collection_complete=true`, `elevated=true`, tanpa baris `Aborted sections`.
 - 74 observasi: **observed 51, unavailable 14, unsupported 9, error 0, absent 0**.
@@ -366,12 +412,15 @@ Nilai digest evidence sengaja tidak dicantumkan. File evidence tetap privat di `
   - `tpm.cert.metadata` → **unavailable** ("Query returned no value"): host ini tidak memuat sertifikat EK, jadi proyeksi field sertifikat (perbaikan A8/B4) belum teruji dengan sertifikat nyata. Jalur ini gagal-aman ke `unavailable`, bukan `error` atau dump objek.
 - Jadi ketiga blok C# opt-in kini sudah dikompilasi **dan** berjalan sekali di hardware nyata (sebelumnya hanya diuji kompilasi, dan `CheckRsaPublic` dengan data sintetis). Asumsi read-only P/Invoke tetap review manual.
 
+**Kedua run elevated di atas memakai collector v0.2.0** (`b90c2fa1…`). Perbaikan A-3 tidak mengubah jalur koleksi, tetapi digest sumber berubah. Karena itu kedua run perlu diulang pemilik host dengan v0.2.1; run ulang ini **belum** dilakukan. Agen tidak menjalankan run elevated.
+
 ## 6. Batas dan yang belum diuji
 
-- **PowerShell 7 diaudit (§3.5); ditolak secara sadar (keep rejecting).** Collector dan gate menolak runtime selain Windows PowerShell 5.1 Desktop, kini dikunci regression test (`refuse-powershell7`, `refuse-powershell7-gate`, `drop-engine-guard`, dan 20 mutan untuk aturan struktural PS7-05 dan review-nya). Penolakan ini bukan kelalaian: di bawah PS 7 `CimCmdlets` ter-resolve native sehingga collector **tidak** inert (F2), dan bukti allowlist gate bersifat engine-scoped (F5). Mengaktifkan PS 7 menuntut strategi `PSModulePath` untuk modul CDXML, review ulang C# di bawah Roslyn, dan validasi ulang allowlist AST di bawah PS 7 — belum dikerjakan. Asumsi read-only P/Invoke dan perilaku `GetSystemFirmwareTable`/`NCrypt*` di PS 7 juga belum diuji runtime (tool menolaknya sebelum sampai ke sana).
-- **Ketiga switch opt-in sudah dijalankan sekali** oleh pemilik host, elevated (§5): `raw.smbios.rsmb_crosscheck` dan `tpm.ek.rsa_public` → `observed`; `tpm.cert.metadata` → `unavailable` (host ini tanpa sertifikat EK, jadi jalur proyeksi field sertifikat belum teruji dengan data nyata). Blok C#-nya kini sudah berjalan sekali di hardware nyata selain diuji kompilasi; asumsi read-only P/Invoke tetap review manual. Agen tidak menjalankan run elevated.
-- **Aturan struktural baru di gate belum diserang secara independen.** Aturan itu adalah allowlist tipe node, larangan pipeline, dan pin SHA-256 C#. Putaran serangan kedua tidak berjalan (§3.4), jadi cakupannya saat ini adalah 174 mutan, korpus 117 file, dan pembacaan kode. Pengecualian: aturan guard runtime-engine (PS7-05) sudah melewati satu putaran review adversarial (§3.5). Review itu menemukan 7 masalah; 6 sudah ditutup.
-- **A-3 terbuka (collector):** refusal LanguageMode berjalan sebelum `$ErrorActionPreference = "Stop"`, sehingga pemanggil yang memakai `-ErrorAction SilentlyContinue` di ConstrainedLanguage bisa melewatinya. Di FullLanguage tidak berdampak: kondisinya salah, jadi tidak ada yang dilempar. Perbaikannya menjadikan EAP=Stop statement pertama, yang mengubah collector dan digest `b90c2fa1…`. Setelah itu pemilik host perlu mengulang run evidence-nya, dan pin urutan di gate ikut diubah dalam commit yang sama.
+- **PowerShell 7 diaudit (§3.5); ditolak secara sadar (keep rejecting).** Collector dan gate menolak runtime selain Windows PowerShell 5.1 Desktop, kini dikunci regression test: `refuse-powershell7` (lewat `#Requires`), `refuse-powershell7-engine-guard` (lapis kedua), `refuse-powershell7-gate`, `drop-engine-guard`, dan 26 mutan untuk aturan struktural PS7-05, review-nya, dan perbaikan A-3 beserta review-nya. Penolakan ini bukan kelalaian: di bawah PS 7 `CimCmdlets` ter-resolve native sehingga collector **tidak** inert (F2), dan bukti allowlist gate bersifat engine-scoped (F5). Mengaktifkan PS 7 menuntut strategi `PSModulePath` untuk modul CDXML, review ulang C# di bawah Roslyn, dan validasi ulang allowlist AST di bawah PS 7 — belum dikerjakan. Asumsi read-only P/Invoke dan perilaku `GetSystemFirmwareTable`/`NCrypt*` di PS 7 juga belum diuji runtime (tool menolaknya sebelum sampai ke sana).
+- **Ketiga switch opt-in sudah dijalankan sekali** oleh pemilik host, elevated, dengan collector v0.2.0 (§5): `raw.smbios.rsmb_crosscheck` dan `tpm.ek.rsa_public` → `observed`; `tpm.cert.metadata` → `unavailable` (host ini tanpa sertifikat EK, jadi jalur proyeksi field sertifikat belum teruji dengan data nyata). Blok C#-nya kini sudah berjalan sekali di hardware nyata selain diuji kompilasi; asumsi read-only P/Invoke tetap review manual. Agen tidak menjalankan run elevated.
+- **Aturan struktural baru di gate belum diserang secara independen.** Aturan itu adalah allowlist tipe node, larangan pipeline, dan pin SHA-256 C#. Putaran serangan kedua tidak berjalan (§3.4), jadi cakupannya saat ini adalah 180 mutan, korpus 117 file, dan pembacaan kode. Pengecualian: aturan guard runtime-engine (PS7-05) sudah melewati dua putaran review adversarial (§3.5). Putaran pertama menemukan 7 masalah, dan ketujuhnya sudah ditutup; A-3 ditutup di collector v0.2.1. Putaran kedua, atas perbaikan A-3, menemukan 1 masalah wording (D-1), yang ditutup dengan memperketat R0.
+- **Run elevated dengan v0.2.1 belum diulang.** Kedua run elevated pemilik host memakai v0.2.0 (§5). Jalur koleksi tidak berubah: run non-elevated v0.2.1 identik per status/path dengan run v0.2.0. Namun evidence elevated dan opt-in dengan digest v0.2.1 belum ada.
+- **Engine di bawah 5.1 tidak diuji.** `#Requires -Version 5.1` secara desain menolaknya sebelum binding parameter, tetapi engine PowerShell 2.0 tidak bisa berjalan di host ini (.NET 2.0/3.5 tidak terpasang).
 - **Gate adalah bukti statis.** Gate tidak membuktikan perilaku fungsi native atau provider CIM saat runtime; asumsi read-only P/Invoke (`GetSystemFirmwareTable`, `NCrypt*`) tetap review manual.
 - **Pengaman jaringan terbatas.** Penolakan UNC/drive jaringan tidak mendeteksi junction/symlink lokal yang menunjuk ke share.
 - **Tanpa timeout:** `Get-NetAdapter` (tidak punya parameter timeout).
