@@ -1,5 +1,9 @@
 # Progress
 
+## 2026-12-14 — Ikhtisar visual (onboarding manusia)
+
+Menambah [`docs/00-ikhtisar.md`](docs/00-ikhtisar.md): penjelasan ramah-pemula "apa yang dilakukan LapisID" dengan analogi resepsionis + 3 diagram Mermaid (dua lapisan, urutan boot, keputusan mediasi), tabel sebelum/sesudah, prinsip, dan batas ("bukan apa"). GitHub me-render Mermaid langsung. Di-link dari `README.md` (callout + indeks), `CLAUDE.md`, dan `AGENTS.md`. Hanya dokumentasi; tidak ada perubahan kode.
+
 ## 2026-12-14 — Publikasi GitHub + dokumentasi onboarding agen AI
 
 Repo diinisialisasi sebagai Git dan dipublikasikan ke GitHub publik: <https://github.com/multi-moon-project/lapisid>.

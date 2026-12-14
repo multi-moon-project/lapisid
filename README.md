@@ -2,6 +2,8 @@
 
 LapisID adalah implementasi terukur untuk **abstraksi identitas perangkat** pada instalasi Windows x64 yang sudah ada. Early loader UEFI mengaktifkan hypervisor khusus berbasis Intel VT-x atau AMD-V sebelum Windows boot. Modul mediator menyajikan identitas perangkat logis yang stabil tanpa menulis identitas fisik ke perangkat.
 
+> 🧭 **Baru di sini? Mulai dari [Ikhtisar: apa yang dilakukan LapisID](docs/00-ikhtisar.md)** — penjelasan ramah-pemula dengan diagram.
+
 > **Agen AI (mis. Claude Code di Windows): baca [`CLAUDE.md`](CLAUDE.md) lebih dulu** (atau [`AGENTS.md`](AGENTS.md)). Berisi orientasi, batas keras, disiplin kerja, langkah yang bisa dijalankan di Windows sekarang (read-only), dan apa yang masih diblokir hardware.
 
 ## Batas dan status
@@ -15,6 +17,7 @@ LapisID adalah implementasi terukur untuk **abstraksi identitas perangkat** pada
 
 ## Isi tahap fondasi
 
+- [Ikhtisar](docs/00-ikhtisar.md): penjelasan ramah-pemula dengan diagram — apa yang dilakukan LapisID.
 - [Requirements](docs/01-requirements.md): cakupan, acceptance gates, dan asumsi.
 - [Architecture](docs/02-architecture.md): rancangan aktivasi awal, profile controller, dan batas mediasi.
 - [Identity matrix](docs/03-identity-matrix.md): sumber, representasi, dan status setiap kelompok identitas.

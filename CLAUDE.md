@@ -4,6 +4,7 @@
 > Tujuan dokumen ini: kamu **langsung paham apa yang boleh dikerjakan sekarang dan apa yang dilarang**, tanpa menebak.
 
 ## Baca dulu, berurutan
+0. **`docs/00-ikhtisar.md`** — gambaran cepat dengan diagram (opsional, untuk orientasi).
 1. **`PROJECT_BRIEF.md`** — 10 prinsip wajib (kontrak proyek). Jangan dilanggar.
 2. **`docs/09-lab-readiness-checklist.md`** — apa yang harus kamu lakukan di Windows (pre-flight + langkah read-only).
 3. **`PROGRESS.md`** — status terkini (entri terbaru di atas; cantumkan hasil aktual, bukan klaim).
