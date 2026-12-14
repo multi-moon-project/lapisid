@@ -26,6 +26,17 @@
   a reviewed block exactly, because a pointer or buffer length can be changed with allowed
   identifiers alone; the token checks then explain what changed.
 
+  Runtime-engine guard: this proof is engine-scoped (valid for Windows PowerShell 5.1, which
+  parsed the file, not for PowerShell 7), so the collector must refuse other engines before
+  it runs anything else. The guard is checked structurally, not by text: exactly one
+  top-level 'if (<reviewed $PSVersionTable condition>) { throw ... }' with one clause and a
+  single throw whose message only joins string literals (nothing in it may assign, call or
+  convert); before it, exactly the reviewed pre-flight sequence, in order, ending with
+  $ErrorActionPreference = "Stop" (Windows PowerShell 5.1 skips a script-level throw under
+  SilentlyContinue/Ignore); no begin/process/dynamicparam block; parameter binding runs
+  nothing but the reviewed CaseId default; and no parameter shadows $PSVersionTable or
+  $ExecutionContext (parameter names are never scope-qualified).
+
   SCOPE / LIMITS: static analysis only. It cannot prove what a native function or a CIM
   provider does at run time; the allowlisted P/Invoke functions are listed for human
   review. Verified on Windows PowerShell 5.1 only (it refuses to run elsewhere). It is NOT
@@ -630,9 +641,13 @@ foreach ($b in (Find-Ast 'BinaryExpressionAst')) {
     if ($b.Operator -eq 'As' -and -not ($b.Right -is [System.Management.Automation.Language.TypeExpressionAst])) { Add-Violation $b "-as with a non-literal type '$($b.Right.Extent.Text)' (conversion runs constructors, e.g. StreamWriter(string) truncates a file)" }
 }
 foreach ($pa in (Find-Ast 'ParameterAst')) {
-    $pn = $pa.Name.VariablePath.UserPath
+    $pn = Get-BareName $pa.Name.VariablePath
+    # A parameter never needs a scope or drive qualifier ($script:X, $global:X, ${env:X}); one would
+    # hide the bare name from the checks below.
+    if ($pa.Name.VariablePath.UserPath -cne $pn) { Add-Violation $pa ("parameter name '{0}' must not be scope- or drive-qualified" -f $pa.Name.Extent.Text) }
     if ($pinnedAssignments.ContainsKey($pn)) { Add-Violation $pa "parameter `$$pn shadows a pinned variable" }
-    if ($pn -eq 'PSScriptRoot') { Add-Violation $pa 'parameter $PSScriptRoot shadows the automatic variable' }
+    # $PSVersionTable and $ExecutionContext feed the pre-flight refusals (runtime engine, language mode).
+    if (@('PSScriptRoot', 'PSVersionTable', 'ExecutionContext') -contains $pn) { Add-Violation $pa ("parameter `${0} shadows the automatic variable" -f $pn) }
     if ($deniedVariables -contains $pn -and $pa.DefaultValue) { Add-Violation $pa "parameter `$$pn must not have a default value (output path must be chosen by the caller)" }
 }
 # Pinned variables: assigned exactly once, at top level, from the reviewed expression,
@@ -666,20 +681,102 @@ foreach ($pinName in $pinnedAssignments.Keys) {
 }
 if ($cmds.Count -eq 0 -and $members.Count -eq 0 -and $allAssignments.Count -eq 0) { Add-Violation $null 'target is vacuous (no commands, member calls or assignments)' }
 
+# ---------------------------------------------------------------- 5) runtime-engine guard (PS7-05)
+# This gate's read-only proof is engine-scoped: it holds for Windows PowerShell 5.1, which parsed
+# the file, not for PowerShell 7 (.NET Core runtime and module deltas; docs/10, PS7 audit). The
+# collector must refuse any other engine before it runs anything else. Matching the guard's text
+# is not enough (a comment, a dead branch, a non-throwing body or a late copy would match), so the
+# guard is checked structurally:
+#  - exactly one top-level statement of the script body (runs unconditionally, in order) is
+#    'if (<reviewed condition>) { throw <message> }': one clause, no else/elseif, no trap, a
+#    single throw whose message only joins string literals (Test-MessageExpression);
+#  - before it, exactly the reviewed pre-flight sequence, in order, ending with
+#    $ErrorActionPreference = "Stop": Windows PowerShell 5.1 skips a script-level throw when the
+#    preference is SilentlyContinue or Ignore (a caller's -ErrorAction, a preference inherited by a
+#    script started with '&', or an assignment inside the throw message itself);
+#  - no begin/process/dynamicparam block runs before the body, and parameter binding runs nothing
+#    but the reviewed CaseId default (no script block or command in the param block).
+# Shadowing $PSVersionTable/$ExecutionContext with a parameter is refused in section 4.
+# Known limit (docs/10, PS7 audit, review A-3): the language-mode refusal runs before
+# $ErrorActionPreference = "Stop", so it inherits the caller's preference; moving it changes the
+# collector and its evidence digest, which needs the host owner's re-runs.
+$requiredEngineGuard = '$PSVersionTable.PSEdition -ne "Desktop" -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1'
+$languageModeGuard = '$ExecutionContext.SessionState.LanguageMode -ne "FullLanguage"'
+$preGuardSequence = @(
+    @{ Label = 'language-mode refusal'; Condition = $languageModeGuard; Reads = @('$ExecutionContext.SessionState.LanguageMode') }
+    @{ Label = 'PSModulePath pin'; Text = $modulePathPin }
+    @{ Label = 'Set-StrictMode -Version Latest'; Text = 'Microsoft.PowerShell.Core\Set-StrictMode -Version Latest' }
+    @{ Label = '$ErrorActionPreference = "Stop"'; Text = '$ErrorActionPreference = "Stop"' }
+)
+$preGuardOrder = [string]::Join('; ', [string[]]@(for ($i = 0; $i -lt $preGuardSequence.Count; $i++) { $preGuardSequence[$i].Label }))
+$reviewedParameterDefaults = @{ 'CaseId' = '([guid]::NewGuid().ToString("N"))' }
+function Test-MessageExpression($Node, [string[]]$Reads) {
+    # A refusal message may only join string literals without variables or subexpressions, with '+'
+    # and parentheses, plus the reviewed property reads in $Reads. Nothing in it may assign (an
+    # $ErrorActionPreference = 'SilentlyContinue' there would cancel the throw), convert, call a
+    # method or run a command.
+    if ($Node -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return $true }
+    if ($Node -is [System.Management.Automation.Language.MemberExpressionAst] -and -not ($Node -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) -and $Reads -ccontains $Node.Extent.Text) { return $true }
+    if ($Node -is [System.Management.Automation.Language.ParenExpressionAst]) { return (Test-MessageExpression $Node.Pipeline $Reads) }
+    if ($Node -is [System.Management.Automation.Language.PipelineAst]) {
+        if ($Node.PipelineElements.Count -ne 1) { return $false }
+        $element = $Node.PipelineElements[0]
+        return ($element -is [System.Management.Automation.Language.CommandExpressionAst] -and $element.Redirections.Count -eq 0 -and (Test-MessageExpression $element.Expression $Reads))
+    }
+    if ($Node -is [System.Management.Automation.Language.BinaryExpressionAst]) {
+        return ($Node.Operator -eq 'Plus' -and (Test-MessageExpression $Node.Left $Reads) -and (Test-MessageExpression $Node.Right $Reads))
+    }
+    return $false
+}
+function Test-RefusalStatement($Statement, [string]$Condition, [string[]]$Reads) {
+    if (-not ($Statement -is [System.Management.Automation.Language.IfStatementAst])) { return $false }
+    if ($Statement.Clauses.Count -ne 1 -or $null -ne $Statement.ElseClause) { return $false }
+    if ($Statement.Clauses[0].Item1.Extent.Text -cne $Condition) { return $false }
+    $block = $Statement.Clauses[0].Item2
+    if ($null -ne $block.Traps -and $block.Traps.Count -gt 0) { return $false }
+    $body = @($block.Statements)
+    if ($body.Count -ne 1 -or -not ($body[0] -is [System.Management.Automation.Language.ThrowStatementAst]) -or $null -eq $body[0].Pipeline) { return $false }
+    return (Test-MessageExpression $body[0].Pipeline $Reads)
+}
+foreach ($blockName in 'BeginBlock', 'ProcessBlock', 'DynamicParamBlock') {
+    if ($null -ne $ast.$blockName) { Add-Violation $ast.$blockName ("the script must have no {0}: it would run before the runtime-engine guard" -f $blockName) }
+}
+$topStatements = @(if ($ast.EndBlock) { $ast.EndBlock.Statements })
+$guardIndexes = @(for ($i = 0; $i -lt $topStatements.Count; $i++) { if (Test-RefusalStatement $topStatements[$i] $requiredEngineGuard @()) { $i } })
+if ($guardIndexes.Count -ne 1) {
+    Add-Violation $null ("collector is missing its runtime-engine guard: exactly one top-level statement 'if ({0}) {{ throw <message> }}' (one clause, no else, a single throw whose message only joins string literals) is required; a read-only PASS is only valid for the parsing engine" -f $requiredEngineGuard)
+} else {
+    $g = $guardIndexes[0]
+    for ($i = 0; $i -lt [Math]::Max($g, $preGuardSequence.Count); $i++) {
+        if ($i -ge $g) {
+            Add-Violation $topStatements[$g] ("the reviewed pre-flight statement '{0}' must run before the runtime-engine guard, in the reviewed order ({1})" -f $preGuardSequence[$i].Label, $preGuardOrder)
+        } elseif ($i -ge $preGuardSequence.Count) {
+            Add-Violation $topStatements[$i] 'statement runs before the runtime-engine guard but is not a reviewed pre-flight statement'
+        } else {
+            $want = $preGuardSequence[$i]
+            $matched = if ($want.ContainsKey('Condition')) { Test-RefusalStatement $topStatements[$i] $want.Condition $want.Reads } else { $topStatements[$i].Extent.Text -ceq $want.Text }
+            if (-not $matched) { Add-Violation $topStatements[$i] ("statement runs before the runtime-engine guard but is not a reviewed pre-flight statement (expected the {0} at position {1})" -f $want.Label, ($i + 1)) }
+        }
+    }
+    $review.Add(("line {0} : runtime-engine guard (Windows PowerShell 5.1 Desktop only) runs after the reviewed pre-flight sequence ({1}) and before anything else" -f $topStatements[$g].Extent.StartLineNumber, $preGuardOrder))
+}
+if ($ast.ParamBlock) {
+    foreach ($pa in $ast.ParamBlock.Parameters) {
+        $pn = Get-BareName $pa.Name.VariablePath
+        if ($pa.DefaultValue -and -not ($reviewedParameterDefaults.ContainsKey($pn) -and $pa.DefaultValue.Extent.Text -ceq $reviewedParameterDefaults[$pn])) {
+            Add-Violation $pa ("parameter binding runs code before the runtime-engine guard: the default value of `${0} is not the reviewed one" -f $pn)
+        }
+    }
+    foreach ($n in @($ast.ParamBlock.FindAll({ param($x) $x -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or $x -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+        Add-Violation $n 'parameter binding runs code before the runtime-engine guard: no script block or command is allowed in the param block'
+    }
+}
+
 # ---------------------------------------------------------------- report
 # Same digest as the collector records (collector.source_sha256_lf): SHA-256 of the file with CRLF read as LF.
 $norm = [IO.File]::ReadAllText($full) -replace "`r`n", "`n"
 $sha = [System.Security.Cryptography.SHA256]::Create()
 $hash = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($norm))).Replace('-', '').ToLowerInvariant()
-# Required-presence pin: the collector must keep its own runtime-engine guard. This gate's
-# read-only proof is only valid for the engine that parsed the file (Windows PowerShell 5.1);
-# the same allowlisted AST can mean something else under PowerShell 7 (.NET Core runtime
-# deltas). If the collector dropped this refusal, a PASS here could be carried to a file then
-# run under PS7. See docs/10 (PS7 audit, PS7-05).
-$requiredEngineGuard = '$PSVersionTable.PSEdition -ne "Desktop" -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1'
-if (-not $norm.Contains($requiredEngineGuard)) {
-    Add-Violation $null 'collector is missing its runtime-engine guard (the $PSVersionTable Desktop/5.1 refusal); a read-only PASS is only valid for the parsing engine, so this guard must be present verbatim'
-}
 # Show the target relative to the repo root so pasted evidence carries no local profile path.
 $shown = $full
 if ($PSScriptRoot) {
@@ -701,5 +798,5 @@ if ($violations.Count) {
     exit 2
 }
 Microsoft.PowerShell.Utility\Write-Host ""
-Microsoft.PowerShell.Utility\Write-Host "[PASS] every statement kind, command, CIM query, member, type, assignment and embedded C# block is on the reviewed allowlist; nothing is piped; the collector keeps its runtime-engine guard (static scope)."
+Microsoft.PowerShell.Utility\Write-Host "[PASS] every statement kind, command, CIM query, member, type, assignment and embedded C# block is on the reviewed allowlist; nothing is piped; the runtime-engine guard runs first (static scope)."
 exit 0

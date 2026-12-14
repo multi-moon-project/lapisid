@@ -322,14 +322,20 @@ function Invoke-Refusal([string[]]$Arguments, [string]$Shell = 'powershell.exe')
     # Native stderr lines become ErrorRecords in Windows PowerShell 5.1; 'Continue' keeps them as output.
     $ErrorActionPreference = 'Continue'
     $savedDirectory = [Environment]::CurrentDirectory
+    # PowerShell 7 colours its error view when TERM is set (Git Bash, Windows Terminal), and escape
+    # codes would split the wrapped message. NO_COLOR asks for plain text; any escape left is removed.
+    $savedNoColor = $env:NO_COLOR
     try {
         # A relative fallback path would resolve inside the synthetic repository (repository guard).
         [Environment]::CurrentDirectory = $fakeRepo
-        $out = & $Shell -NoProfile -ExecutionPolicy RemoteSigned -File $fakeCollector @Arguments 2>&1 | Out-String
+        $env:NO_COLOR = '1'
+        $out = & $Shell -NoProfile -ExecutionPolicy RemoteSigned -File $fakeCollector @Arguments 2>&1 | Out-String -Width 4096
         $code = $LASTEXITCODE
     } finally {
         [Environment]::CurrentDirectory = $savedDirectory
+        $env:NO_COLOR = $savedNoColor
     }
+    $out = $out -replace ([string][char]27 + '\[[0-9;?]*[A-Za-z]'), ''
     return [pscustomobject]@{ Code = $code; Output = $out }
 }
 $refusals = @(

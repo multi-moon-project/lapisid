@@ -72,8 +72,8 @@ Kode exit:
 
 Diverifikasi di Windows PowerShell 5.1 pada 2026-12-14:
 - PASS pada collector v0.2.0 (sha256 LF-normalised `b90c2fa1…`);
-- 154 mutan `tests/powershell/Test-ReadOnlyGate.ps1` ditolak dengan alasan yang ditargetkan (162 cek total, termasuk penolakan `pwsh`);
-- 116 sampel negatif sintetis parse-only ditolak.
+- 174 mutan `tests/powershell/Test-ReadOnlyGate.ps1` ditolak dengan alasan yang ditargetkan (182 cek total, termasuk penolakan `pwsh` dan aturan struktural guard runtime-engine PS7-05 beserta perbaikan review-nya, lihat `docs/10` §3.5);
+- 117 sampel negatif sintetis parse-only ditolak (exit 2 = 111, exit 3 = 6, tanpa crash).
 
 PowerShell 7 sudah diaudit dan sengaja ditolak ([10](10-windows-runtime-audit-2026-12-14.md) §3.5); gate dan collector menolak runtime selain Windows PowerShell 5.1 Desktop. Ini bukti statis (L0/L1): gate tidak membuktikan perilaku fungsi native atau provider CIM saat runtime.
 

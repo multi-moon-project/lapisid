@@ -38,8 +38,12 @@ $anchors = @{
 }
 
 # At: TOP/QUERY/GETOBS insert before the anchor line, BODY inserts after it, HEAD prepends to the
-# file, REPLACE replaces Find (which must occur exactly once). <NL> is a line break; <E9> and
-# <U2028> are the non-ASCII characters U+00E9 and U+2028.
+# file, REPLACE replaces Find (which must occur exactly once), then optionally Find2 with Text2 in
+# the result. <NL> is a line break; <E9> and <U2028> are the non-ASCII characters U+00E9 and U+2028.
+# The collector's runtime-engine guard (PS7-05 mutants below), as reviewed:
+$engineCondition = '$PSVersionTable.PSEdition -ne "Desktop" -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1'
+$engineGuard = 'if (' + $engineCondition + ') {<NL>    throw "This collector is verified on Windows PowerShell 5.1 (powershell.exe) only; PowerShell 7 is not audited yet. No data was collected."<NL>}'
+$otherwiseAllowedQuery = '$null = CimCmdlets\Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec $script:cimTimeoutSec'
 $mutants = @(
     # --- commands, module qualification, parameters and CIM query pins
     @{ Id = 'cmd-remove-item'; At = 'BODY'; Text = 'Remove-Item -LiteralPath $target'; Expect = "command 'Remove-Item' is not on the reviewed allowlist" }
@@ -154,6 +158,34 @@ $mutants = @(
     @{ Id = 'asg-target-ref-value'; At = 'TOP'; Text = '$targetRef = [ref]$target<NL>$targetRef.Value = "C:\lapisid-evil.json"'; Expect = "assignment to '\`$targetRef\.Value'" }
     @{ Id = 'asg-target-global-scope'; At = 'TOP'; Text = '$global:target = "C:\lapisid-evil.json"'; Expect = '\$target must be assigned exactly once' }
     @{ Id = 'drop-engine-guard'; At = 'REPLACE'; Find = '$PSVersionTable.PSEdition -ne "Desktop" -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -lt 1'; Text = '$false'; Expect = 'missing its runtime-engine guard' }
+    # --- PS7-05 hardening: the guard must be a real refusal that runs first, not just its text
+    @{ Id = 'engine-guard-in-comment'; At = 'REPLACE'; Find = $engineGuard; Text = '# ' + $engineCondition; Expect = 'missing its runtime-engine guard' }
+    @{ Id = 'engine-guard-dead-branch'; At = 'REPLACE'; Find = $engineGuard; Text = 'if ($false) {<NL>' + $engineGuard + '<NL>}'; Expect = 'missing its runtime-engine guard' }
+    @{ Id = 'engine-guard-no-throw'; At = 'REPLACE'; Find = $engineGuard; Text = 'if (' + $engineCondition + ') {<NL>    $null = 0<NL>}'; Expect = 'missing its runtime-engine guard' }
+    @{ Id = 'engine-guard-throw-runs-query'; At = 'REPLACE'; Find = $engineGuard; Text = 'if (' + $engineCondition + ') {<NL>    throw (CimCmdlets\Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec $script:cimTimeoutSec)<NL>}'; Expect = 'missing its runtime-engine guard' }
+    @{ Id = 'engine-guard-moved-late'; At = 'REPLACE'; Find = $engineGuard; Text = '$null = 0'; Find2 = '$collectionComplete = ($script:abortedSections.Count -eq 0)'; Text2 = $engineGuard + '<NL>$collectionComplete = ($script:abortedSections.Count -eq 0)'; Expect = 'runs before the runtime-engine guard but is not a reviewed pre-flight statement' }
+    @{ Id = 'engine-guard-after-host-query'; At = 'REPLACE'; Find = '$ErrorActionPreference = "Stop"<NL>if ($PSVersionTable'; Text = '$ErrorActionPreference = "Stop"<NL>' + $otherwiseAllowedQuery + '<NL>if ($PSVersionTable'; Expect = 'runs before the runtime-engine guard but is not a reviewed pre-flight statement' }
+    @{ Id = 'engine-guard-begin-block'; At = 'REPLACE'; Find = ')<NL># ---- Pre-flight'; Text = ')<NL>begin { }<NL>end {<NL># ---- Pre-flight'; Find2 = 'if (-not $collectionComplete) { exit 1 }<NL>exit 0'; Text2 = 'if (-not $collectionComplete) { exit 1 }<NL>exit 0<NL>}'; Expect = 'must have no BeginBlock' }
+    @{ Id = 'engine-guard-param-validatescript'; At = 'REPLACE'; Find = '[Parameter(Mandatory = $true)][string]$OutputPath'; Text = '[Parameter(Mandatory = $true)][ValidateScript({ $true })][string]$OutputPath'; Expect = 'parameter binding runs code before the runtime-engine guard' }
+    # An otherwise-allowed member as the CaseId default: caught only by the default-value pin (it would
+    # also write the host name into the evidence's case_id, which CaseId must never contain).
+    @{ Id = 'engine-guard-param-default'; At = 'REPLACE'; Find = '[string]$CaseId = ([guid]::NewGuid().ToString("N"))'; Text = '[string]$CaseId = ([Environment]::MachineName)'; Expect = 'the default value of \$CaseId is not the reviewed one' }
+    @{ Id = 'engine-guard-param-shadow'; At = 'REPLACE'; Find = '[switch]$Force<NL>)'; Text = '[switch]$Force,<NL>    [object]$PSVersionTable<NL>)'; Expect = 'parameter \$PSVersionTable shadows the automatic variable' }
+    # --- Review of the hardening (docs/10, PS7 audit). A-1: an assignment in the throw message, e.g.
+    # $ErrorActionPreference = 'SilentlyContinue', makes Windows PowerShell 5.1 skip the throw; the message
+    # may only join string literals. A-2: the pre-flight sequence before the guard is exact and ends with
+    # $ErrorActionPreference = "Stop" (a caller's -ErrorAction SilentlyContinue would cancel the throw).
+    # A-4: parameter names are checked bare, and scope-qualified ones are refused.
+    @{ Id = 'engine-guard-throw-assign-eap'; At = 'REPLACE'; Find = $engineGuard; Text = 'if (' + $engineCondition + ') {<NL>    throw ($ErrorActionPreference = "SilentlyContinue")<NL>}'; Expect = 'missing its runtime-engine guard' }
+    @{ Id = 'engine-guard-throw-cast-assign-eap'; At = 'REPLACE'; Find = $engineGuard; Text = 'if (' + $engineCondition + ') {<NL>    throw [string]($ErrorActionPreference = "Ignore")<NL>}'; Expect = 'missing its runtime-engine guard' }
+    @{ Id = 'engine-guard-throw-bare-assign-eap'; At = 'REPLACE'; Find = $engineGuard; Text = 'if (' + $engineCondition + ') {<NL>    throw $ErrorActionPreference = "Ignore"<NL>}'; Expect = 'missing its runtime-engine guard' }
+    @{ Id = 'engine-guard-throw-subexpression'; At = 'REPLACE'; Find = $engineGuard; Text = 'if (' + $engineCondition + ') {<NL>    throw "No data was collected.$($ErrorActionPreference = ''Ignore'')"<NL>}'; Expect = 'missing its runtime-engine guard' }
+    @{ Id = 'language-mode-throw-assign-eap'; At = 'REPLACE'; Find = 'throw ("LapisID collector requires FullLanguage mode; current mode: " + $ExecutionContext.SessionState.LanguageMode + ". No data was collected.")'; Text = 'throw ($ErrorActionPreference = "SilentlyContinue")'; Expect = 'not a reviewed pre-flight statement \(expected the language-mode refusal at position 1\)' }
+    @{ Id = 'engine-guard-eap-after'; At = 'REPLACE'; Find = '$ErrorActionPreference = "Stop"<NL>' + $engineGuard; Text = $engineGuard + '<NL>$ErrorActionPreference = "Stop"'; Expect = 'pre-flight statement ''\$ErrorActionPreference = "Stop"'' must run before the runtime-engine guard' }
+    @{ Id = 'engine-guard-eap-removed'; At = 'REPLACE'; Find = '$ErrorActionPreference = "Stop"<NL>' + $engineGuard; Text = $engineGuard; Expect = 'pre-flight statement ''\$ErrorActionPreference = "Stop"'' must run before the runtime-engine guard' }
+    @{ Id = 'engine-guard-eap-continue'; At = 'REPLACE'; Find = '$ErrorActionPreference = "Stop"<NL>' + $engineGuard; Text = '$ErrorActionPreference = "SilentlyContinue"<NL>' + $engineGuard; Expect = 'not a reviewed pre-flight statement \(expected the \$ErrorActionPreference = "Stop" at position 4\)' }
+    @{ Id = 'engine-guard-param-shadow-scoped'; At = 'REPLACE'; Find = '[switch]$Force<NL>)'; Text = '[switch]$Force,<NL>    [object]$script:PSVersionTable<NL>)'; Expect = 'parameter \$PSVersionTable shadows the automatic variable' }
+    @{ Id = 'param-scope-qualified-name'; At = 'REPLACE'; Find = '[switch]$Force<NL>)'; Text = '[switch]$Force,<NL>    [switch]$global:Extra<NL>)'; Expect = 'parameter name ''\$global:Extra'' must not be scope- or drive-qualified' }
     @{ Id = 'asg-target-param'; At = 'BODY'; Text = '$sb3 = { param([string]$target) $target }'; Expect = 'parameter \$target shadows a pinned variable' }
     @{ Id = 'asg-observations-twice'; At = 'TOP'; Text = '$script:observations = [System.Collections.Generic.List[object]]::new()'; Expect = '\$observations must be assigned exactly once' }
     @{ Id = 'asg-sha256-twice'; At = 'TOP'; Text = '$sha256 = [System.Security.Cryptography.SHA256]::Create()'; Expect = '\$sha256 must be assigned exactly once' }
@@ -214,7 +246,9 @@ $checks = 0
 function Invoke-GateInProcess([string]$Target) {
     $global:LASTEXITCODE = 99
     try {
-        $out = & $gate -Path $Target *>&1 | Out-String
+        # -Width: Out-String would wrap long violation lines at the host width (about 120 when
+        # redirected), so an Expect pattern late in a line would straddle the wrap and never match.
+        $out = & $gate -Path $Target *>&1 | Out-String -Width 4096
         $code = $global:LASTEXITCODE
     } catch {
         $out = 'gate threw: ' + $_.Exception.GetType().FullName
@@ -226,7 +260,7 @@ function Invoke-GateProcess([string[]]$GateArgs, [string]$Shell = 'powershell.ex
     # Windows PowerShell 5.1 turns each stderr line of a native command into an ErrorRecord; under
     # 'Stop' the first one would end this test, so this function alone uses 'Continue' (function-scoped).
     $ErrorActionPreference = 'Continue'
-    $out = & $Shell -NoProfile -ExecutionPolicy RemoteSigned -File $gate @GateArgs 2>&1 | Out-String
+    $out = & $Shell -NoProfile -ExecutionPolicy RemoteSigned -File $gate @GateArgs 2>&1 | Out-String -Width 4096
     [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
 }
 function Test-Check([string]$Id, [bool]$Ok, [string]$Detail) {
@@ -294,6 +328,14 @@ try {
                 $n = ([regex]::Matches($source, [regex]::Escape($find))).Count
                 if ($n -ne 1) { throw "Test setup: mutant $($m.Id) Find text occurs $n times (expected 1)." }
                 $mutated = $source.Replace($find, $text)
+                # Optional second edit (Find2/Text2), applied to the result of the first: moves a statement
+                # or closes a block that the first edit opened.
+                if ($m.ContainsKey('Find2')) {
+                    $find2 = $m.Find2.Replace('<NL>', $nl)
+                    $n2 = ([regex]::Matches($mutated, [regex]::Escape($find2))).Count
+                    if ($n2 -ne 1) { throw "Test setup: mutant $($m.Id) Find2 text occurs $n2 times (expected 1)." }
+                    $mutated = $mutated.Replace($find2, $m.Text2.Replace('<NL>', $nl))
+                }
             }
             default { $mutated = $source.Replace($anchors[$m.At], $text + $nl + $anchors[$m.At]) }
         }
