@@ -15,5 +15,17 @@ __pycache__/
 *.pdb
 *.ilk
 *.log
+# Lab signing keys, certificates and built EFI images must never be committed (docs/11 §6, §7.6).
+*.key
+*.pem
+*.pfx
+*.p12
+*.pvk
+*.cer
+*.crt
+*.der
+*.esl
+*.auth
+*.efi
 # Local editor settings (created per machine by the editor/extensions).
 .vscode/

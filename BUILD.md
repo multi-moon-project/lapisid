@@ -26,6 +26,16 @@ Ini hanya compile-check C ke syntax AST target Windows x64, tidak menghasilkan e
 - **Python.** Di Windows perintahnya `python` (Python 3 dari python.org). `python3` di Windows bawaan adalah alias Microsoft Store. Paket `cryptography` hanya dibutuhkan untuk `validate` dan generator fixture.
 - **PowerShell.** Tooling Windows (gate, collector, `tests/powershell/`) hanya mendukung Windows PowerShell 5.1 bawaan dan tidak punya build step. C# tertanam pada dua switch opt-in collector dikompilasi `Add-Type` saat runtime oleh csc .NET Framework (C# 5). Itu bukan artefak build.
 
+## Toolchain UEFI (usulan #3.9, belum diputuskan)
+
+Usulan lengkapnya ada di [docs/11](docs/11-uefi-toolchain-secure-boot.md); keputusannya di tangan pemilik, dan daftarnya ada di docs/11 §9 (pilihan toolchain untuk tugas 3.9, K3 dan K7 di `CHECKPOINT.md` §4, dan penundaan 3.13).
+
+- **Toolchain yang diusulkan:** Clang dan `lld-link` dari paket LLVM 23.1.7 resmi di atas. GCC MinGW-w64 hanya sebagai pembanding.
+- **Uji build 2026-12-14:** `uefi_loader.c` dan `vmm_core.c` dibangun menjadi PE32+ `EFI_APPLICATION` di folder sementara di luar repo. Dengan `-Brepro`, dua build dari folder berbeda identik byte demi byte. Image itu tidak dijalankan dan tidak di-boot.
+- **Dari Git Bash,** tulis semua opsi `lld-link` dengan awalan `-` (`-subsystem:efi_application`, `-Brepro`), bukan `/`. Saat uji, MSYS mengubah `/nodefaultlib` dan `/Brepro` menjadi path, sehingga link gagal.
+- **Belum ada build script loader.** Image EFI tidak di-commit (`*.efi` ada di `.gitignore`).
+- **3.9 baru selesai** bila bagian ini memuat toolchain, versi, metadata build reprodusibel, dan keputusan signing yang diambil pemilik.
+
 ## Tooling untuk lab profile
 
 Python 3.9–compatible code digunakan perangkat pengembangan. Schema comparison/certificate absence checker memakai standard library. Public-key generation dan validasi membutuhkan paket `cryptography` yang terinstal dan dipercaya oleh admin, hanya untuk memvalidasi material synthetic LAB. Kebutuhan ini tidak boleh dipaksa pada Windows collector yang PowerShell-native.

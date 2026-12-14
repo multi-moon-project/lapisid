@@ -2,6 +2,25 @@
 
 > Log hasil aktual, entri terbaru di atas. Rencana dan status tugas berikutnya ada di [`CHECKPOINT.md`](CHECKPOINT.md): papan tugas, keputusan yang menunggu pemilik, dan laporan checkpoint terkini. Entri baru menyebut ID tugasnya di judul, misalnya `#3.2` ([aturan](CHECKPOINT.md#6-integrasi-dengan-progressmd)).
 
+## 2026-12-14 — #3.9 Usulan toolchain UEFI dan strategi Secure Boot (menunggu keputusan pemilik)
+
+- **Usulan ditulis di [docs/11](docs/11-uefi-toolchain-secure-boot.md).** Keputusannya di tangan pemilik (docs/11 §9): pilihan toolchain, K3 (Secure Boot dan signing), K7 (lisensi; baru diperlukan bila header pihak ketiga mau disalin), dan penundaan UEFI shell (3.13). K5 baru dibutuhkan nanti: untuk alat tanda tangan tahap 2, atau EDK2 bila UEFI shell dibangun sendiri. 3.9 menjadi `berjalan`, belum `selesai`, karena syarat selesainya mencakup keputusan signing di BUILD.md.
+- **Toolchain yang diusulkan:** Clang dan `lld-link` dari LLVM 23.1.7 resmi yang sudah terpasang (#3.10). GCC MinGW-w64 hanya pembanding, EDK2 nanti bila perlu, gnu-efi dan POSIX-UEFI tidak dipakai. Tahap pertama tidak butuh instalasi baru.
+- **Uji build** (di folder sementara di luar repo, lalu dihapus; image tidak dijalankan dan tidak di-boot): `uefi_loader.c` dan `vmm_core.c` dari `c309258`.
+  - LLVM 23.1.7: PE32+ AMD64, subsystem `EFI_APPLICATION`, section `.text` dan `.rdata`, 0 import, 0 base relocation, `NX_COMPAT` bawaan `lld-link`, 2048 byte, tanpa string path.
+  - Dengan `-Brepro`, build dari repo dan dari salinan sumber di folder lain identik byte demi byte. Tanpa `-Brepro`, header memuat waktu build sehingga hasilnya berbeda.
+  - GCC 13.2: image EFI bertipe DLL dengan section tambahan. Identik antar-folder hanya dengan `-Wl,--disable-auto-image-base -Wl,--exclude-all-symbols`.
+  - Jebakan Git Bash: MSYS mengubah opsi `lld-link` berawalan `/` (`/nodefaultlib`, `/Brepro`) menjadi path, sehingga link gagal. Pakai awalan `-` untuk semua opsi.
+- **Secure Boot (K3), usulan:** tahap 1, Secure Boot dimatikan sementara oleh pemilik secara manual dengan persetujuan tertulis, tanpa menyentuh PK/KEK/db/dbx. Tahap 2, sertifikat lab sendiri ditambahkan ke db; semua entri Microsoft tetap.
+  - Koreksi K3: model Secure Boot UEFI tidak punya mode test-signing (temuan negatif riset), jadi pilihan "mode test-signing" dihapus. `testsigning` BCD adalah kebijakan Windows yang berlaku setelah firmware memverifikasi boot manager.
+  - Sertifikat Microsoft 2011 sudah kedaluwarsa (KB5062710), dan mitigasi BlackLotus (KB5025885) bisa mencabut boot manager lama. Karena itu loader selalu memuat boot manager yang terpasang di ESP dan tidak membawa salinannya.
+- **Riset dan review:** 2 agen riset dan 2 verifier adversarial (medium). Draf docs/11 lalu diperiksa 2 reviewer independen: 16 temuan, tidak ada yang menghalangi, semuanya diperbaiki. Yang terpenting: draf menyebut USB recovery 3.4 sudah ada, padahal belum dibuat, dan beberapa klaim tertulis terlalu pasti. Satu verifier memastikan ke-16 perbaikan dan merapikan 3 catatan kecil. Klaim yang hanya bersumber dari cuplikan pencarian atau belum diverifikasi didaftar di docs/11 §10.
+- **Perubahan lain:**
+  - CHECKPOINT: 3.9 `berjalan`; K3 ditulis ulang; K5 diperbarui; K7 baru; catatan Secure Boot di 3.4; usulan menunda UEFI shell di 3.13.
+  - BUILD.md (bagian toolchain UEFI), README (indeks dan paragraf build), CLAUDE.md, docs/07 butir 5, dan docs/09 (rujukan ke docs/11).
+  - `.gitignore` sekarang menolak kunci, sertifikat, dan image EFI lab.
+- **Tingkat bukti tetap L0/L1.** Tidak ada perubahan kode. Pemeriksaan: unittest 75 OK, self-test PASS, validate PASS, gate PASS, 167 link relatif tanpa yang rusak, dan scan nilai host 0 kecocokan.
+
 ## 2026-12-14 — #3.4 K4 diputuskan: Windows 10 22H2 untuk instalasi lab
 
 - **K4 diputuskan pemilik: Windows 10 22H2** untuk instalasi lab (3.7). Ini sesuai rencana #5: tahap pertama diuji tanpa VBS, dan Windows 10 22H2 mematikan VBS/HVCI secara bawaan pada instalasi bersih.

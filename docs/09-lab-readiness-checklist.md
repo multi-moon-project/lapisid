@@ -12,7 +12,7 @@ Ini belum diperlukan untuk observasi read-only, tetapi **wajib** sebelum tahap b
 - [ ] Backup Windows/file penting + key recovery BitLocker terenkripsi, disimpan **di luar** target; restore sudah **diuji**, bukan hanya dibuat.
 - [ ] Current UEFI/Secure Boot config, boot order, hardware, dan Windows build didokumentasikan di catatan lokal sensitif.
 - [ ] Windows recovery USB vendor-supported + UEFI-shell/removable boot media disiapkan, dilabeli, disimpan terpisah.
-- [ ] Kebijakan Secure Boot & signing organisasi dipatuhi. **Tidak** menonaktifkan Secure Boot otomatis/tanpa persetujuan.
+- [ ] Kebijakan Secure Boot & signing organisasi dipatuhi. **Tidak** menonaktifkan Secure Boot otomatis/tanpa persetujuan. Usulan strategi lab: [docs/11](11-uefi-toolchain-secure-boot.md) §7 (K3).
 - [ ] **Tidak** menjadikan Clear TPM, NVRAM, EEPROM, endorsement seed, atau RAID sebagai recovery otomatis.
 
 ## B. Mesin & disk lab
