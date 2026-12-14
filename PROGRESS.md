@@ -1,5 +1,9 @@
 # Progress
 
+## 2026-12-14 — Catatan desain: runtime stack sasaran + driver ring 0 (verifier)
+
+Atas permintaan pemilik, [`docs/02`](docs/02-architecture.md) ditambah bagian "Runtime stack sasaran (ring layering)": LapisID ring -1 memediasi command hardware mentah; Hyper-V/VBS berjalan **nested** di atasnya (syarat keras untuk host ber-VBS, dan bukan "mengganti arsitektur"); driver pendamping ring 0 dibatasi sebagai **verifier konsistensi yang fail-closed** — tidak menulis ulang atau meng-hook WMI/registry, karena itu melanggar batas keras anti-stealth / no-hook / satu sumber logis. Desain saja; diblokir hardware; tidak ada yang berjalan.
+
 ## 2026-12-14 — Run elevated collector oleh pemilik host (tanpa dan dengan opt-in)
 
 Pemilik host menjalankan collector v0.2.0 dari Windows PowerShell 5.1 64-bit "Run as Administrator" (UAC), dengan perintah terdokumentasi dan tanpa switch opt-in. Yang dilaporkan hanya baris status dan keluaran `summary`, tanpa nilai. Agen tidak menjalankan run elevated. Rincian: [`docs/10`](docs/10-windows-runtime-audit-2026-12-14.md) §5. Tetap **L0/L1**; tidak ada boot, VMM, atau mediasi.
