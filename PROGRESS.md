@@ -42,7 +42,11 @@
   - Builder C menerima UUID versi apa pun selain sentinel. Syarat UUIDv4 huruf kecil diperiksa `tools/lapisid_profiles.py`.
   - Karakter kontrol di string SMBIOS belum ditolak; dicatat, belum diubah.
   - `LAPISID_SMBIOS_OVERFLOW` praktis tidak terjangkau dengan string maksimum 64 byte, tetapi pemeriksaannya tetap ada.
+  - Gate TPM belum memeriksa tag maupun batas atas ukuran perintah. Gate-nya tetap fail-closed (tidak ada yang diteruskan), dan pemeriksaan itu dicatat sebagai syarat parser di [docs/04](docs/04-tpm-command-coverage.md) §Tahap implementasi butir 3. Kode TPM tidak diubah di H8.
   - Build macOS belum dijalankan ulang, dan cl.exe tidak terpasang. Tetap L0/L1.
+- **Review independen** (2 agen, effort medium):
+  - Kode dan test: 0 temuan. Reviewer menjalankan ulang ketiga script C, ditambah syntax-only untuk aarch64 Linux, riscv64, dan i686 MSVC; semuanya lulus.
+  - Dokumen: semua kutipan DSP0134 3.8.0 dicocokkan dengan teks PDF-nya, dan contoh UUID di §7.2.1 sama persis dengan ekspektasi test. Satu catatan kecil diperbaiki: README `profile_controller` terlalu umum soal `INVALID_ARGUMENT`, karena gate TPM belum memeriksa tag.
 - **Status:** H8 `selesai`.
 
 ## 2026-12-14 — #5.5 dan #5.9: CPUID read-through dan status keluar UEFI fail-closed

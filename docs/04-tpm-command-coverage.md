@@ -38,7 +38,7 @@ Certificate policy:
 
 1. Ambil header TCG berlisensi jelas untuk command code, ukuran serta marshalling; jangan mengetik offset dari ingatan.
 2. Instrumentasi read-only transport trace laboratorium; dokumentasikan Windows/resource-manager transformasi request. Tidak melakukan clear, NV write atau key create.
-3. Tulis request parser dengan memberi batas panjang sebelum dereference. Verifikasi session authorization dan handle terhadap policy.
+3. Tulis request parser dengan memberi batas panjang sebelum dereference. Verifikasi session authorization dan handle terhadap policy. Classifier yang ada sekarang (`src/tpm/identity_mediator/tpm_command_policy.c`) belum memeriksa tag maupun batas atas `command_size`; parser wajib memeriksa keduanya terhadap header TCG dan panjang buffer yang sebenarnya (catatan review H8, 2026-12-14).
 4. Klasifikasikan setiap observed command dan response; observed-command tidak berarti command aman.
 5. Implementasi EK public representation valid dan uji raw TPMT_PUBLIC, hash/name/cert metadata. Tidak auto-claim attestation/private operation.
 6. Unsupported requests dan handler error diklasifikasikan explicit. Log hanya command class/error, tidak private blobs atau sertifikat perangkat.
