@@ -1,6 +1,6 @@
 # PROJECT BRIEF
 
-Dokumen sumber proyek adalah `../01.md`. Ringkasan ini mengikat implementasi ruang kerja `lapisid/` pada brief tersebut.
+Dokumen sumber asli proyek (brief) disimpan di luar repo ini. Ringkasan di bawah adalah versi yang mengikat implementasi ruang kerja `lapisid/`.
 
 ## Sasaran
 

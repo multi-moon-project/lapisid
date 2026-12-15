@@ -2,6 +2,14 @@
 
 > Log hasil aktual, entri terbaru di atas. Rencana dan status tugas berikutnya ada di [`CHECKPOINT.md`](CHECKPOINT.md): papan tugas, keputusan yang menunggu pemilik, dan laporan checkpoint terkini. Entri baru menyebut ID tugasnya di judul, misalnya `#3.2` ([aturan](CHECKPOINT.md#6-integrasi-dengan-progressmd)).
 
+## 2026-12-14 — #H3, #H4 Perapihan repo: branch audit lama dihapus, rujukan `../01.md` diganti
+
+- **Keputusan pemilik (K6):** "ya hapus branch lama dan ganti rujukan 01.md lalu push".
+- **H3:** branch `audit/windows-readonly-ps51` dihapus dari GitHub. Sebelum dihapus dicek: ujungnya (`9c84ce2`) sudah tercakup di `main` (0 commit yang belum ada di `main`), repo tidak punya Pull Request, dan tidak ada dokumen yang menautkan branch itu. Sesudahnya GitHub hanya punya branch `main`. Branch kerja lokal yang sudah tercakup di `main` juga dihapus dengan `git branch -d`, yang menolak menghapus branch yang belum tergabung. Merge commit `ea74b96` dan penyebutan nama branch di catatan lama tetap ada sebagai riwayat.
+- **H4:** [PROJECT_BRIEF.md](PROJECT_BRIEF.md) tidak lagi merujuk `../01.md`, yang tidak ada di repo. Kalimat pembukanya kini menyatakan bahwa dokumen sumber asli (brief) disimpan di luar repo, dan ringkasan di PROJECT_BRIEF.md adalah versi yang mengikat implementasi `lapisid/`. Isi sasaran, prinsip wajib, sekuens kerja, dan pelaporan tidak berubah.
+- **Tidak ada perubahan kode.** Collector dan gate tidak berubah. Collector hanya memeriksa keberadaan PROJECT_BRIEF.md sebagai penanda root repo, bukan isinya. Tingkat bukti tetap L0/L1.
+- **Pemeriksaan:** unittest 75 OK, self-test PASS, validate PASS, gate PASS (collector tetap `25453797…`), 182 link relatif tanpa yang rusak, dan scan nilai host 0 kecocokan.
+
 ## 2026-12-14 — #H1, #H2, #H5 Perapihan dokumen: diagram runtime, keluaran `summary`, hitungan korpus
 
 - **H1:** [docs/00](docs/00-ikhtisar.md) mendapat bagian baru "Susunan saat Windows berjalan" dengan diagram: hardware, lalu LapisID ring -1, Hyper-V/VBS nested, Windows kernel, dan driver pendamping ring 0 yang hanya memverifikasi. Isinya mengikuti [docs/02](docs/02-architecture.md) §Runtime stack sasaran, dan statusnya tetap desain.
