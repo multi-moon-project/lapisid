@@ -1,94 +1,153 @@
-INSTRUKSI UNTUK PEMILIK: LANGKAH SEKARANG (#3.1 sampai #3.4)
-Ditulis 2026-12-14. Status terkini selalu ada di CHECKPOINT.md (bagian 2, #3).
+INSTRUKSI UNTUK PEMILIK: LANGKAH SEKARANG (#3.5 sampai #3.7)
+Ditulis 2026-12-15. Status terkini selalu ada di CHECKPOINT.md (bagian 2, #3).
+Langkah #3.1 sampai #3.4 sudah selesai (laporan pemilik, 2026-12-15).
 
-Kerjakan keempat langkah ini SEBELUM SSD lab dipasang, selagi SSD utama masih
-terpasang. Catatan persetujuan, foto BIOS, dan backup adalah data pribadi:
-jangan dimasukkan ke repo ini.
+Buka file ini di HP selama bekerja. Selama SSD utama dicabut, PC kerja dan
+sesi agen di dalamnya tidak bisa dibuka.
 
-Di halaman Settings > Update & Security > Recovery, JANGAN pernah klik
-"Reset this PC". Yang dipakai hanya tombol "Restart now" di bagian
-"Advanced startup".
+Siapkan: obeng kecil, HP berisi foto BIOS, dan flashdisk Windows 10.
+Bila ada yang aneh di tengah jalan, berhenti dan ikuti bagian KEMBALI KE
+PC KERJA di bawah.
 
-
-LANGKAH 1 - Uji flashdisk Windows 10 (#3.4), sekitar 5 menit
-
-1. Simpan pekerjaan dan tutup semua aplikasi. Colokkan flashdisk Windows 10.
-2. Buka Settings > Update & Security > Recovery. Di bagian "Advanced startup",
-   klik "Restart now".
-3. Di layar biru, pilih "Use a device", lalu pilih flashdisk. Bila flashdisk
-   muncul dua kali, pilih yang berawalan "UEFI".
-   Bila tidak ada "Use a device": pilih "Continue", lalu Restart dari menu
-   Start. Saat logo muncul, tekan tombol menu boot berulang kali (biasanya
-   F8, F11, F12, atau Esc; lihat tulisan di layar logo), lalu pilih flashdisk
-   yang berawalan "UEFI".
-   Bila muncul tulisan "Press any key to boot...", segera tekan spasi.
-4. Berhasil bila muncul jendela "Windows Setup" untuk memilih bahasa.
-   BERHENTI di situ. Jangan klik Next.
-5. Klik X di pojok kanan atas jendela, lalu Yes. Saat PC mulai restart, cabut
-   flashdisk. Windows menyala seperti biasa.
-
-PERHATIAN: bila muncul pesan penolakan, misalnya "Secure Boot Violation" atau
-"Invalid signature", JANGAN ubah setelan apa pun. Foto pesannya, cabut
-flashdisk, nyalakan PC seperti biasa, lalu laporkan ke agen.
+Aturan penting: SSD utama hanya boleh menyala dengan setelan BIOS persis
+seperti di foto. Karena itu setelan BIOS selalu dikembalikan dulu, baru
+SSD utama dipasang lagi.
 
 
-LANGKAH 2 - Catatan persetujuan (#3.1), sekitar 1 menit
+LANGKAH 1 - Tukar SSD (#3.5, #3.6)
 
-Butir 2 di bawah adalah keputusan K2 (cara mengisolasi SSD utama). Bila Anda
-setuju, beri tahu agen supaya K2 dicatat. Bila ingin cara lain, tanyakan agen
-dulu sebelum menyimpan catatan ini.
+Langkah ini menjalankan butir 2 catatan persetujuan Anda (SSD utama dicabut).
 
-Buka Notepad, salin teks di bawah, isi tanggal dan nama, lalu simpan di folder
-Documents\catatan-lab-lapisid (jangan di dalam folder repo lapisid).
-
-   Persetujuan pemilik - eksperimen boot LapisID
-   Tanggal: ...
-   Saya, pemilik PC ini, menyetujui:
-   1. PC ini dipakai untuk eksperimen boot LapisID, hanya di SSD lab.
-   2. Selama eksperimen, SSD utama dicabut dari PC.
-   3. Bila perlu agar SSD lab tampil sebagai NVMe standar, mode penyimpanan
-      (storage) di BIOS boleh diubah, hanya saat SSD utama dicabut dan
-      backup SSD utama sudah terbukti bisa dikembalikan (restore), lalu
-      dikembalikan sesuai foto sebelum SSD utama dipasang lagi. Tidak boleh
-      initialize disk, membuat, atau menghapus array RAID.
-   4. Secure Boot hanya saya matikan sendiri saat sesi uji loader dengan
-      SSD lab saja, dengan catatan baru untuk setiap sesi.
-   Nama: ...
+1. Di Windows, tahan tombol Shift sambil klik Start > Power > Shut down,
+   supaya PC benar-benar mati.
+2. Cabut kabel listrik, lalu tekan tombol power sekali untuk membuang sisa
+   listrik.
+3. Sentuh bagian logam casing, lalu buka casing. Pegang SSD hanya di
+   pinggirnya; jangan sentuh pin emas atau chip.
+4. Cari SSD utama di slot M.2. Bila tertutup pelindung logam (heatsink),
+   lepas dulu sekrupnya. Lepas sekrup kecil SSD, cabut SSD utama, lalu
+   simpan di kotak SSD baru atau kantong antistatis.
+5. Pasang SSD lab di slot yang sama: masukkan miring, tekan rata, lalu
+   kencangkan sekrupnya. Pasang lagi pelindungnya bila ada.
+6. Pastikan tidak ada SSD atau harddisk lain di dalam PC. Bila masih ada
+   (misalnya disk SATA), cabut kabel datanya. Bila ragu, berhenti: pasang
+   kembali SSD utama. Setelan BIOS belum diubah, jadi PC kerja menyala
+   seperti biasa.
+7. Tutup casing dan colok kabel listrik.
 
 
-LANGKAH 3 - Backup (#3.2), waktunya tergantung jumlah file
+LANGKAH 2 - Setelan BIOS (#3.5)
 
-1. Salin file yang ingin disimpan ke Google Drive, OneDrive, atau harddisk
-   eksternal.
-2. Uji restore: salin balik beberapa file dari backup ke folder lain di PC,
-   lalu buka untuk memastikan isinya utuh.
-3. Bila BitLocker aktif, simpan juga kunci recovery-nya di luar PC.
-
-
-LANGKAH 4 - Foto setelan BIOS (#3.3), sekitar 10 menit
-
-1. Buka Settings > Update & Security > Recovery. Di bagian "Advanced startup",
-   klik "Restart now".
-2. Pilih Troubleshoot > Advanced options > UEFI Firmware Settings > Restart.
-   PC masuk ke BIOS.
-3. Bila tampilan BIOS sederhana, cari "Advanced Mode" (sering lewat tombol F7).
-4. Foto setiap menu dengan HP, terutama bagian Boot, Secure Boot, dan
-   penyimpanan (Storage/NVMe/RAID). JANGAN ubah apa pun.
-5. Keluar tanpa menyimpan: pilih "Discard Changes and Exit" (atau
-   "Exit without saving"). Jangan tekan F10, dan jangan pilih menu yang
-   berisi kata Save, Load Defaults, Clear, atau Reset. Bila tidak sengaja
-   mengubah sesuatu, tetap pilih keluar tanpa menyimpan.
-6. Simpan foto di HP. Selama SSD utama dicabut, file di PC tidak bisa dibuka,
-   padahal foto ini dipakai untuk mengembalikan setelan.
-
-Bagian lain #3.3 (versi Windows, mode firmware, status Secure Boot dan VBS,
-serta vendor CPU) sudah dicatat agen di folder Documents\catatan-lab-lapisid.
-Catatan itu tidak masuk repo.
+1. Nyalakan PC sambil menekan tombol Del berulang kali (di sebagian PC: F2).
+2. Lihat foto BIOS. Bila ada setelan RAID untuk NVMe atau penyimpanan yang
+   menyala (namanya mengandung kata RAID, RST, atau VMD), ubah menjadi
+   Disabled (atau AHCI). Jangan ubah setelan lain, termasuk Secure Boot.
+   Jangan pilih Initialize, Create Array, atau Delete Array.
+   Foto layar setelah diubah, supaya jelas setelan mana yang nanti
+   dikembalikan.
+3. Kali ini perubahan disimpan: pilih "Save Changes and Exit" (atau tekan
+   F10, lalu Yes).
+4. PC menyala ulang. Tekan Del lagi dan cari SSD lab (biasanya di halaman
+   utama BIOS atau menu Storage/NVMe). Bila tidak ketemu, lanjutkan saja:
+   Langkah 3 butir 6 juga memeriksanya. Lalu matikan PC dengan menahan
+   tombol power (tidak ada yang berubah karena tidak disimpan).
 
 
-SETELAH ITU
+LANGKAH 3 - Pasang Windows 10 di SSD lab (#3.7)
 
-Laporkan ke agen bahwa langkah 1 sampai 4 selesai. Agen akan memberi langkah
-lengkap memasang SSD lab dan menginstal Windows (#3.5 sampai #3.7). Simpan
-langkah itu di HP, karena selama SSD utama dicabut, sesi agen di PC ini tidak
-bisa dibuka.
+1. Cabut kabel LAN dan harddisk atau flashdisk USB lain. Jangan sambungkan
+   Wi-Fi sampai desktop muncul; internet baru dipakai di Langkah 4.
+   Colokkan flashdisk Windows 10.
+2. Nyalakan PC sambil menekan tombol menu boot berulang kali (biasanya F8,
+   F11, F12, atau Esc), lalu pilih flashdisk yang berawalan "UEFI". Bila
+   flashdisk hanya muncul sekali, pilih itu. Bila muncul "Press any key to
+   boot...", tekan spasi.
+3. Windows Setup: pilih bahasa > Next > Install now.
+4. Bila diminta product key, klik "I don't have a product key". Bila ada
+   daftar edisi, pilih "Windows 10 Pro" (sama dengan PC kerja); bila tidak
+   ada, lanjutkan saja. Setujui lisensinya.
+5. Pilih "Custom: Install Windows only (advanced)".
+6. Daftar disk HARUS berisi satu disk saja: SSD lab yang masih kosong
+   ("Unallocated Space").
+   - Bila ada lebih dari satu disk atau ada partisi lain: BERHENTI, matikan
+     PC, dan periksa lagi Langkah 1.
+   - Bila daftar kosong ("We couldn't find any drives"): BERHENTI. Jangan
+     klik "Load driver". Matikan PC, periksa Langkah 2 butir 2, dan pasang
+     ulang SSD lab.
+7. Pilih "Unallocated Space" > Next. Saat PC restart pertama kali, cabut
+   flashdisk.
+8. Di layar jaringan, pilih "I don't have internet" > "Continue with
+   limited setup". Beri nama akun, misalnya "lab", lalu isi kata sandi dan
+   tiga pertanyaan keamanan. Catat kata sandinya di HP. Bila tetap diminta
+   akun Microsoft, pilih "Offline account" > "Limited experience". Akun
+   lokal membantu agar enkripsi disk tidak menyala otomatis; enkripsi
+   harus mati di SSD lab.
+9. Matikan semua pilihan privasi, lalu tunggu sampai desktop muncul.
+
+
+LANGKAH 4 - Siapkan Windows lab (#3.7)
+
+1. Sambungkan internet: kabel LAN, Wi-Fi, atau USB tethering dari HP.
+   Jalankan Windows Update sampai selesai.
+2. Pasang dari situs resminya:
+   - Git for Windows (git-scm.com), dengan pilihan bawaan;
+   - Python 3 (python.org), centang "Add python.exe to PATH";
+   - Visual Studio Code (code.visualstudio.com), lalu ekstensi Claude Code.
+3. Di VS Code, pilih "Clone Git Repository", tempel alamat
+   https://github.com/multi-moon-project/lapisid.git, simpan di folder
+   Documents, lalu buka foldernya. Jangan pernah membuka folder lab-output
+   di VS Code, karena isinya data asli PC.
+4. Buka Claude Code, login, lalu ketik:
+   "Baca instruksi-kamu-sekarang.txt bagian UNTUK AGEN, lalu lanjutkan #3.7."
+
+
+KEMBALI KE PC KERJA (kapan pun diperlukan)
+
+Setelan BIOS dikembalikan dulu, selagi SSD lab masih terpasang.
+1. Nyalakan PC sambil menekan Del berulang kali (di sebagian PC: F2).
+   Kembalikan setelan yang Anda ubah di Langkah 2 persis sesuai foto BIOS
+   awal. Pilih "Save Changes and Exit".
+2. Begitu layar gelap atau logo muncul, tahan tombol power sampai PC mati.
+   Bila Windows lab sempat mulai menyala atau muncul "Automatic Repair",
+   tidak apa-apa: tetap tahan tombol power sampai mati. Cabut kabel listrik.
+3. Seperti Langkah 1 (sentuh logam casing dulu), cabut SSD lab dan pasang
+   kembali SSD utama di slot yang sama. Tutup casing dan colok listrik.
+4. Nyalakan PC. Windows kerja menyala seperti biasa. Bila PC masuk BIOS atau
+   tidak menemukan Windows, pilih "Windows Boot Manager" sebagai urutan boot
+   pertama, lalu "Save Changes and Exit".
+5. Jangan pernah memilih "Reset this PC" atau perbaikan yang menghapus data.
+   Bila muncul layar "BitLocker recovery", masukkan kunci recovery bila Anda
+   punya; bila tidak punya, jangan pilih apa pun dan matikan PC.
+6. Bila Windows kerja tetap tidak mau menyala, cocokkan lagi setelan BIOS
+   dengan foto. Bila masih gagal, pindah ke Windows lab (bagian berikut)
+   dan tanyakan agen di sana.
+
+
+KEMBALI KE WINDOWS LAB (sesi lab berikutnya)
+
+1. Di Windows kerja, shut down dengan menahan Shift. Cabut kabel listrik.
+2. Seperti Langkah 1, cabut SSD utama dan pasang SSD lab.
+3. Nyalakan PC sambil menekan Del. Ubah lagi setelan yang sama seperti
+   Langkah 2 butir 2 (hanya bila waktu itu Anda mengubahnya), lalu pilih
+   "Save Changes and Exit".
+4. Bila Windows lab menampilkan "Automatic Repair", matikan PC dan ulangi
+   butir 3. Jangan pilih Reset.
+
+
+UNTUK AGEN DI WINDOWS LAB (sisa #3.7)
+
+Ikuti CLAUDE.md; konteks terbaru ada di PROGRESS.md dan CHECKPOINT.md.
+1. Buat folder catatan lokal Documents\catatan-lab-lapisid di Windows lab
+   (di luar repo).
+2. Cek tanpa mencetak nilai identitas: versi Windows, mode firmware UEFI,
+   status Secure Boot dan VBS, serta apakah SSD lab memakai driver NVMe
+   standar (stornvme). Pengecekan yang butuh Administrator (misalnya
+   BitLocker) dijalankan pemilik; laporkan status saja. Bila BitLocker
+   atau device encryption menyala, minta pemilik mematikannya dulu
+   (docs/11 bagian 7.5). Simpan hasilnya di folder catatan lokal tadi.
+3. Kerjakan pre-flight host (docs/09 bagian D langkah 0, tugas 3.11), lalu
+   jalankan gate read-only. Minta pemilik menjalankan collector sebagai
+   Administrator ke lab-output\ lalu summary; laporkan status saja.
+4. Perbarui CHECKPOINT.md (3.5, 3.6, 3.7) dan PROGRESS.md. Push hanya bila
+   pemilik meminta. Berikutnya: 3.12 (image Windows lab) dan 3.8 (latihan
+   recovery).
