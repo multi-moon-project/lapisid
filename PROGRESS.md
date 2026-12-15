@@ -2,7 +2,7 @@
 
 > Log hasil aktual, entri terbaru di atas. Rencana dan status tugas berikutnya ada di [`CHECKPOINT.md`](CHECKPOINT.md): papan tugas, keputusan yang menunggu pemilik, dan laporan checkpoint terkini. Entri baru menyebut ID tugasnya di judul, misalnya `#3.2` ([aturan](CHECKPOINT.md#6-integrasi-dengan-progressmd)).
 
-## 2026-12-15 — #3.1, #3.2, #3.3, #3.4 selesai (laporan pemilik); K2 disimpulkan; langkah #3.5–#3.7 di `instruksi-kamu-sekarang.txt`
+## 2026-12-15 — #3.1, #3.2, #3.3, #3.4 selesai (laporan pemilik); K2 diputuskan; langkah #3.5–#3.7 di `instruksi-kamu-sekarang.txt`
 
 - **Laporan pemilik:** "langkah 1 sampai 4 selesai" untuk versi 2026-12-14 dari [instruksi-kamu-sekarang.txt](instruksi-kamu-sekarang.txt). Isinya:
   - 3.4: USB installer Windows 10 boot sampai layar Windows Setup di mesin lab. Tidak ada penolakan Secure Boot yang dilaporkan.
@@ -11,7 +11,7 @@
   - 3.3: foto setelan BIOS tersimpan di HP pemilik; bagian lain sudah dicatat agen di catatan lokal (2026-12-14).
 
   Keempatnya ditandai `selesai` berdasarkan laporan pemilik; agen tidak bisa memeriksa foto BIOS, backup, atau uji boot sendiri.
-- **K2: lepas fisik, disimpulkan.** Dasarnya butir 2 templat catatan persetujuan ("Selama eksperimen, SSD utama dicabut dari PC"), yang disimpan pemilik tanpa meminta cara lain. Agen tidak membuka catatan itu, jadi konfirmasi eksplisit pemilik masih ditunggu. Sampai ada, K2 tidak ditulis sebagai "diputuskan".
+- **K2 diputuskan pemilik: lepas fisik.** Pemilik menegaskannya di chat ("ssd utama dicabut fisik"), sejalan dengan butir 2 templat catatan persetujuan ("Selama eksperimen, SSD utama dicabut dari PC"). Agen tidak membuka catatan persetujuan itu.
 - **3.13:** penundaan UEFI shell berlaku sejak 3.4 selesai.
 - **Instruksi baru:** [instruksi-kamu-sekarang.txt](instruksi-kamu-sekarang.txt) kini berisi langkah 3.5–3.7:
   - tukar SSD: shut down penuh, cabut SSD utama, pasang SSD lab di slot yang sama, dan pastikan tidak ada disk lain;
@@ -21,7 +21,7 @@
   - kembali ke PC kerja: setelan BIOS dikembalikan sesuai foto **selagi SSD lab masih terpasang**, baru SSD utama dipasang lagi. Dengan urutan ini Windows kerja tidak menyala dengan setelan yang salah, dan setelan hanya diubah saat SSD utama tidak terpasang (§3 CHECKPOINT);
   - kembali ke Windows lab untuk sesi berikutnya: SSD utama dicabut dulu, baru setelan BIOS diubah lagi;
   - bagian untuk agen di Windows lab: folder catatan lokal, cek tanpa nilai (BitLocker oleh pemilik, dan harus mati di SSD lab), pre-flight 3.11, gate, lalu collector dan `summary` oleh pemilik.
-- **Review:** satu reviewer independen menemukan 13 hal, dan semuanya diterapkan. Yang terpenting: urutan kembali ke PC kerja, jalan kembali ke Windows lab, larangan "Load driver" saat daftar disk kosong, nama setelan RAID yang generik di file publik, dan K2 yang ditulis sebagai simpulan sampai pemilik mengonfirmasi.
+- **Review:** satu reviewer independen menemukan 13 hal, dan semuanya diterapkan. Yang terpenting: urutan kembali ke PC kerja, jalan kembali ke Windows lab, larangan "Load driver" saat daftar disk kosong, nama setelan RAID yang generik di file publik, dan K2 yang sempat ditulis sebagai simpulan sampai pemilik menegaskannya di chat.
 - **Tidak ada perubahan kode.** Tingkat bukti tetap L0/L1.
 - **Pemeriksaan:** unittest 75 OK, self-test PASS, validate PASS, gate PASS, 191 link relatif tanpa yang rusak, 14 rujukan `selesai` di CHECKPOINT cocok dengan judul PROGRESS, dan scan nilai host 0 kecocokan.
 
