@@ -15,7 +15,7 @@
   3. #5 buat loader UEFI minimal dengan CPUID read-through yang lulus gate boot, reboot, dan stabilitas.
 
   #5 boleh dikerjakan sebelum #4 bila SSD NVMe kedua untuk #4 belum ada (§3, K1). Mediator apa pun baru boleh ditulis setelah #5 lulus.
-- **Sebelum SSD lab dipasang:** keputusan K2 di §4 (cara melepas disk utama) dan persiapan pemilik #3.1–#3.4. Catat setelan BIOS (#3.3) sebelum mengubah apa pun. K4 sudah diputuskan (Windows 10 22H2), jadi USB installer (#3.4) bisa dibuat sekarang, selagi disk utama masih terpasang.
+- **Sebelum SSD lab dipasang:** keputusan K2 di §4 (cara melepas disk utama) dan persiapan pemilik #3.1–#3.4. Catat setelan BIOS (#3.3) sebelum mengubah apa pun. USB installer Windows 10 (#3.4) sudah dibuat pemilik dan tinggal diuji boot. Langkah singkat 3.1–3.4 untuk pemilik ada di [instruksi-kamu-sekarang.txt](instruksi-kamu-sekarang.txt).
 - **Bisa dikerjakan kapan saja:**
   - pre-flight host (#3.11);
   - perapihan opsional H6 dan H7.
@@ -74,14 +74,14 @@
 
 ### #3 — Setup mesin lab (berikutnya)
 
-Sumber: [docs/09](docs/09-lab-readiness-checklist.md) §A–§B, §D langkah 0; [docs/07](docs/07-recovery.md) §Pra-syarat deployment. Selesaikan 3.1–3.4 sebelum SSD dipasang, terutama 3.3: catat setelan BIOS sebelum mengubah apa pun. Tugas 3.9–3.11 bisa dikerjakan kapan saja.
+Sumber: [docs/09](docs/09-lab-readiness-checklist.md) §A–§B, §D langkah 0; [docs/07](docs/07-recovery.md) §Pra-syarat deployment. Selesaikan 3.1–3.4 sebelum SSD dipasang, terutama 3.3: catat setelan BIOS sebelum mengubah apa pun. Langkah singkatnya untuk pemilik: [instruksi-kamu-sekarang.txt](instruksi-kamu-sekarang.txt). Tugas 3.9–3.11 bisa dikerjakan kapan saja.
 
 | ID | Tugas | Pelaksana | Selesai bila | Status |
 |---|---|---|---|---|
 | 3.1 | Persetujuan tertulis pemilik untuk perubahan boot chain lab | pemilik | ada catatan persetujuan (lokal) | belum |
 | 3.2 | Backup Windows/file penting dan kunci recovery BitLocker (terenkripsi, bila ada), disimpan di luar mesin | pemilik | restore sudah **diuji**, bukan hanya dibuat | belum |
-| 3.3 | Catat konfigurasi UEFI/Secure Boot, boot order, mode penyimpanan BIOS (RAID/AHCI/NVMe), vendor CPU (menentukan backend #5.3), dan build Windows | pemilik; agen bisa menyiapkan probe tanpa nilai | catatan lokal sensitif lengkap, tidak masuk repo | belum |
-| 3.4 | USB installer Windows resmi untuk 3.7, sesuai versi K4. Media ini juga berisi alat perbaikan Windows, jadi sekaligus menjadi Windows recovery USB yang diminta [docs/07](docs/07-recovery.md) butir 4. Buat selagi disk utama masih terpasang, karena setelah disk utama diisolasi (3.6, K2) tidak ada Windows untuk membuatnya. Beri label dan simpan terpisah. Di Media Creation Tool, pilih pembuatan media untuk PC lain (*Create installation media … for another PC*), jangan *Upgrade this PC now*. Bila firmware menolak USB itu saat Secure Boot menyala, jangan mengubah setelan Secure Boot (K3 tahap 1 hanya berlaku saat yang terpasang hanya SSD lab); catat kejadiannya dan laporkan ([docs/11](docs/11-uefi-toolchain-secure-boot.md) §7.4). | pemilik | USB terbukti bisa boot di mesin lab | berjalan: K4 diputuskan (Windows 10 22H2); flashdisk sudah disiapkan, media belum dibuat |
+| 3.3 | Catat konfigurasi UEFI/Secure Boot, boot order, mode penyimpanan BIOS (RAID/AHCI/NVMe), vendor CPU (menentukan backend #5.3), dan build Windows | pemilik; agen bisa menyiapkan probe tanpa nilai | catatan lokal sensitif lengkap, tidak masuk repo | berjalan: agen sudah mencatat versi Windows, mode firmware, status Secure Boot dan VBS, serta vendor CPU di catatan lokal (2026-12-14); foto setelan BIOS oleh pemilik belum ([instruksi-kamu-sekarang.txt](instruksi-kamu-sekarang.txt) langkah 4) |
+| 3.4 | USB installer Windows resmi untuk 3.7, sesuai versi K4. Media ini juga berisi alat perbaikan Windows, jadi sekaligus menjadi Windows recovery USB yang diminta [docs/07](docs/07-recovery.md) butir 4. Buat selagi disk utama masih terpasang, karena setelah disk utama diisolasi (3.6, K2) tidak ada Windows untuk membuatnya. Beri label dan simpan terpisah. Di Media Creation Tool, pilih pembuatan media untuk PC lain (*Create installation media … for another PC*), jangan *Upgrade this PC now*. Bila firmware menolak USB itu saat Secure Boot menyala, jangan mengubah setelan Secure Boot (K3 tahap 1 hanya berlaku saat yang terpasang hanya SSD lab); catat kejadiannya dan laporkan ([docs/11](docs/11-uefi-toolchain-secure-boot.md) §7.4). | pemilik | USB terbukti bisa boot di mesin lab | berjalan: media Windows 10 sudah dibuat pemilik (laporan pemilik, 2026-12-14); uji boot belum ([instruksi-kamu-sekarang.txt](instruksi-kamu-sekarang.txt) langkah 1) |
 | 3.5 | Sediakan SSD lab (panduan §3) | pemilik | SSD terpasang dan terlihat di firmware | berjalan: satu SSD NVMe M.2 sudah dibeli (K1), belum dipasang |
 | 3.6 | Isolasi disk OS utama selama eksperimen boot/loader (K2) | pemilik | saat eksperimen, hanya disk lab yang terlihat oleh firmware dan Windows | belum |
 | 3.7 | Pasang Windows x64 bersih di SSD lab, dengan versi sesuai K4 dan hanya SSD lab yang terpasang; clone repo dan pasang Python; jalankan gate, collector (elevated, oleh pemilik), lalu `summary` | keduanya | baseline fisik instalasi lab ada di evidence lokal; status dilaporkan tanpa nilai | belum |

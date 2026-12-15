@@ -19,6 +19,7 @@ LapisID adalah implementasi terukur untuk **abstraksi identitas perangkat** pada
 
 - [Ikhtisar](docs/00-ikhtisar.md): penjelasan ramah-pemula dengan diagram — apa yang dilakukan LapisID.
 - [Checkpoint](CHECKPOINT.md): tugas berikutnya (roadmap #3–#5), keputusan yang menunggu pemilik, dan laporan checkpoint terkini; pasangan [PROGRESS.md](PROGRESS.md).
+- [Instruksi pemilik sekarang](instruksi-kamu-sekarang.txt): langkah singkat #3.1–#3.4 yang dikerjakan pemilik sebelum SSD lab dipasang.
 - [Requirements](docs/01-requirements.md): cakupan, acceptance gates, dan asumsi.
 - [Architecture](docs/02-architecture.md): rancangan aktivasi awal, profile controller, dan batas mediasi.
 - [Identity matrix](docs/03-identity-matrix.md): sumber, representasi, dan status setiap kelompok identitas.

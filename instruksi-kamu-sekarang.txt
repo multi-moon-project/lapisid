@@ -1,0 +1,94 @@
+INSTRUKSI UNTUK PEMILIK: LANGKAH SEKARANG (#3.1 sampai #3.4)
+Ditulis 2026-12-14. Status terkini selalu ada di CHECKPOINT.md (bagian 2, #3).
+
+Kerjakan keempat langkah ini SEBELUM SSD lab dipasang, selagi SSD utama masih
+terpasang. Catatan persetujuan, foto BIOS, dan backup adalah data pribadi:
+jangan dimasukkan ke repo ini.
+
+Di halaman Settings > Update & Security > Recovery, JANGAN pernah klik
+"Reset this PC". Yang dipakai hanya tombol "Restart now" di bagian
+"Advanced startup".
+
+
+LANGKAH 1 - Uji flashdisk Windows 10 (#3.4), sekitar 5 menit
+
+1. Simpan pekerjaan dan tutup semua aplikasi. Colokkan flashdisk Windows 10.
+2. Buka Settings > Update & Security > Recovery. Di bagian "Advanced startup",
+   klik "Restart now".
+3. Di layar biru, pilih "Use a device", lalu pilih flashdisk. Bila flashdisk
+   muncul dua kali, pilih yang berawalan "UEFI".
+   Bila tidak ada "Use a device": pilih "Continue", lalu Restart dari menu
+   Start. Saat logo muncul, tekan tombol menu boot berulang kali (biasanya
+   F8, F11, F12, atau Esc; lihat tulisan di layar logo), lalu pilih flashdisk
+   yang berawalan "UEFI".
+   Bila muncul tulisan "Press any key to boot...", segera tekan spasi.
+4. Berhasil bila muncul jendela "Windows Setup" untuk memilih bahasa.
+   BERHENTI di situ. Jangan klik Next.
+5. Klik X di pojok kanan atas jendela, lalu Yes. Saat PC mulai restart, cabut
+   flashdisk. Windows menyala seperti biasa.
+
+PERHATIAN: bila muncul pesan penolakan, misalnya "Secure Boot Violation" atau
+"Invalid signature", JANGAN ubah setelan apa pun. Foto pesannya, cabut
+flashdisk, nyalakan PC seperti biasa, lalu laporkan ke agen.
+
+
+LANGKAH 2 - Catatan persetujuan (#3.1), sekitar 1 menit
+
+Butir 2 di bawah adalah keputusan K2 (cara mengisolasi SSD utama). Bila Anda
+setuju, beri tahu agen supaya K2 dicatat. Bila ingin cara lain, tanyakan agen
+dulu sebelum menyimpan catatan ini.
+
+Buka Notepad, salin teks di bawah, isi tanggal dan nama, lalu simpan di folder
+Documents\catatan-lab-lapisid (jangan di dalam folder repo lapisid).
+
+   Persetujuan pemilik - eksperimen boot LapisID
+   Tanggal: ...
+   Saya, pemilik PC ini, menyetujui:
+   1. PC ini dipakai untuk eksperimen boot LapisID, hanya di SSD lab.
+   2. Selama eksperimen, SSD utama dicabut dari PC.
+   3. Bila perlu agar SSD lab tampil sebagai NVMe standar, mode penyimpanan
+      (storage) di BIOS boleh diubah, hanya saat SSD utama dicabut dan
+      backup SSD utama sudah terbukti bisa dikembalikan (restore), lalu
+      dikembalikan sesuai foto sebelum SSD utama dipasang lagi. Tidak boleh
+      initialize disk, membuat, atau menghapus array RAID.
+   4. Secure Boot hanya saya matikan sendiri saat sesi uji loader dengan
+      SSD lab saja, dengan catatan baru untuk setiap sesi.
+   Nama: ...
+
+
+LANGKAH 3 - Backup (#3.2), waktunya tergantung jumlah file
+
+1. Salin file yang ingin disimpan ke Google Drive, OneDrive, atau harddisk
+   eksternal.
+2. Uji restore: salin balik beberapa file dari backup ke folder lain di PC,
+   lalu buka untuk memastikan isinya utuh.
+3. Bila BitLocker aktif, simpan juga kunci recovery-nya di luar PC.
+
+
+LANGKAH 4 - Foto setelan BIOS (#3.3), sekitar 10 menit
+
+1. Buka Settings > Update & Security > Recovery. Di bagian "Advanced startup",
+   klik "Restart now".
+2. Pilih Troubleshoot > Advanced options > UEFI Firmware Settings > Restart.
+   PC masuk ke BIOS.
+3. Bila tampilan BIOS sederhana, cari "Advanced Mode" (sering lewat tombol F7).
+4. Foto setiap menu dengan HP, terutama bagian Boot, Secure Boot, dan
+   penyimpanan (Storage/NVMe/RAID). JANGAN ubah apa pun.
+5. Keluar tanpa menyimpan: pilih "Discard Changes and Exit" (atau
+   "Exit without saving"). Jangan tekan F10, dan jangan pilih menu yang
+   berisi kata Save, Load Defaults, Clear, atau Reset. Bila tidak sengaja
+   mengubah sesuatu, tetap pilih keluar tanpa menyimpan.
+6. Simpan foto di HP. Selama SSD utama dicabut, file di PC tidak bisa dibuka,
+   padahal foto ini dipakai untuk mengembalikan setelan.
+
+Bagian lain #3.3 (versi Windows, mode firmware, status Secure Boot dan VBS,
+serta vendor CPU) sudah dicatat agen di folder Documents\catatan-lab-lapisid.
+Catatan itu tidak masuk repo.
+
+
+SETELAH ITU
+
+Laporkan ke agen bahwa langkah 1 sampai 4 selesai. Agen akan memberi langkah
+lengkap memasang SSD lab dan menginstal Windows (#3.5 sampai #3.7). Simpan
+langkah itu di HP, karena selama SSD utama dicabut, sesi agen di PC ini tidak
+bisa dibuka.

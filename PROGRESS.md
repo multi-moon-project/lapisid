@@ -2,6 +2,22 @@
 
 > Log hasil aktual, entri terbaru di atas. Rencana dan status tugas berikutnya ada di [`CHECKPOINT.md`](CHECKPOINT.md): papan tugas, keputusan yang menunggu pemilik, dan laporan checkpoint terkini. Entri baru menyebut ID tugasnya di judul, misalnya `#3.2` ([aturan](CHECKPOINT.md#6-integrasi-dengan-progressmd)).
 
+## 2026-12-14 — #3.3, #3.4 Langkah pemilik di `instruksi-kamu-sekarang.txt`; USB installer dibuat, catatan lokal 3.3 dimulai
+
+- **3.4:** pemilik melaporkan USB installer Windows 10 sudah dibuat. Uji boot belum dilakukan, jadi 3.4 tetap `berjalan` sampai USB terbukti bisa boot di mesin lab.
+- **3.3:** agen mencatat bagian yang bisa dibaca dari Windows di SSD utama (read-only, tanpa hak administrator) ke catatan lokal di luar repo: versi Windows, mode firmware, status Secure Boot dan VBS, serta vendor CPU. Nilainya tidak ditulis di repo. Foto setelan BIOS (boot order, Secure Boot, mode penyimpanan) masih dikerjakan pemilik, jadi 3.3 `berjalan`.
+- **Instruksi pemilik:** file baru [instruksi-kamu-sekarang.txt](instruksi-kamu-sekarang.txt) memuat langkah singkat yang dikerjakan sebelum SSD lab dipasang:
+  - uji boot USB lewat Advanced startup, dengan entri berawalan "UEFI" (3.4);
+  - templat catatan persetujuan yang mengikuti panduan mode penyimpanan BIOS di CHECKPOINT §3 dan K3 tahap 1, termasuk larangan meng-*initialize* disk dan membuat atau menghapus array RAID (3.1);
+  - backup dengan uji restore (3.2);
+  - foto setelan BIOS lewat UEFI Firmware Settings, dengan peringatan agar tidak menekan F10 atau memilih Load Defaults (3.3).
+
+  File ini juga memperingatkan agar tidak mengklik "Reset this PC". Isinya sengaja tanpa detail perangkat atau setelan mesin lab; catatan persetujuan, foto BIOS, dan backup tetap di luar repo.
+- **Review:** satu reviewer independen menemukan 7 hal kecil, dan semuanya diterapkan: peringatan F10/Load Defaults dan "Reset this PC", entri boot "UEFI", uji restore yang sungguhan, catatan bahwa butir 2 templat adalah keputusan K2, bagian 3.3 yang dicatat agen, serta alasan dan larangan RAID di templat.
+- **Status lain:** SSD lab sudah ada tetapi belum dipasang (3.5). K2 belum diputuskan; templat persetujuan mengusulkan pelepasan fisik SSD utama.
+- **Tidak ada perubahan kode.** Tingkat bukti tetap L0/L1.
+- **Pemeriksaan:** unittest 75 OK, self-test PASS, validate PASS, gate PASS, 188 link relatif tanpa yang rusak, dan scan nilai host 0 kecocokan.
+
 ## 2026-12-14 — #H3, #H4 Perapihan repo: branch audit lama dihapus, rujukan `../01.md` diganti
 
 - **Keputusan pemilik (K6):** "ya hapus branch lama dan ganti rujukan 01.md lalu push".
