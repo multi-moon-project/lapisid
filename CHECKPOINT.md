@@ -18,7 +18,7 @@
 - **Sebelum SSD lab dipasang:** keputusan K2 di §4 (cara melepas disk utama) dan persiapan pemilik #3.1–#3.4. Catat setelan BIOS (#3.3) sebelum mengubah apa pun. K4 sudah diputuskan (Windows 10 22H2), jadi USB installer (#3.4) bisa dibuat sekarang, selagi disk utama masih terpasang.
 - **Bisa dikerjakan kapan saja:**
   - pre-flight host (#3.11);
-  - perapihan H1–H7.
+  - perapihan opsional H6 dan H7; H3 dan H4 menunggu keputusan pemilik (K6).
 - **Sudah diputuskan untuk #5** (#3.9, [docs/11](docs/11-uefi-toolchain-secure-boot.md)): Clang + `lld-link` dari LLVM 23.1.7, Secure Boot dua tahap (K3), header UEFI buatan sendiri (K7), dan UEFI shell ditunda setelah 3.4 selesai (3.13).
 - **Mesin lab:** PC Windows 10 Pro yang dipakai untuk audit read-only (tanpa data penting), ditambah satu SSD NVMe M.2 lab yang sudah dibeli (K1). PC ini tetap dipakai sebagai PC kerja, jadi disk OS utamanya diisolasi selama eksperimen boot/loader (3.6, K2). Detail perangkatnya hanya dicatat di catatan lokal, bukan di repo ([docs/09](docs/09-lab-readiness-checklist.md) §A).
 
@@ -143,11 +143,11 @@ Mediator baru boleh ditulis setelah gate #5 lulus. Urutan dan cakupannya diputus
 
 | ID | Tugas | Pelaksana | Status |
 |---|---|---|---|
-| H1 | Diagram [docs/00](docs/00-ikhtisar.md): tampilkan Hyper-V/VBS nested dan driver verifier ring 0 (dari [docs/02](docs/02-architecture.md) §Runtime stack sasaran) | agen | belum |
-| H2 | Samakan deskripsi keluaran `summary` di CLAUDE.md, AGENTS.md, README.md, dan README collector dengan README differential checker. Keluarannya tanpa nilai hardware, tetapi mencetak `case_id` acak per run, yang tidak boleh di-commit. | agen | belum |
+| H1 | Diagram [docs/00](docs/00-ikhtisar.md): tampilkan Hyper-V/VBS nested dan driver verifier ring 0 (dari [docs/02](docs/02-architecture.md) §Runtime stack sasaran) | agen | selesai (PROGRESS 2026-12-14, "#H1, #H2, #H5") |
+| H2 | Samakan deskripsi keluaran `summary` di CLAUDE.md, AGENTS.md, README.md, dan README collector dengan README differential checker. Keluarannya tanpa nilai hardware, tetapi mencetak `case_id` acak per run, yang tidak boleh di-commit. | agen | selesai (PROGRESS 2026-12-14, "#H1, #H2, #H5") |
 | H3 | Hapus branch `audit/windows-readonly-ps51`, yang isinya sudah tercakup di `main` | pemilik memutuskan | belum |
 | H4 | [PROJECT_BRIEF.md](PROJECT_BRIEF.md) merujuk `../01.md`, yang ada di luar repo | pemilik memutuskan | belum |
-| H5 | [docs/10](docs/10-windows-runtime-audit-2026-12-14.md) §5: judul baris "116 sampel negatif lama" berbeda dengan 117 file yang ada sekarang | agen | belum |
+| H5 | [docs/10](docs/10-windows-runtime-audit-2026-12-14.md) §5: judul baris "116 sampel negatif lama" berbeda dengan 117 file yang ada sekarang | agen | selesai (PROGRESS 2026-12-14, "#H1, #H2, #H5") |
 | H6 | *(Opsional)* Perhalus kalimat tentang putaran serangan kedua yang dihentikan pemeriksaan keamanan platform ([docs/10](docs/10-windows-runtime-audit-2026-12-14.md) §3.4, PROGRESS) | agen | belum |
 | H7 | *(Opsional)* Uji API Python 3.9 dengan interpreter 3.9. Sekarang baru grammar-nya yang diperiksa. | agen | belum |
 | H8 | Perbaikan kode C dari sapuan review #5.5/#5.9: SMBIOS Type 1 (UUID sentinel, handle cadangan, Wake-up Type, tidak menulis saat gagal), status `lapisid_checksum8`, prototipe dan `-Wmissing-prototypes`, pengaman cabang MSVC | agen | selesai (PROGRESS 2026-12-14, "#H8") |

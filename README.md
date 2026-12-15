@@ -78,7 +78,7 @@ python tools\lapisid_diff.py summary .\lab-output\baseline.json
 Output collector berisi informasi perangkat nyata:
 - **Jangan commit** output itu ke repository umum.
 - **Jangan membukanya** di asisten AI atau editor dengan fitur AI.
-- Simpan terpisah dengan akses terbatas. Yang boleh dibagikan hanya keluaran `summary`/`baseline`, karena keduanya tanpa nilai.
+- Simpan terpisah dengan akses terbatas. Yang boleh dibagikan hanya baris status collector serta keluaran `summary`/`baseline`, karena keduanya tanpa nilai observasi. `case_id` acak per run (dicetak `summary` dan `baseline`) dan digest file evidence (dari `baseline` dan baris status collector) jangan ditulis ke file repo atau di-commit.
 
 Log dan fixture projek hanya boleh berisi nilai sintetis.
 

@@ -2,7 +2,7 @@
 
 `tools/lapisid_diff.py` menangani enam perintah terpisah:
 
-1. `baseline FILE`: validasi struktur/source lalu digest SHA-256 atas JSON kanonis **seluruh envelope**. Digest ini berubah tiap run karena collector mengisi `case_id` dan `collected_at` baru; ia mengidentifikasi isi file ini, **bukan identitas host**, dan bukan keberhasilan coverage. Output juga mencantumkan jumlah per status, `collection_complete`, `elevated`, versi collector dan `evidence_kind`. Evidence `host-private` dengan `collection_complete` bukan `true` → **FAIL** (exit 1).
+1. `baseline FILE`: validasi struktur/source lalu digest SHA-256 atas JSON kanonis **seluruh envelope**. Digest ini berubah tiap run karena collector mengisi `case_id` dan `collected_at` baru; ia mengidentifikasi isi file ini, **bukan identitas host**, dan bukan keberhasilan coverage. Output juga mencantumkan `case_id`, jumlah per status, `collection_complete`, `elevated`, versi collector dan `evidence_kind`. Evidence `host-private` dengan `collection_complete` bukan `true` → **FAIL** (exit 1).
 2. `summary FILE`: mencetak metadata envelope (schema, case_id, platform, sensitivity, collection_complete, elevated, collector name/version/source_sha256_lf/powershell/edition/switches), `evidence_kind`, jumlah per status, lalu satu baris per observasi (status, path, group, source, note). **Tidak pernah mencetak nilai observasi** (unit test memakai sentinel bersarang dan base64). Aturan FAIL untuk `collection_complete` sama dengan `baseline`.
 3. `compare BASELINE ACTIVE PROFILE`: value harus terobservasi pada kedua file, active harus berbeda serta sesuai expected profile, functional fields immutable. Certificate policy diperiksa terpisah; status `unsupported`/`unavailable`/`error` dilaporkan sebagai "absence not proven", bukan sebagai leak. Missing/error/unsupported fail.
 4. `persistence BEFORE AFTER PROFILE`: selected active paths dibandingkan sama setelah reboot; bukan uji mediated atau fungsional. Menolak evidence yang sama dua kali: `case_id` harus berbeda dan `collected_at` AFTER harus **lebih lambat** (format `YYYY-MM-DDTHH:MM:SS[.1-7 digit]Z`).
@@ -46,6 +46,6 @@ python tools\lapisid_diff.py compare tests\fixtures\baseline.example.json tests\
 
 Perintah terakhir **harus FAIL** (exit 1) karena fixture sengaja memiliki leak NIC permanent. Tanpa `--allow-fixtures` perintah itu juga FAIL; validasi struktur (flag leak) berjalan sebelum klasifikasi kejujuran.
 
-Evidence host (`lab-output\...`) bersifat privat: pakai `summary` untuk melihat status tanpa nilai, dan jangan commit file maupun output yang memuat nilai.
+Evidence host (`lab-output\...`) bersifat privat: pakai `summary` untuk melihat status tanpa nilai, dan jangan commit file maupun output yang memuat nilai. `case_id` acak per run (dicetak `summary` dan `baseline`) dan digest file evidence (dari `baseline` dan baris status collector) juga jangan ditulis ke file repo atau di-commit.
 
 Hasil real hardware dan hasil sintetis sama-sama tidak menyetujui compatibility, EPT/NPT-isolation, atau boot persistence secara implisit. Catat test itu secara terpisah di `docs/06-test-plan.md`.

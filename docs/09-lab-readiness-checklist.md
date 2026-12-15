@@ -50,7 +50,7 @@ Semua langkah di bawah read-only dan tidak menyentuh boot chain.
 
 > **Privasi (wajib, juga untuk agen AI).**
 > - File evidence (`lab-output\…`) berisi serial, UUID, MAC, dan data TPM host nyata. Jangan membukanya di asisten AI atau editor dengan fitur AI (Read/cat/Get-Content/preview), jangan menempelkannya ke chat, dan jangan commit.
-> - Yang boleh dibagikan hanya baris status di akhir run collector serta keluaran `python tools\lapisid_diff.py summary <file>` dan `baseline <file>`. Keduanya tidak memuat nilai.
+> - Yang boleh dibagikan hanya baris status di akhir run collector serta keluaran `python tools\lapisid_diff.py summary <file>` dan `baseline <file>`. Keduanya tidak memuat nilai observasi. `case_id` acak per run (dicetak `summary` dan `baseline`) dan digest file evidence (dari `baseline` dan baris status collector) jangan ditulis ke file repo atau di-commit.
 
 0. **Pre-flight host.** Sekali per host; semuanya read-only.
    - **Kebijakan logging PowerShell.** Jika Module Logging, Script Block Logging, atau Transcription aktif, log Windows dapat ikut merekam isi run; putuskan dulu apakah itu dapat diterima. Perintah ini tidak mencetak apa pun bila tidak ada kebijakan:
@@ -114,8 +114,8 @@ Semua langkah di bawah read-only dan tidak menyentuh boot chain.
    python tools\lapisid_diff.py summary .\lab-output\baseline.json
    python tools\lapisid_diff.py baseline .\lab-output\baseline.json
    ```
-   - `summary` mencetak status, path, group, dan source per observasi, **tanpa nilai**.
-   - `baseline` memvalidasi struktur lalu mencetak sha256 atas JSON kanonis seluruh file. Digest ini mengidentifikasi **isi file** dan berubah tiap run karena `case_id` dan `collected_at`; ia **bukan** fingerprint host.
+   - `summary` mencetak metadata envelope (termasuk `case_id` acak per run) lalu status, path, group, source, dan note per observasi, **tanpa nilai observasi**.
+   - `baseline` memvalidasi struktur lalu mencetak `case_id` dan sha256 atas JSON kanonis seluruh file. Digest ini mengidentifikasi **isi file** dan berubah tiap run karena `case_id` dan `collected_at`; ia **bukan** fingerprint host.
    - Keduanya FAIL bila evidence host tidak lengkap (`collection_complete` bukan `true`).
 
 4. **Belum bisa dijalankan** (butuh loader/mediator aktif, tahap berikutnya): `compare` (baseline vs active) dan `persistence` (lintas reboot). Jangan laporkan hasil keduanya sampai ada mediasi nyata. Atas evidence mentah collector, keduanya memang FAIL closed karena lapisan binding path belum ada ([differential checker](../tools/differential_checker/README.md)).

@@ -51,6 +51,30 @@ flowchart LR
 
 ---
 
+## Susunan saat Windows berjalan
+
+Di Windows yang memakai **VBS** (keamanan berbasis virtualisasi), Windows sendiri sudah berjalan di atas Hyper-V. LapisID berada **di bawah** Hyper-V itu. Di dalam Windows ada satu driver pendamping kecil yang hanya **memeriksa**.
+
+```mermaid
+flowchart TB
+    DRV["Driver pendamping LapisID, ring 0<br/>hanya membaca dan memverifikasi"]
+    WK["Windows kernel, ring 0"]
+    HV["Hyper-V / VBS milik Windows<br/>tetap aktif, berjalan nested"]
+    VMM["LapisID, ring -1<br/>menjawab identitas di jalur yang dipetakan"]
+    HW["Hardware asli<br/>firmware, SSD, TPM, NIC"]
+    DRV -->|"berjalan di dalam"| WK
+    WK -->|"berjalan di atas"| HV
+    HV -->|"berjalan nested di atas"| VMM
+    VMM -->|"berjalan di atas"| HW
+    DRV -.->|"bila tidak cocok"| STOP(["Berhenti dan alarm tercatat<br/>tidak diperbaiki diam-diam"])
+```
+
+- **Hyper-V/VBS tetap hidup.** LapisID menjalankannya sebagai tamu *nested* (bersarang). Hyper-V tidak dimediasi, bukan sumber identitas, dan tidak menggantikan LapisID.
+- **Driver ring 0 hanya pemeriksa.** Ia membaca apa yang dilaporkan Windows (misalnya WMI dan registry), membandingkannya dengan nilai logis, lalu berhenti dan mencatat alarm bila tidak cocok. Ia **tidak** menulis ulang nilai, **tidak** memasang hook, dan bukan sumber identitas kedua.
+- **Status: desain saja.** Uji pertama di mesin lab direncanakan tanpa VBS. Itu hanya konfigurasi tahap pertama di instalasi lab, bukan cara untuk mendukung host ber-VBS (`CHECKPOINT.md` K4). Dukungan nested VBS adalah tahap terpisah (`CHECKPOINT.md` 5.7) sebelum ada klaim untuk host ber-VBS, dan driver pendamping belum ditulis. Rinciannya di [docs/02](02-architecture.md#runtime-stack-sasaran-ring-layering).
+
+---
+
 ## Apa yang terjadi pada tiap permintaan
 
 Hanya **jalur identitas yang sudah dipetakan & diaudit** yang diberi nilai logis. Sisanya lewat apa adanya atau ditahan.

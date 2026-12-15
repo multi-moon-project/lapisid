@@ -98,7 +98,7 @@ File output memuat data host nyata: serial, raw SMBIOS, hardware ID, MAC, metada
 
 - **Jangan commit.** `lab-output/` di-ignore Git, tetapi tanpa ACL. Jika repo berada di folder tersinkron atau bersama, simpan evidence di folder lokal privat di luar repo.
 - **Jangan membukanya** di asisten AI atau editor dengan fitur AI.
-- **Yang boleh dibagikan:** baris status di akhir run, serta keluaran `python tools\lapisid_diff.py summary` dan `baseline`.
+- **Yang boleh dibagikan:** baris status di akhir run, serta keluaran `python tools\lapisid_diff.py summary` dan `baseline`. Keduanya tanpa nilai observasi. `case_id` acak per run (dicetak `summary` dan `baseline`) dan digest file evidence (dari `baseline` dan baris status collector) jangan ditulis ke file repo atau di-commit.
 
 ## Bukti dan komparasi
 
@@ -107,6 +107,6 @@ python tools\lapisid_diff.py summary .\lab-output\baseline.json
 python tools\lapisid_diff.py baseline .\lab-output\baseline.json
 ```
 
-- `summary` mencetak status per path **tanpa nilai**.
-- `baseline` memvalidasi struktur lalu mencetak sha256 atas JSON kanonis seluruh file. Digest itu mengidentifikasi isi file dan berubah tiap run, jadi bukan fingerprint host.
+- `summary` mencetak metadata envelope (termasuk `case_id` acak per run) lalu satu baris per observasi (status, path, group, source, note), **tanpa nilai observasi**. Rinciannya di [README differential checker](../differential_checker/README.md).
+- `baseline` memvalidasi struktur lalu mencetak `case_id` dan sha256 atas JSON kanonis seluruh file. Digest itu mengidentifikasi isi file dan berubah tiap run, jadi bukan fingerprint host.
 - `compare` dan `persistence` **belum boleh dijalankan** sebelum ada mediasi nyata. Atas evidence mentah collector, keduanya memang FAIL closed karena path ter-indeks (`nic.active.0`, …) belum dipetakan ke `binding_id` profil. Lihat [differential checker](../differential_checker/README.md).

@@ -2,6 +2,14 @@
 
 > Log hasil aktual, entri terbaru di atas. Rencana dan status tugas berikutnya ada di [`CHECKPOINT.md`](CHECKPOINT.md): papan tugas, keputusan yang menunggu pemilik, dan laporan checkpoint terkini. Entri baru menyebut ID tugasnya di judul, misalnya `#3.2` ([aturan](CHECKPOINT.md#6-integrasi-dengan-progressmd)).
 
+## 2026-12-14 — #H1, #H2, #H5 Perapihan dokumen: diagram runtime, keluaran `summary`, hitungan korpus
+
+- **H1:** [docs/00](docs/00-ikhtisar.md) mendapat bagian baru "Susunan saat Windows berjalan" dengan diagram: hardware, lalu LapisID ring -1, Hyper-V/VBS nested, Windows kernel, dan driver pendamping ring 0 yang hanya memverifikasi. Isinya mengikuti [docs/02](docs/02-architecture.md) §Runtime stack sasaran, dan statusnya tetap desain.
+- **H2:** deskripsi keluaran `summary` disamakan dengan [README differential checker](tools/differential_checker/README.md) di CLAUDE.md, AGENTS.md, README.md, README collector, dan docs/09. Keluaran `summary` dan `baseline` tanpa nilai observasi, tetapi keduanya mencetak `case_id` acak per run, dan `baseline` serta baris status collector mencetak digest file evidence. Keduanya boleh dilaporkan, tetapi `case_id` dan digest itu tidak ditulis ke file repo atau di-commit. README differential checker mendapat kalimat yang sama, dan daftar keluaran `baseline` di README itu, docs/09, dan README collector kini menyebut `case_id`.
+- **H5:** baris korpus di [docs/10](docs/10-windows-runtime-audit-2026-12-14.md) §5 kini berjudul "Korpus negatif: 117 file"; hitungan awal 116 tetap dijelaskan di isinya.
+- **Tidak ada perubahan kode.** Tingkat bukti tetap L0/L1.
+- **Pemeriksaan:** unittest 75 OK, self-test PASS, validate PASS, gate PASS, 181 link relatif tanpa yang rusak, dan scan nilai host 0 kecocokan.
+
 ## 2026-12-14 — #3.9 selesai: pemilik menyetujui toolchain UEFI dan strategi Secure Boot
 
 - **Keputusan pemilik:** "setuju semua" untuk kelima butir [docs/11](docs/11-uefi-toolchain-secure-boot.md) §9:

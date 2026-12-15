@@ -36,7 +36,7 @@ Kerangka **riset/lab** untuk abstraksi identitas hardware pada Windows x64 lewat
 - **Evidence host tidak pernah masuk konteks AI.**
   - **Jangan** Read/cat/Get-Content/buka/preview `lab-output/*` atau output collector lain, baik di sesi agen maupun di editor dengan fitur AI.
   - Probe yang kamu tulis hanya boleh mencetak tipe, jumlah, panjang, kode status, atau boolean. **Jangan** mencetak nilai identitas host (serial, UUID, MAC, EK, hostname, PnP ID).
-  - Yang boleh dilaporkan: baris status di akhir run collector, serta keluaran `python tools\lapisid_diff.py summary <file>` dan `baseline <file>`. Keduanya tidak memuat nilai.
+  - Yang boleh dilaporkan: baris status di akhir run collector, serta keluaran `python tools\lapisid_diff.py summary <file>` dan `baseline <file>`. Keduanya tidak memuat nilai observasi (hardware). Namun `case_id` acak per run (dicetak `summary` dan `baseline`) dan digest file evidence (dari `baseline` dan baris status collector) jangan ditulis ke file repo atau di-commit.
 - **Fail-closed.** Hal yang tidak dikenal → unsupported/audit-required, bukan passthrough.
 - **Selalu update dokumentasi** bersama setiap perubahan kode/test: entri `PROGRESS.md` (bertanggal, terbaru di atas), file `docs/` terkait, indeks `README.md`, README tool yang tersentuh, serta status tugas di `CHECKPOINT.md` (ID tugas di judul entri PROGRESS; aturan di `CHECKPOINT.md` §6).
 
