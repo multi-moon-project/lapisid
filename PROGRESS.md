@@ -21,7 +21,14 @@
   - kembali ke PC kerja: setelan BIOS dikembalikan sesuai foto **selagi SSD lab masih terpasang**, baru SSD utama dipasang lagi. Dengan urutan ini Windows kerja tidak menyala dengan setelan yang salah, dan setelan hanya diubah saat SSD utama tidak terpasang (§3 CHECKPOINT);
   - kembali ke Windows lab untuk sesi berikutnya: SSD utama dicabut dulu, baru setelan BIOS diubah lagi;
   - bagian untuk agen di Windows lab: folder catatan lokal, cek tanpa nilai (BitLocker oleh pemilik, dan harus mati di SSD lab), pre-flight 3.11, gate, lalu collector dan `summary` oleh pemilik.
-- **Review:** satu reviewer independen menemukan 13 hal, dan semuanya diterapkan. Yang terpenting: urutan kembali ke PC kerja, jalan kembali ke Windows lab, larangan "Load driver" saat daftar disk kosong, nama setelan RAID yang generik di file publik, dan K2 yang sempat ditulis sebagai simpulan sampai pemilik menegaskannya di chat.
+- **Review:** satu reviewer independen menemukan 13 hal, dan semuanya diterapkan. Yang terpenting: urutan kembali ke PC kerja, jalan kembali ke Windows lab, larangan "Load driver" saat daftar disk kosong, nama setelan RAID yang generik di file publik, dan K2 yang sempat ditulis sebagai simpulan sampai pemilik menegaskannya di chat. Reviewer kedua memastikan ke-13 perbaikan itu benar, tanpa temuan keselamatan, dan menemukan 5 hal lagi yang juga sudah diterapkan:
+  - baris K2 di CHECKPOINT kini mengutip templat catatan persetujuan, bukan catatan pemilik yang tidak dibuka agen;
+  - Langkah 2 merujuk butir 3 catatan persetujuan (izin mengubah mode penyimpanan BIOS) dan berhenti bila butir itu tidak ada;
+  - jalan kembali ke PC kerja dimulai dengan shut down Windows lab;
+  - langkah bila daftar disk kosong kini lengkap: matikan PC, periksa setelan, pasang ulang SSD lab, atau kembali ke PC kerja;
+  - pre-flight 3.11 dijalankan agen secara read-only, sedangkan keputusannya tetap di tangan pemilik.
+
+  Agen juga menambahkan pilihan "Set up for personal use" di layar penyiapan Windows.
 - **Tidak ada perubahan kode.** Tingkat bukti tetap L0/L1.
 - **Pemeriksaan:** unittest 75 OK, self-test PASS, validate PASS, gate PASS, 191 link relatif tanpa yang rusak, 14 rujukan `selesai` di CHECKPOINT cocok dengan judul PROGRESS, dan scan nilai host 0 kecocokan.
 

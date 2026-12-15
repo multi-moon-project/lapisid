@@ -38,6 +38,11 @@ Langkah ini menjalankan butir 2 catatan persetujuan Anda (SSD utama dicabut).
 
 LANGKAH 2 - Setelan BIOS (#3.5)
 
+Langkah ini menjalankan butir 3 catatan persetujuan Anda (mode penyimpanan
+BIOS boleh diubah selama SSD utama dicabut). Bila butir itu tidak ada di
+catatan Anda, jangan ubah apa pun: pasang kembali SSD utama seperti
+Langkah 1, lalu tanyakan agen.
+
 1. Nyalakan PC sambil menekan tombol Del berulang kali (di sebagian PC: F2).
 2. Lihat foto BIOS. Bila ada setelan RAID untuk NVMe atau penyimpanan yang
    menyala (namanya mengandung kata RAID, RST, atau VMD), ubah menjadi
@@ -69,19 +74,22 @@ LANGKAH 3 - Pasang Windows 10 di SSD lab (#3.7)
 5. Pilih "Custom: Install Windows only (advanced)".
 6. Daftar disk HARUS berisi satu disk saja: SSD lab yang masih kosong
    ("Unallocated Space").
-   - Bila ada lebih dari satu disk atau ada partisi lain: BERHENTI, matikan
-     PC, dan periksa lagi Langkah 1.
+   - Bila ada lebih dari satu disk atau ada partisi lain: BERHENTI, tahan
+     tombol power sampai PC mati, lalu periksa lagi Langkah 1.
    - Bila daftar kosong ("We couldn't find any drives"): BERHENTI. Jangan
-     klik "Load driver". Matikan PC, periksa Langkah 2 butir 2, dan pasang
-     ulang SSD lab.
+     klik "Load driver". Tahan tombol power sampai PC mati, lalu periksa
+     lagi Langkah 2 butir 2 (setelan harus Disabled atau AHCI). Bila
+     setelan sudah benar, pasang ulang SSD lab seperti Langkah 1 butir 2-5.
+     Bila tetap tidak terlihat, ikuti KEMBALI KE PC KERJA.
 7. Pilih "Unallocated Space" > Next. Saat PC restart pertama kali, cabut
    flashdisk.
 8. Di layar jaringan, pilih "I don't have internet" > "Continue with
-   limited setup". Beri nama akun, misalnya "lab", lalu isi kata sandi dan
-   tiga pertanyaan keamanan. Catat kata sandinya di HP. Bila tetap diminta
-   akun Microsoft, pilih "Offline account" > "Limited experience". Akun
-   lokal membantu agar enkripsi disk tidak menyala otomatis; enkripsi
-   harus mati di SSD lab.
+   limited setup". Bila ditanya "How would you like to set up?", pilih
+   "Set up for personal use". Bila tetap diminta akun Microsoft, pilih
+   "Offline account" > "Limited experience". Beri nama akun, misalnya
+   "lab", lalu isi kata sandi dan tiga pertanyaan keamanan. Catat kata
+   sandinya di HP. Akun lokal membantu agar enkripsi disk tidak menyala
+   otomatis; enkripsi harus mati di SSD lab.
 9. Matikan semua pilihan privasi, lalu tunggu sampai desktop muncul.
 
 
@@ -103,7 +111,9 @@ LANGKAH 4 - Siapkan Windows lab (#3.7)
 
 KEMBALI KE PC KERJA (kapan pun diperlukan)
 
-Setelan BIOS dikembalikan dulu, selagi SSD lab masih terpasang.
+Setelan BIOS dikembalikan dulu, selagi SSD lab masih terpasang. Bila
+Windows lab sedang menyala, shut down dulu (tahan Shift, seperti Langkah 1
+butir 1).
 1. Nyalakan PC sambil menekan Del berulang kali (di sebagian PC: F2).
    Kembalikan setelan yang Anda ubah di Langkah 2 persis sesuai foto BIOS
    awal. Pilih "Save Changes and Exit".
@@ -145,9 +155,11 @@ Ikuti CLAUDE.md; konteks terbaru ada di PROGRESS.md dan CHECKPOINT.md.
    BitLocker) dijalankan pemilik; laporkan status saja. Bila BitLocker
    atau device encryption menyala, minta pemilik mematikannya dulu
    (docs/11 bagian 7.5). Simpan hasilnya di folder catatan lokal tadi.
-3. Kerjakan pre-flight host (docs/09 bagian D langkah 0, tugas 3.11), lalu
-   jalankan gate read-only. Minta pemilik menjalankan collector sebagai
-   Administrator ke lab-output\ lalu summary; laporkan status saja.
+3. Jalankan pengecekan read-only pre-flight host (docs/09 bagian D
+   langkah 0), lalu minta keputusan pemilik dan catat di catatan lokal
+   (tugas 3.11). Jalankan gate read-only. Minta pemilik menjalankan
+   collector sebagai Administrator ke lab-output\ lalu summary; laporkan
+   status saja.
 4. Perbarui CHECKPOINT.md (3.5, 3.6, 3.7) dan PROGRESS.md. Push hanya bila
    pemilik meminta. Berikutnya: 3.12 (image Windows lab) dan 3.8 (latihan
    recovery).
