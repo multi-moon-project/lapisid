@@ -1,0 +1,212 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lapisid.invalid/schemas/identity-profile.schema.json",
+  "title": "LapisID synthetic laboratory identity profile",
+  "description": "Schema untuk profil laboratorium dan fixture sintetis. Deployment production memerlukan authenticated, device-bound envelope di profile_store; file JSON bukan tempat menyimpan private key.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "profile_id", "mode", "physical_identity_fallback",
+    "sensitivity", "tpm", "smbios", "cpu", "storage", "usb", "network", "gpu",
+    "expected_views"
+  ],
+  "properties": {
+    "schema_version": { "const": 2 },
+    "profile_id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{2,63}$" },
+    "mode": { "const": "stable" },
+    "physical_identity_fallback": { "const": false },
+    "sensitivity": { "const": "synthetic-public" },
+    "tpm": {
+      "type": "object", "additionalProperties": false,
+      "required": ["identity_profile", "rsa_ek_public_pem", "certificate_policy", "vendor_identity", "unaudited_command_policy"],
+      "properties": {
+        "identity_profile": { "$ref": "#/$defs/profileId" },
+        "rsa_ek_public_pem": { "type": "string", "description": "Public EK RSA-2048 untuk fixture lab; tidak pernah berisi private key atau sertifikat OEM." },
+        "certificate_policy": { "enum": ["absent", "internal-lab"] },
+        "certificate_issuer": { "$ref": "#/$defs/syntheticText" },
+        "vendor_identity": {
+          "type": "object", "additionalProperties": false,
+          "required": ["manufacturer", "vendor_string", "firmware_version"],
+          "properties": {
+            "manufacturer": { "$ref": "#/$defs/syntheticText" },
+            "vendor_string": { "$ref": "#/$defs/syntheticText" },
+            "firmware_version": { "$ref": "#/$defs/syntheticText" }
+          }
+        },
+        "unaudited_command_policy": { "const": "fail-closed" }
+      }
+    },
+    "smbios": {
+      "type": "object", "additionalProperties": false,
+      "required": ["identity_profile", "uuid", "bios", "system", "baseboard", "chassis", "processor", "audit_oem_strings"],
+      "properties": {
+        "identity_profile": { "$ref": "#/$defs/profileId" },
+        "uuid": { "$ref": "#/$defs/uuid" },
+        "bios": { "$ref": "#/$defs/firmwareStrings" },
+        "system": { "$ref": "#/$defs/systemStrings" },
+        "baseboard": { "$ref": "#/$defs/baseboardStrings" },
+        "chassis": { "$ref": "#/$defs/chassisStrings" },
+        "processor": {
+          "type": "object", "additionalProperties": false,
+          "required": ["manufacturer", "version"],
+          "properties": {
+            "manufacturer": { "$ref": "#/$defs/syntheticText" },
+            "version": { "$ref": "#/$defs/syntheticText" }
+          }
+        },
+        "audit_oem_strings": { "const": true }
+      }
+    },
+    "cpu": {
+      "type": "object", "additionalProperties": false,
+      "required": ["identity_profile", "brand_string", "psn", "ppn", "pat", "functional_policy"],
+      "properties": {
+        "identity_profile": { "$ref": "#/$defs/profileId" },
+        "brand_string": { "type": "string", "minLength": 1, "maxLength": 48, "pattern": "^LAPISID[ -~]*$" },
+        "psn": { "const": "not_available" },
+        "ppn": { "const": "not_available" },
+        "pat": { "const": "not_available" },
+        "functional_policy": { "const": "read-through" }
+      }
+    },
+    "storage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["identity_profile", "enabled", "controller_selector", "controller_revision", "coverage_document", "unaudited_command_policy", "devices"],
+      "properties": {
+        "identity_profile": { "$ref": "#/$defs/profileId" },
+        "enabled": { "const": true },
+        "controller_selector": { "type": "string", "pattern": "^(lab-unselected|[a-z][a-z0-9-]{2,63})$" },
+        "controller_revision": { "const": "unverified" },
+        "coverage_document": { "const": "docs/05-storage-command-coverage.md" },
+        "unaudited_command_policy": { "const": "fail-closed" },
+        "devices": {
+          "type": "array", "minItems": 1, "maxItems": 64,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["binding_id", "role", "model", "serial", "namespace_id"],
+            "properties": {
+              "binding_id": { "type": "string", "pattern": "^lab-[a-z0-9-]{2,48}$" },
+              "role": { "enum": ["nvme-controller", "sata-device", "scsi-device", "usb-bridge", "raid-array", "raid-member"] },
+              "model": { "$ref": "#/$defs/syntheticText" },
+              "serial": { "$ref": "#/$defs/syntheticText" },
+              "namespace_id": { "type": ["string", "null"], "pattern": "^LAB-NS-[A-F0-9-]{4,64}$" }
+            }
+          }
+        }
+      }
+    },
+    "usb": {
+      "type": "object", "additionalProperties": false,
+      "required": ["identity_profile", "unaudited_descriptor_policy", "devices"],
+      "properties": {
+        "identity_profile": { "$ref": "#/$defs/profileId" },
+        "unaudited_descriptor_policy": { "const": "fail-closed" },
+        "devices": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["binding_id", "class", "serial"],
+            "properties": {
+              "binding_id": { "type": "string", "pattern": "^lab-[a-z0-9-]{2,48}$" },
+              "class": { "enum": ["hid", "input", "mass-storage", "other-lab"] },
+              "serial": { "$ref": "#/$defs/syntheticText" }
+            }
+          }
+        }
+      }
+    },
+    "network": {
+      "type": "object", "additionalProperties": false,
+      "required": ["identity_profile", "adapters", "unaudited_read_policy"],
+      "properties": {
+        "identity_profile": { "$ref": "#/$defs/profileId" },
+        "adapters": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["binding_id", "logical_mac"],
+            "properties": {
+              "binding_id": { "type": "string", "pattern": "^lab-[a-z0-9-]{2,48}$" },
+              "logical_mac": { "$ref": "#/$defs/mac" }
+            }
+          }
+        },
+        "unaudited_read_policy": { "const": "fail-closed" }
+      }
+    },
+    "gpu": {
+      "type": "object", "additionalProperties": false,
+      "required": ["identity_profile", "policy", "display_name"],
+      "properties": {
+        "identity_profile": { "$ref": "#/$defs/profileId" },
+        "policy": { "const": "compatibility-baseline" },
+        "display_name": { "type": "string", "pattern": "^LAPISID[ -~]*$", "maxLength": 96 }
+      }
+    },
+    "expected_views": {
+      "description": "Nilai expected synthetic untuk negative tests, tidak diberikan kepada collector produksi.",
+      "type": "object", "additionalProperties": false,
+      "required": ["smbios.system.serial", "smbios.uuid", "storage.serial", "network.mac", "tpm.ek.rsa_sha256"],
+      "properties": {
+        "smbios.system.serial": { "$ref": "#/$defs/syntheticText" },
+        "smbios.uuid": { "$ref": "#/$defs/uuid" },
+        "storage.serial": { "$ref": "#/$defs/syntheticText" },
+        "network.mac": { "$ref": "#/$defs/mac" },
+        "tpm.ek.rsa_sha256": { "$ref": "#/$defs/sha256" }
+      },
+      "patternProperties": {
+        "^smbios\\.(system|baseboard|chassis)\\.serial$": { "$ref": "#/$defs/syntheticText" },
+        "^(storage|usb)\\.lab-[a-z0-9-]+\\.serial$": { "$ref": "#/$defs/syntheticText" }
+      }
+    }
+  },
+  "$defs": {
+    "profileId": { "type": "string", "pattern": "^[a-z][a-z0-9-]{2,63}$" },
+    "syntheticText": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._/-]*$" },
+    "uuid": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$" },
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "mac": { "type": "string", "pattern": "^[0-9a-f]{2}(:[0-9a-f]{2}){5}$" },
+    "firmwareStrings": {
+      "type": "object", "additionalProperties": false,
+      "required": ["vendor", "version", "release_date"],
+      "properties": {
+        "vendor": { "$ref": "#/$defs/syntheticText" },
+        "version": { "$ref": "#/$defs/syntheticText" },
+        "release_date": { "$ref": "#/$defs/syntheticText" }
+      }
+    },
+    "systemStrings": {
+      "type": "object", "additionalProperties": false,
+      "required": ["manufacturer", "product_name", "version", "serial", "sku", "family"],
+      "properties": {
+        "manufacturer": { "$ref": "#/$defs/syntheticText" },
+        "product_name": { "$ref": "#/$defs/syntheticText" },
+        "version": { "$ref": "#/$defs/syntheticText" },
+        "serial": { "$ref": "#/$defs/syntheticText" },
+        "sku": { "$ref": "#/$defs/syntheticText" },
+        "family": { "$ref": "#/$defs/syntheticText" }
+      }
+    },
+    "baseboardStrings": {
+      "type": "object", "additionalProperties": false,
+      "required": ["manufacturer", "product", "version", "serial", "asset_tag"],
+      "properties": {
+        "manufacturer": { "$ref": "#/$defs/syntheticText" },
+        "product": { "$ref": "#/$defs/syntheticText" },
+        "version": { "$ref": "#/$defs/syntheticText" },
+        "serial": { "$ref": "#/$defs/syntheticText" },
+        "asset_tag": { "$ref": "#/$defs/syntheticText" }
+      }
+    },
+    "chassisStrings": {
+      "type": "object", "additionalProperties": false,
+      "required": ["manufacturer", "version", "serial", "asset_tag"],
+      "properties": {
+        "manufacturer": { "$ref": "#/$defs/syntheticText" },
+        "version": { "$ref": "#/$defs/syntheticText" },
+        "serial": { "$ref": "#/$defs/syntheticText" },
+        "asset_tag": { "$ref": "#/$defs/syntheticText" }
+      }
+    }
+  }
+}

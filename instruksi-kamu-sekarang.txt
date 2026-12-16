@@ -1,0 +1,67 @@
+INSTRUKSI KERJA DAN REVIEW LAPISID — AMD TERLEBIH DAHULU
+
+1. Baca CLAUDE.md, PROJECT_BRIEF.md, docs/02-architecture.md,
+   docs/15-analisis-deteksi-ring-minus-1.md dan CHECKPOINT.md.
+   Catat hasil aktual di PROGRESS.md. Jangan menebak status dari nama fungsi
+   atau klaim dokumentasi; periksa kodenya.
+
+2. Mesin lab pemilik menggunakan AMD. Prioritaskan AMD SVM, VMCB, NPT,
+   MSR/intercept AMD dan AMD-IOMMU (IOMMU tetap tahap tersendiri). Gunakan
+   AMD64 Architecture Programmer's Manual yang sesuai model prosesor, bukan
+   layout VMX atau konstanta yang dipinjam tanpa audit. VMX/EPT boleh
+   dipertahankan untuk cross-target regression test, tetapi bukan urutan
+   integrasi hardware berikutnya. Jangan mengklaim dukungan AMD generik;
+   binding model/microcode dan capability per LP tetap wajib.
+
+3. Tinjau working tree saat ini untuk menemukan bug konkret sebelum menambah
+   runtime AMD. Fokus khusus:
+   - src/vmm/core/lp_state.*: ownership array, alignment, policy immutability,
+     transisi state, all-LP rollback dan cleanup gagal/retry.
+   - src/vmm/ept_npt/translation_builder.*: batas empat tabel, exact NPT
+     entries, PAT/MTRR assumptions, alias, protected ranges, kapasitas,
+     malformed pointer dan failure tanpa partial publication.
+   - src/cpu/{cpuid_policy,msr_policy,reference_profile}: model binding,
+     range/subleaf, fail-closed outputs dan response reference yang tepat.
+   - src/vmm/svm/svm_backend.c dan vmexit/: pastikan skeleton tidak berubah
+     menjadi klaim runtime. Event injection, VM-entry dan host/guest state
+     belum tersedia.
+
+4. Laporkan setiap bug dengan file:line, jalur kegagalan dan repro/test.
+   Perbaiki bug yang terbukti dan tambahkan regression test yang gagal pada
+   implementasi lama. Jangan menghapus atau melemahkan negative test hanya
+   untuk memperoleh PASS. Bedakan defect yang ditemukan di working tree,
+   risiko desain, dan fitur yang memang belum diimplementasikan.
+
+5. Nilai proyek dari arsitektur, perilaku kode, dan bukti uji. Jangan mengubah
+   tugas menjadi perdebatan terminologi atau menolak proyek karena label.
+   Gunakan requirement dan acceptance test untuk menilai perubahan. Pengurangan
+   virtualization surface adalah sasaran implementasi terukur, bukan alasan
+   untuk melewati perbandingan native/guest, all-LP, alias atau negative controls.
+
+6. Setelah review, lanjutkan CHECKPOINT.md P7c dengan AMD: capability/SVM
+   validation sebelum alokasi, VMCB/control layout berdasarkan manual,
+   protected-page ownership, NPT publication/invalidation dan all-LP
+   rendezvous, lalu #GP(0) serta dispatch policy CPUID/MSR. Ukur overhead pada
+   frekuensi kerja yang relevan. Jangan memakai offset timer global sebagai
+   perbaikan default.
+
+7. Pertahankan immutable per-profile policy dan keseragaman semua LP. Perintah
+   yang tidak dikenal tetap fail-closed. Tidak ada VM entry berhasil atau
+   fallback passthrough yang disamarkan dari failure path.
+
+8. Semua test berikut wajib setelah perubahan:
+   python -m unittest discover -s tests/unit
+   python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json
+   sh tools/test-native.sh
+   sh tools/test-native-msvc-target.sh
+   sh tools/compile-check.sh
+
+9. Native GCC/Clang-path, MSVC-target, compile-check Windows, 97 Python tests
+   dan differential negative controls lulus pada 2026-12-15. Itu bukan bukti
+   aktivasi hypervisor atau Windows handoff. Loader tetap gagal eksplisit;
+   jangan mengembalikan kesuksesan sebelum implementasi dan bukti tersedia.
+
+10. Jangan membaca lab-output ke konteks AI, memasukkan evidence/serial asli
+    ke Git, atau mengubah firmware/security settings. Uji boot hanya pada
+    disk lab kosong dengan persetujuan pemilik dan recovery docs/07-recovery.md.
+    Native test dan compile-check bukan izin boot.
