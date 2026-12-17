@@ -30,6 +30,7 @@ trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
     "$ROOT/src/cpu/msr_policy/msr_policy.c" \
     "$ROOT/src/cpu/reference_profile/reference_profile.c" \
     "$ROOT/src/firmware/smbios/smbios_table_builder.c" \
+    "$ROOT/src/firmware/acpi/madt.c" \
     "$ROOT/src/boot/uefi_loader/uefi_loader.c" \
     -o "$BUILD_DIR/test_native"
 "$BUILD_DIR/test_native"

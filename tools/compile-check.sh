@@ -25,4 +25,5 @@ CC=${CC:-clang}
     "$ROOT/src/cpu/reference_profile/reference_profile.c" \
     "$ROOT/src/tpm/identity_mediator/tpm_command_policy.c" \
     "$ROOT/src/devices/storage/nvme/request_gate.c" \
-    "$ROOT/src/firmware/smbios/smbios_table_builder.c"
+    "$ROOT/src/firmware/smbios/smbios_table_builder.c" \
+    "$ROOT/src/firmware/acpi/madt.c"

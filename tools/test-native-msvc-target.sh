@@ -38,6 +38,7 @@ for src in \
     cpu/msr_policy/msr_policy.c \
     cpu/reference_profile/reference_profile.c \
     firmware/smbios/smbios_table_builder.c \
+    firmware/acpi/madt.c \
     boot/uefi_loader/uefi_loader.c
 do
     "$CC" --target=x86_64-pc-windows-msvc -ffreestanding -fno-autolink \

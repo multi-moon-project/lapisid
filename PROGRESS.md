@@ -804,3 +804,59 @@ Setelah penyalinan ke live: 7 file live lama dicadangkan ke `lapisid-work/live_b
 | `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+## GATE4-01 (a) — parser MADT berbatas, host-side (2026-12-17)
+
+Pencocokan LP firmware (`e75c92d`) menerima struktur prosesor MADT yang sudah disalin, tetapi belum ada kode yang membacanya dari tabel. Potongan ini menambahkan parser murni atas byte MADT. Parser menolak tabel cacat, tipe yang tidak dimodelkan dan Multiprocessor Wakeup sebelum ada struktur yang diteruskan ke pencocokan. Platform layer yang menemukan tabel di firmware belum ada.
+
+### Pemeriksaan sebelum perubahan
+
+- Kode yang dibaca: `firmware_lp_match.{h,c}` (record `lapisid_madt_processor`, konstanta Flags dan `LAPISID_MADT_PROCESSOR_MAX` yang dipakai pencocokan), fixture `fw_*` di `tests/unit/test_native.c`, dan ketiga script build.
+- **Sumber.** Sama dengan pencocokan: EDK2 `Acpi65.h` @ `ac8655e8` dan ACPICA `actbl.h`/`actbl1.h`/`actbl2.h` @ `a918446f`, karena uefi.org menolak unduhan otomatis (`docs/18` §11.1).
+- Tidak ada defect di kode lama yang dibaca. Record MADT dipindah ke `madt.h` agar parser tidak bergantung pada modul SVM. `firmware_lp_match.h` meng-include `madt.h`, dan nilai konstantanya tidak berubah.
+
+### Yang diimplementasikan
+
+- **`lapisid_madt_parse`** (`src/firmware/acpi/madt.{h,c}`). Urutan dan status ada di `docs/18` §11.3. Secara ringkas:
+  - Header: bytes tersedia, signature "APIC", Length dan checksum.
+  - Struktur: panjang minimum dan batas tabel, Multiprocessor Wakeup (`UNSUPPORTED`), tipe yang tidak dimodelkan (`AUDIT_REQUIRED`), panjang tepat per tipe, byte reserved tipe 05h/09h, override kedua, dan capacity.
+  - Hasil `OK` menyalin struktur tipe 0 dan 9 dalam urutan tabel, beserta alamat local APIC. Kegagalan tidak menulis output. `report` yang tumpang tindih dengan input atau output ditolak tanpa tulisan.
+- **Build.** Ketiga script (`test-native.sh`, `test-native-msvc-target.sh`, `compile-check.sh`) mengompilasi `madt.c`.
+- **Dokumentasi.** `docs/18` (judul, status, §7, status §10, §10.4, §10.5, dan §11 baru), `docs/02` §2, serta `CHECKPOINT.md`.
+
+### Bukti
+
+- **Test.** `test_madt_parse_table` dan `test_madt_parse_structures`, dengan helper `madt_overlaps`. Jumlah `REQUIRE` naik dari 2106 ke 2249, dan fungsi test dari 48 ke 50. Tabel dibangun byte per byte dengan offset, panjang dan nomor tipe literal. Cakupannya ada di `docs/18` §11.6, termasuk tabel berbentuk desktop yang di-parse lalu diberikan ke pencocokan LP firmware (`OK`, `MADT_MISSING`, `MADT_ONLINE_CAPABLE`).
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_madt.py`, di luar repo. Ada 96 mutan pada `madt.c`. Sebanyak 95 mati, dengan verdict identik di Clang 16.0.6 dan GCC 13.2.0. P25 diprediksi ekuivalen sebelum run dan memang bertahan. Mutan itu menghapus penjaga yang mencegah pembacaan byte `table[Length]` saat tinggal satu byte. Hasilnya tetap `STRUCTURE_LENGTH` untuk setiap nilai byte itu, sehingga yang berbeda hanya pembacaan di luar batas.
+- **Kompilasi.** `madt.c` juga bersih dengan `-Wsign-conversion -Wsign-compare` di GCC, di luar flag gate.
+
+### Risiko dan belum diimplementasikan
+
+- **Platform layer belum ada.** Belum ada jalur RSDP → XSDT → MADT, checksum RSDP dan XSDT, maupun salinan tabel ke memori milik LapisID.
+- **MADT lab belum dibaca.** Tipe yang tidak dimodelkan atau struktur yang lebih panjang dari revisinya ditolak sampai diaudit.
+- **Review komit `e75c92d` belum ditindaklanjuti.** Review adversarial atas pencocokan LP firmware selesai: dari 22 temuan, 21 terkonfirmasi dan 1 dibantah (TD12). Menurut severity verifikator, empat sedang (S1, TD1, TD2, TD3), empat belas rendah dan tiga info. Tidak ada yang kritis atau tinggi. S1 adalah perubahan kode: status setiap entri MP perlu diperiksa sebelum jumlahnya. Perbaikannya potongan berikutnya.
+- **Berikutnya.** Tindak lanjut review `e75c92d`, lalu GATE4-01 (b) profil v2. Region dari memory map UEFI dan MTRR, keputusan IOIO_PROT (`docs/18` §8.8) dan IOMMU/DMA tetap menunggu.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, setelah perubahan source, test dan dokumen, sebelum penyalinan ke live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Setelah penyalinan ke live: 9 file live lama dicadangkan ke `lapisid-work/live_backup_22` beserta SHA-256-nya (dua file baru di `src/firmware/acpi/` belum ada di live). Lalu `diff -rq` menunjukkan live identik byte dengan staging (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`). Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`. Ketiga run native mencetak baris PASS yang menyebut parser MADT.
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |

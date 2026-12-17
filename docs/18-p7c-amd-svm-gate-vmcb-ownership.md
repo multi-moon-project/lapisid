@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B dan pencocokan daftar LP firmware
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware dan parser MADT
 
-Status 2026-12-16, ditambah §9 dan §10 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9, §10 dan §11 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -189,7 +189,7 @@ Rekomendasi untuk milestone lab pertama: **B**. Pilihan ini tidak menambah inter
 - Pemeriksaan lebar mengandalkan SYSCFG yang tidak berubah setelah gate. Bila tulisan guest ke SYSCFG tidak di-intercept, guest dapat menyalakan SME atau SME-MK. Akibatnya alamat yang sudah diterima dapat menjadi alias lewat C-bit (bila C-bit berada di bawah lebar fisik) atau lewat field EncrKeyID. MSRPM yang dibangun meng-intercept setiap RDMSR/WRMSR begitu launch memakainya, dan tulis ke SYSCFG termasuk lantai (§8.4). Model lab tidak terdampak: C-bit 51 berada di atas lebar fisik 48, dan Fn8000_0023_EAX bernilai 0 (MemHmk 0, SME-MK tidak didukung; diukur user-mode di PC pemilik, 2026-12-16).
 - Pemeriksaan lebar menolak setiap leaf NPT dengan C-bit 1, sehingga memori guest belum dapat dipetakan terenkripsi dengan host key. Desain B (§9) mempertahankan aturan ini: setiap region harus berakhir di bawah lebar efektif, sehingga tidak ada leaf dengan C-bit 1. Bila guest kelak memerlukan memori terenkripsi host key, itu perubahan desain tersendiri.
 - Ikatan builder–ledger mengandaikan alamat virtual dan fisik setiap tabel menunjuk halaman yang sama, dan harus diperiksa ulang tepat sebelum publikasi (§4). Keduanya kewajiban pemanggil. Scrubbing halaman saat klaim dan release juga tugas pemanggil dan belum ada.
-- Topologi (GATE4-01): ApicIdSize dan jumlah package tidak terikat ke profil. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware, tetap lolos. CPUID saja tidak dapat menutupnya. Pilihannya: (a) platform layer mencocokkan capture dengan enumerasi LP firmware (MP services/MADT) dan menolak selisih, dan/atau (b) format profil v2 mengikat Fn8000_0008_ECX dan jumlah LP ke model lab. Pilihan (b) mengubah format bundle bertanda tangan (`docs/16`). **Keputusan pemilik (2026-12-16):** keduanya, dimulai dari (a), yaitu pencocokan dengan daftar LP firmware, lalu (b) profil v2. **Pilihan (a), host-side (2026-12-17, §10):** `lapisid_svm_firmware_lp_match` menolak kedua kasus itu bila daftar MP services dan MADT dari firmware menyebut LP yang tidak di-capture. Platform layer yang menyalin daftar itu dan parser MADT belum ada, dan ApicIdSize baru terikat ke model lewat (b).
+- Topologi (GATE4-01): ApicIdSize dan jumlah package tidak terikat ke profil. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware, tetap lolos. CPUID saja tidak dapat menutupnya. Pilihannya: (a) platform layer mencocokkan capture dengan enumerasi LP firmware (MP services/MADT) dan menolak selisih, dan/atau (b) format profil v2 mengikat Fn8000_0008_ECX dan jumlah LP ke model lab. Pilihan (b) mengubah format bundle bertanda tangan (`docs/16`). **Keputusan pemilik (2026-12-16):** keduanya, dimulai dari (a), yaitu pencocokan dengan daftar LP firmware, lalu (b) profil v2. **Pilihan (a), host-side (2026-12-17, §10):** `lapisid_svm_firmware_lp_match` menolak kedua kasus itu bila daftar MP services dan MADT dari firmware menyebut LP yang tidak di-capture. Platform layer yang menyalin daftar itu belum ada (parser MADT host-side ada sejak 2026-12-17, §11), dan ApicIdSize baru terikat ke model lewat (b).
 - Record ledger yang ditulis ulang tetap well-formed tidak terdeteksi (§4). Record harus berada di range terlindungi sebagai `HYPERVISOR_IMAGE`.
 - Belum ada intercept #AC/#DB. Tanpanya, guest dapat memicu loop exception mikrokode (kelas CVE-2015-5307/8104). Ini harus dirancang bersama encoder injeksi `#GP(0)`.
 - Struktur host di luar range ledger tidak terlindungi. Pemeriksaan bahwa semua halaman LapisID ada di range dan diklaim adalah tugas loader dan belum ada.
@@ -643,7 +643,7 @@ Setiap kegagalan dengan grup tidak NULL dicatat ke grup terhadap LP pertama yang
 
 ## 10. GATE4-01 (a) — pencocokan capture dengan daftar LP firmware (`src/vmm/svm/firmware_lp_match.{h,c}`)
 
-Status 2026-12-17: **host-side saja.** `lapisid_svm_firmware_lp_match` adalah fungsi murni. Ia membandingkan capture yang sudah diterima gate dengan dua daftar LP milik firmware. Belum ada platform layer yang menyalin daftar itu di UEFI, belum ada parser MADT, dan belum ada pemanggil di loader. Profil v2 bertanda tangan (GATE4-01 (b)) belum dikerjakan.
+Status 2026-12-17: **host-side saja.** `lapisid_svm_firmware_lp_match` adalah fungsi murni. Ia membandingkan capture yang sudah diterima gate dengan dua daftar LP milik firmware. Belum ada platform layer yang menyalin daftar itu di UEFI, dan belum ada pemanggil di loader. Parser MADT host-side ada di §11. Profil v2 bertanda tangan (GATE4-01 (b)) belum dikerjakan.
 
 ### 10.1 Celah yang ditutup
 
@@ -699,16 +699,17 @@ Yang tidak dibuktikan:
 
 - **Prosesor yang dihilangkan kedua daftar sekaligus.** Test memaku bahwa dua daftar yang sama-sama setuju dengan capture yang salah tetap lolos. Pencocokan memeriksa capture terhadap firmware, bukan kejujuran firmware.
 - **Bukti independen untuk ApicIdSize.** Pada firmware turunan EDK2, `Location.Package` dihitung dari field CPUID yang sama dengan yang dibaca gate. Langkah 4 karena itu cek konsistensi. ApicIdSize dan jumlah LP baru terikat ke model lab lewat profil v2 (GATE4-01 (b)).
-- **Kebenaran salinan.** Platform layer yang membaca MP services dan mem-parse MADT belum ada.
+- **Kebenaran salinan.** Platform layer yang membaca MP services dan menemukan MADT belum ada. Parser MADT ada (§11), tetapi belum ada pemanggil yang memberinya tabel firmware.
 
 ### 10.5 Kewajiban platform layer dan runtime
 
 - Panggil `GetNumberOfProcessors` dan pakai `NumberOfProcessors`, yang juga menghitung prosesor disabled. Lalu panggil `GetProcessorInfo` untuk setiap nomor 0..N−1. Entri i adalah ProcessorNumber i, dan capture i diambil di prosesor itu.
-- Temukan MADT lewat XSDT dari RSDP di configuration table UEFI. Parse dengan batas:
-  - checksum dan panjang header tabel;
-  - panjang setiap struktur (tipe 0 tepat 8 byte, tipe 9 tepat 16 byte);
-  - tidak ada panjang 0 dan tidak ada struktur yang melewati akhir tabel.
-  Tipe yang juga menggambarkan prosesor atau cara membangunkannya, yaitu Local SAPIC (7), GICC (11), Multiprocessor Wakeup (16) dan tipe interrupt controller arsitektur lain, harus ditolak di x86. Tipe-tipe itu tidak boleh diteruskan sebagai tipe 0 atau 9. Parser ini potongan berikutnya.
+- Temukan MADT lewat XSDT dari RSDP di configuration table UEFI, salin byte-nya, lalu parse dengan `lapisid_madt_parse` (§11). Parser menolak:
+  - checksum dan panjang header tabel yang salah;
+  - struktur yang panjangnya bukan panjang tipenya, panjang di bawah 2, atau struktur yang melewati akhir tabel;
+  - tipe yang tidak dimodelkan, termasuk Local SAPIC (07h), GICC (0Bh) dan tipe prosesor atau interrupt controller arsitektur lain;
+  - Multiprocessor Wakeup (10h).
+  Struktur tipe 0 dan 9 diteruskan ke fungsi ini dalam urutan tabel, dengan ID dan Flags apa adanya.
 - Panggil fungsi ini setelah gate `OK` dengan array capture yang sama, sebelum persiapan VMCB. Saat ini ikatan itu kewajiban pemanggil. Keputusan launch (§9.4) belum menuntut bukti pencocokan.
 - **Runtime.** Daftar firmware hanya membuktikan keadaan saat launch. INIT dan SIPI dari guest, baik ditujukan ke satu APIC ID maupun broadcast, tidak boleh mencapai APIC fisik (`vmcb.h`, kewajiban INIT). Prosesor yang dihilangkan kedua daftar tetapi ada secara fisik dan sedang diparkir akan berjalan native, di luar LapisID, bila menerima INIT/SIPI.
 
@@ -731,3 +732,85 @@ Yang tidak dibuktikan:
 - **Firmware nyata belum dibaca.** MADT dan daftar MP mesin lab belum pernah dibaca. Struktur duplikat untuk satu APIC ID (misalnya tipe 0 dan tipe 9 sekaligus) ditolak sebagai `AUDIT_REQUIRED`. Bit 1 pada struktur yang tidak enabled ditolak sebagai `UNSUPPORTED`, apa pun revisi ACPI firmware. Bila firmware lab melakukan salah satunya, launch ditolak sampai diaudit.
 - **Biaya.** Perbandingan berpasangan (capture, package, struktur MADT) berjalan dalam waktu kuadratik. Pada 4096 LP dan 8192 struktur jumlahnya puluhan juta perbandingan, sekali saat launch. Lab (16 LP) jauh di bawahnya.
 - **Tanpa ikatan ke launch.** `lapisid_vmcb_check_launch` belum menuntut bukti bahwa pencocokan sudah dijalankan.
+
+## 11. GATE4-01 (a) — parser MADT (`src/firmware/acpi/madt.{h,c}`)
+
+Status 2026-12-17: **host-side saja.** `lapisid_madt_parse` membaca byte MADT yang sudah ditemukan platform layer. Hasilnya adalah daftar struktur tipe 0 dan 9 untuk `lapisid_svm_firmware_lp_match` (§10). Modul ini tidak memanggil layanan firmware, tidak mencari tabel dan tidak memetakan memori. Platform layer yang menemukan MADT lewat RSDP dan XSDT lalu menyalin byte-nya belum ada.
+
+Tipe record `lapisid_madt_processor` dan konstantanya pindah dari `firmware_lp_match.h` ke `madt.h`. Nilainya tidak berubah, dan `firmware_lp_match.h` meng-include `madt.h`.
+
+### 11.1 Sumber
+
+Sumbernya sama dengan §10.2. Teks spesifikasi ACPI tidak dapat diunduh otomatis (HTTP 403). Layout diambil dari dua implementasi referensi:
+
+- EDK2 `MdePkg/Include/IndustryStandard/Acpi65.h` @ `ac8655e8`: struktur packed; tipe 00h..17h; "values between 0x18 and 0x7F are reserved and will be ignored by OSPM"; 80h..FFh untuk OEM.
+- ACPICA `source/include/actbl.h`, `actbl1.h` dan `actbl2.h` @ `a918446f`: header subtabel (Type, Length); tipe sampai 1Eh yang didefinisikan setelah ACPI 6.5; checksum tabel ("To make sum of entire table == 0").
+
+Ini bukan teks spesifikasi, dan pemilik dapat mencocokkannya dengan salinan spesifikasi.
+
+### 11.2 Layout yang dibaca
+
+Semua field little-endian. Offset dalam byte.
+
+| Bagian | Field yang dibaca | Catatan |
+|---|---|---|
+| Header tabel | Signature 0..3 ("APIC"), Length 4..7, Checksum 9, LocalApicAddress 36..39 | Struktur dimulai di offset 44. Revision, field OEM dan creator, serta Flags tidak dibaca |
+| Setiap struktur | Type 0, Length 1 | Length mencakup seluruh struktur |
+| 00h Processor Local APIC, 8 byte | ApicId 3, Flags 4..7 | Disalin |
+| 05h Local APIC Address Override, 12 byte | Reserved 2..3 (harus 0), LocalApicAddress 4..11 | Menggantikan alamat di header |
+| 09h Processor Local x2APIC, 16 byte | Reserved 2..3 (harus 0), X2ApicId 4..7, Flags 8..11 | Disalin |
+| 01h (12 byte), 02h (10), 03h (8), 04h (6), 0Ah (12) | — | Hanya panjangnya yang diperiksa |
+
+### 11.3 Urutan pemeriksaan
+
+Kegagalan pertama menentukan status dan laporan. Laporan memuat alasan dan offset struktur yang gagal. Kegagalan argumen dan header memakai `LAPISID_MADT_OFFSET_NONE` sebagai offset.
+
+| Langkah | Aturan | Alasan laporan | Status |
+|---|---|---|---|
+| 1 | Pointer NULL; capacity 0 atau di atas 8192; `processors` (capacity entri), `*result` dan `table[0..available)` tidak saling lepas | `INVALID_ARGUMENT` | `INVALID_ARGUMENT` |
+| 2a | Kurang dari 44 byte tersedia | `TABLE_LENGTH` | `AUDIT_REQUIRED` |
+| 2b | Signature bukan "APIC" | `SIGNATURE` | `AUDIT_REQUIRED` |
+| 2c | Length di bawah 44 atau di atas byte yang tersedia | `TABLE_LENGTH` | `AUDIT_REQUIRED` |
+| 2d | Length byte pertama tidak berjumlah 0 modulo 256 | `CHECKSUM` | `AUDIT_REQUIRED` |
+| 3a | Per struktur, dalam urutan tabel: kurang dari 2 byte tersisa, Length di bawah 2, atau struktur melewati akhir tabel | `STRUCTURE_LENGTH` | `AUDIT_REQUIRED` |
+| 3b | Tipe 10h, Multiprocessor Wakeup | `WAKEUP_MAILBOX` | `UNSUPPORTED` |
+| 3c | Tipe selain 00h..05h, 09h dan 0Ah | `TYPE_NOT_MODELED` | `AUDIT_REQUIRED` |
+| 3d | Length bukan panjang tipenya. Struktur yang lebih panjang juga ditolak | `STRUCTURE_LENGTH` | `AUDIT_REQUIRED` |
+| 3e | Tipe 05h atau 09h dengan byte Reserved yang bukan 0; tipe 05h kedua | `STRUCTURE_RESERVED`, `OVERRIDE_REPEATED` | `AUDIT_REQUIRED` |
+| 3f | Struktur tipe 00h atau 09h melebihi capacity | `CAPACITY` | `UNSUPPORTED` |
+
+Hasil `OK` menulis `processors[0..processor_count)` dalam urutan tabel, beserta `*result`, yang berisi jumlah struktur dan alamat local APIC. Entri lain dari `processors` tidak ditulis. Kegagalan tidak menulis keduanya. Flags dan ID disalin apa adanya, karena `lapisid_svm_firmware_lp_match` yang menilainya. Byte setelah Length tidak dibaca. `report` boleh NULL. Bila `report` tumpang tindih dengan tabel, dengan entri `processors` (dihitung per entri utuh, juga melewati batas) atau dengan `*result`, hasilnya `INVALID_ARGUMENT` tanpa tulisan apa pun.
+
+### 11.4 Alasan
+
+- **Multiprocessor Wakeup → `UNSUPPORTED`.** OS dapat menyalakan prosesor lewat mailbox di memori tanpa INIT atau SIPI. Kewajiban INIT/SIPI di `vmcb.h` tidak mencakup jalur itu. Platform yang mengiklankannya tidak dapat dijalankan LapisID sampai jalur itu dimodelkan.
+- **Tipe lain → `AUDIT_REQUIRED`.** Ini mencakup tipe prosesor dan interrupt controller arsitektur lain (misalnya Local SAPIC 07h dan GICC 0Bh), tipe reserved 18h..7Fh dan tipe OEM 80h..FFh. OSPM mengabaikan tipe reserved, tetapi LapisID tidak dapat mengetahui arti tipe OEM. Tabel seperti itu diaudit dulu.
+- **Panjang tepat.** Revisi ACPI yang lebih baru dapat menambah field di akhir struktur. Arti field itu tidak diketahui, jadi struktur yang lebih panjang ditolak.
+- **Reserved hanya untuk 05h dan 09h.** Selain Type dan Length, hanya struktur 00h, 05h dan 09h yang field-nya dibaca, dan tipe 00h tidak punya field reserved. Field reserved pada 01h dan 0Ah tidak dibaca. Test memaku perilaku ini.
+- **Override kedua → `AUDIT_REQUIRED`.** Dua override membuat alamat local APIC ambigu.
+- **Capacity → `UNSUPPORTED`.** Tabelnya valid, tetapi melebihi jumlah struktur yang dimodelkan LapisID.
+
+### 11.5 Yang dibuktikan dan yang tidak
+
+`OK` berarti byte yang diberikan adalah MADT yang well-formed dan hanya memuat struktur yang dimodelkan LapisID.
+
+Yang tidak dibuktikan:
+
+- **Asal tabel.** Tidak dibuktikan bahwa tabel itu MADT yang diberikan firmware ke OS. Platform layer harus membacanya dari XSDT.
+- **Kestabilan tabel.** Tidak dibuktikan bahwa OS nanti melihat byte yang sama. Tabel tidak boleh berubah sebelum hand-off ke Windows.
+- **Alamat local APIC.** Alamat dari header atau override dilaporkan tetapi belum dipakai atau dinilai.
+
+### 11.6 Bukti
+
+- **Test.** `test_madt_parse_table` (header, argumen, tumpang tindih) dan `test_madt_parse_structures` (struktur). Jumlah `REQUIRE` naik dari 2106 ke 2249, dan fungsi test dari 48 ke 50. Tabel dibangun byte per byte dengan offset, panjang dan nomor tipe literal, bukan makro parser. Yang diuji:
+  - **Ujung ke ujung.** Tabel berbentuk desktop dengan nilai sintetis: 32 struktur Local APIC (16 enabled), dua I/O APIC, dua interrupt source override, NMI source, Local APIC NMI dan Local x2APIC NMI. Tabel ini di-parse lalu diberikan ke `lapisid_svm_firmware_lp_match` dengan capture model lab, dan hasilnya `OK`. Bila struktur LP 5 tidak enabled, hasilnya `MADT_MISSING` untuk LP 5. Bila struktur itu Online Capable, hasilnya `MADT_ONLINE_CAPABLE` di struktur 5.
+  - **Struktur.** Setiap tipe 0..255 sendirian. Setiap tipe yang dimodelkan dengan Length kurang dan lebih satu byte. Length 0 dan 1 (tipe 00h, 10h dan 80h) serta Length 2. Satu byte tersisa, dan struktur yang melewati akhir tabel. Reserved byte 2 dan 3, dan override kedua. Capacity 8192 dengan tipe 09h: penuh, kurang satu, dan lebih satu. Urutan di dalam satu struktur dan antar-struktur.
+  - **Field.** Little-endian (ID 04030201h, Flags 80000003h, override 0807060504030201h). Flags dengan bit tak terdefinisi disalin apa adanya. Byte setelah Length tidak dibaca. Length yang byte atasnya saja melewati batas (0100002Ch).
+  - **Argumen.** Pointer NULL, capacity 0 dan 8193, dan keenam pasangan tumpang tindih: report–tabel, report–processors, report–result, processors–tabel, result–tabel dan result–processors. Setiap pasangan diuji sendiri, dengan kasus menyentuh tanpa tumpang tindih di kedua ujung.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_madt.py`, di luar repo. Ada 96 mutan pada `madt.c`. Sebanyak 95 mati, dengan verdict identik di Clang 16.0.6 dan GCC 13.2.0. Satu mutan (P25) diprediksi ekuivalen sebelum run. Mutan itu menghapus penjaga "kurang dari dua byte tersisa", yang mencegah pembacaan byte `table[Length]`. Tanpa penjaga itu, hasilnya tetap `STRUCTURE_LENGTH` untuk setiap nilai byte tersebut. Yang berbeda hanya pembacaan di luar batas, dan test host tidak dapat mengamatinya.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 11.7 Risiko terbuka
+
+- **MADT lab belum dibaca.** Bila firmware lab memuat tipe yang tidak dimodelkan (misalnya tipe OEM) atau struktur dengan panjang revisi baru, launch ditolak sampai diaudit. Pelonggaran per tipe memerlukan audit firmware lab.
+- **Platform layer belum ada.** Belum ada jalur RSDP → XSDT → MADT, checksum RSDP dan XSDT, maupun salinan tabel ke memori milik LapisID.

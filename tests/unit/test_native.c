@@ -1,7 +1,9 @@
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "../../src/firmware/smbios/smbios_table_builder.h"
+#include "../../src/firmware/acpi/madt.h"
 #include "../../src/vmm/core/lapisid_vmm.h"
 #include "../../src/vmm/core/lp_state.h"
 #include "../../src/vmm/ept_npt/translation_builder.h"
@@ -2934,6 +2936,830 @@ static int test_svm_firmware_lp_match(void)
             LAPISID_FIRMWARE_LP_CAPTURE_REPEATED, 15, none) == 0);
     REQUIRE(fw_match_expect(0, 16, invalid,
             LAPISID_FIRMWARE_LP_INVALID_ARGUMENT, none, none) == 0);
+    svm_test_profile();
+    svm_test_captures(16);
+    return 0;
+}
+
+/* GATE4-01 (a), the MADT parser (firmware/acpi/madt.h). Tables are built
+ * byte by byte from the layout given there (EDK2 Acpi65.h, ACPICA
+ * actbl*.h): Signature "APIC", Revision 6, OEM and creator fields that name
+ * no vendor, LocalApicAddress FEE00000h and Flags PCAT_COMPAT. Offsets,
+ * lengths and type numbers are literals, not the parser's macros, so a
+ * wrong macro fails here. No byte comes from a real table. */
+#define MADT_TEST_SIZE (44u + 16u * (LAPISID_MADT_PROCESSOR_MAX + 2u) + 64u)
+static union {
+    uint64_t align;
+    uint8_t bytes[MADT_TEST_SIZE];
+} madt_test;
+static uint8_t madt_test_before[MADT_TEST_SIZE];
+static uint32_t madt_test_length;
+static lapisid_madt_processor madt_out[LAPISID_MADT_PROCESSOR_MAX + 1];
+static lapisid_madt_processor madt_out_before[LAPISID_MADT_PROCESSOR_MAX + 1];
+static lapisid_madt_processor madt_out_first[LAPISID_MADT_PROCESSOR_MAX + 1];
+
+/* Objects side by side for the overlap checks; madt_overlaps requires the
+ * offsets it relies on. */
+struct madt_test_around {
+    uint32_t pad[2];
+    uint8_t table[52];
+    lapisid_madt_report after;
+};
+struct madt_test_framed {
+    lapisid_madt_processor before;
+    uint8_t table[52];
+    lapisid_madt_processor after;
+};
+struct madt_test_outputs {
+    uint32_t pad[2];
+    lapisid_madt_processor processors[2];
+    lapisid_madt_result result;
+    lapisid_madt_report report;
+};
+
+static void madt_store(uint32_t offset, uint64_t value, uint32_t count)
+{
+    uint32_t i;
+    for (i = 0; i < count; ++i)
+        madt_test.bytes[offset + i] = (uint8_t)(value >> (8u * i));
+}
+
+/* A table of the header alone; madt_seal sets Length and Checksum. */
+static void madt_begin(void)
+{
+    memset(madt_test.bytes, 0, sizeof(madt_test.bytes));
+    memcpy(madt_test.bytes, "APIC", 4);
+    madt_test.bytes[8] = 6;                      /* Revision */
+    memcpy(&madt_test.bytes[10], "LAPSID", 6);   /* OEMID */
+    memcpy(&madt_test.bytes[16], "SYNTHETC", 8); /* OEM Table ID */
+    madt_store(24, 1, 4);                        /* OEM Revision */
+    memcpy(&madt_test.bytes[28], "LPSD", 4);     /* Creator ID */
+    madt_store(32, 1, 4);                        /* Creator Revision */
+    madt_store(36, UINT32_C(0xfee00000), 4);     /* LocalApicAddress */
+    madt_store(40, 1, 4);                        /* Flags: PCAT_COMPAT */
+    madt_test_length = 44;
+}
+
+/* Appends a structure of the given type and Length, its body zero, and
+ * returns its offset. */
+static uint32_t madt_add(uint32_t type, uint32_t length)
+{
+    const uint32_t offset = madt_test_length;
+    madt_test.bytes[offset] = (uint8_t)type;
+    madt_test.bytes[offset + 1u] = (uint8_t)length;
+    madt_test_length += length;
+    return offset;
+}
+
+/* Processor Local APIC: ACPI Processor UID 2, ApicId 3, Flags 4..7. The
+ * UID is never the ID, so reading one for the other fails. */
+static uint32_t madt_add_local_apic(uint32_t apic_id, uint32_t flags)
+{
+    const uint32_t offset = madt_add(0, 8);
+    madt_test.bytes[offset + 2u] = (uint8_t)~apic_id;
+    madt_test.bytes[offset + 3u] = (uint8_t)apic_id;
+    madt_store(offset + 4u, flags, 4);
+    return offset;
+}
+
+/* Processor Local x2APIC: Reserved 2..3, X2ApicId 4..7, Flags 8..11, ACPI
+ * Processor UID 12..15 (never the ID). */
+static uint32_t madt_add_x2apic(uint32_t apic_id, uint32_t flags)
+{
+    const uint32_t offset = madt_add(9, 16);
+    madt_store(offset + 4u, apic_id, 4);
+    madt_store(offset + 8u, flags, 4);
+    madt_store(offset + 12u, ~apic_id, 4);
+    return offset;
+}
+
+/* Local APIC Address Override: Reserved 2..3, LocalApicAddress 4..11. */
+static uint32_t madt_add_override(uint64_t address)
+{
+    const uint32_t offset = madt_add(5, 12);
+    madt_store(offset + 4u, address, 8);
+    return offset;
+}
+
+/* Sets Length to length, then Checksum so that the madt_test_length bytes
+ * built sum to 0. */
+static void madt_seal_length(uint32_t length)
+{
+    uint32_t i;
+    uint8_t sum = 0;
+    madt_store(4, length, 4);
+    madt_test.bytes[9] = 0;
+    for (i = 0; i < madt_test_length; ++i)
+        sum = (uint8_t)(sum + madt_test.bytes[i]);
+    madt_test.bytes[9] = (uint8_t)(0x100u - (uint32_t)sum);
+}
+
+static void madt_seal(void)
+{
+    madt_seal_length(madt_test_length);
+}
+
+/* Requires the parse of table[0 .. available), with room for capacity
+ * structures, to fail as given, with and without a report, and to write
+ * nothing but the report. */
+static int madt_fails_in(size_t available, uint32_t capacity,
+                         lapisid_status status, lapisid_madt_reason reason,
+                         uint32_t offset)
+{
+    lapisid_madt_report report;
+    lapisid_madt_result result;
+    lapisid_madt_result result_before;
+    memcpy(madt_test_before, madt_test.bytes, sizeof(madt_test_before));
+    memset(madt_out, 0xa5, sizeof(madt_out));
+    memcpy(madt_out_before, madt_out, sizeof(madt_out_before));
+    memset(&result, 0x5a, sizeof(result));
+    memcpy(&result_before, &result, sizeof(result));
+    report.reason = (lapisid_madt_reason)99;
+    report.offset = UINT32_C(0x1234);
+    REQUIRE(lapisid_madt_parse(madt_test.bytes, available, madt_out, capacity,
+                               &result, &report) == status);
+    REQUIRE(report.reason == reason && report.offset == offset);
+    REQUIRE(lapisid_madt_parse(madt_test.bytes, available, madt_out, capacity,
+                               &result, (lapisid_madt_report *)0) == status);
+    REQUIRE(memcmp(madt_test_before, madt_test.bytes,
+                   sizeof(madt_test_before)) == 0);
+    REQUIRE(memcmp(madt_out_before, madt_out, sizeof(madt_out)) == 0);
+    REQUIRE(memcmp(&result_before, &result, sizeof(result)) == 0);
+    return 0;
+}
+
+static int madt_fails(lapisid_status status, lapisid_madt_reason reason,
+                      uint32_t offset)
+{
+    return madt_fails_in(madt_test_length, LAPISID_MADT_PROCESSOR_MAX, status,
+                         reason, offset);
+}
+
+/* Requires an OK parse of table[0 .. available) that finds count
+ * structures and the given address, with and without a report, and writes
+ * processors[0 .. count) and no entry after them. */
+static int madt_parses_in(size_t available, uint32_t capacity, uint32_t count,
+                          uint64_t address)
+{
+    lapisid_madt_report report;
+    lapisid_madt_result result;
+    lapisid_madt_result again;
+    memcpy(madt_test_before, madt_test.bytes, sizeof(madt_test_before));
+    memset(madt_out, 0xa5, sizeof(madt_out));
+    memcpy(madt_out_before, madt_out, sizeof(madt_out_before));
+    memset(&result, 0x5a, sizeof(result));
+    report.reason = (lapisid_madt_reason)99;
+    report.offset = UINT32_C(0x1234);
+    REQUIRE(lapisid_madt_parse(madt_test.bytes, available, madt_out, capacity,
+                               &result, &report) == LAPISID_STATUS_OK);
+    REQUIRE(report.reason == LAPISID_MADT_OK &&
+            report.offset == LAPISID_MADT_OFFSET_NONE);
+    REQUIRE(result.processor_count == count &&
+            result.local_apic_address == address);
+    REQUIRE(memcmp(&madt_out[count], &madt_out_before[count],
+                   sizeof(madt_out) - count * sizeof(madt_out[0])) == 0);
+    memcpy(madt_out_first, madt_out, sizeof(madt_out_first));
+    memset(madt_out, 0xa5, sizeof(madt_out));
+    memset(&again, 0x5a, sizeof(again));
+    REQUIRE(lapisid_madt_parse(madt_test.bytes, available, madt_out, capacity,
+                               &again, (lapisid_madt_report *)0) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(again.processor_count == count &&
+            again.local_apic_address == address);
+    REQUIRE(memcmp(madt_out_first, madt_out, sizeof(madt_out)) == 0);
+    REQUIRE(memcmp(madt_test_before, madt_test.bytes,
+                   sizeof(madt_test_before)) == 0);
+    return 0;
+}
+
+static int madt_parses(uint32_t count, uint64_t address)
+{
+    return madt_parses_in(madt_test_length, LAPISID_MADT_PROCESSOR_MAX, count,
+                          address);
+}
+
+/* Whether processors[k] of the last parse holds the given structure. */
+static int madt_entry_is(uint32_t k, uint32_t type, uint32_t apic_id,
+                         uint32_t flags)
+{
+    return madt_out[k].type == type && madt_out[k].apic_id == apic_id &&
+        madt_out[k].flags == flags;
+}
+
+/* The first count structures of the last parse as the match's MADT. */
+static void madt_to_fw(uint32_t count)
+{
+    memset(fw_madt, 0, sizeof(fw_madt));
+    memcpy(fw_madt, madt_out, count * sizeof(madt_out[0]));
+    fw_madt_count = count;
+}
+
+/* A table shaped like a desktop firmware's, its values synthetic: Local
+ * APIC structures for sixteen enabled processors (IDs 0..0Fh, LP i's at
+ * offset 44 + 8 * i) and sixteen absent ones (IDs 10h..1Fh, flags 0), two
+ * I/O APICs, two interrupt source overrides, a Local APIC NMI for every
+ * processor, and an NMI source and a Local x2APIC NMI, which such a table
+ * may lack. */
+static void madt_desktop(void)
+{
+    uint32_t i;
+    uint32_t offset;
+    madt_begin();
+    for (i = 0; i < 32u; ++i)
+        madt_add_local_apic(i, i < 16u ? LAPISID_MADT_FLAG_ENABLED : 0u);
+    offset = madt_add(1, 12);                 /* I/O APIC 21h, GSI 0.. */
+    madt_test.bytes[offset + 2u] = 0x21;
+    madt_store(offset + 4u, UINT32_C(0xfec00000), 4);
+    offset = madt_add(1, 12);                 /* I/O APIC 22h, GSI 24.. */
+    madt_test.bytes[offset + 2u] = 0x22;
+    madt_store(offset + 4u, UINT32_C(0xfec01000), 4);
+    madt_store(offset + 8u, 24, 4);
+    offset = madt_add(2, 10);                 /* IRQ 0 to GSI 2 */
+    madt_store(offset + 4u, 2, 4);
+    offset = madt_add(2, 10);                 /* IRQ 9, level, active low */
+    madt_test.bytes[offset + 3u] = 9;
+    madt_store(offset + 4u, 9, 4);
+    madt_store(offset + 8u, 0xf, 2);
+    offset = madt_add(3, 8);                  /* NMI source, GSI 3 */
+    madt_store(offset + 4u, 3, 4);
+    offset = madt_add(4, 6);                  /* LINT1 of every processor */
+    madt_test.bytes[offset + 2u] = 0xff;
+    madt_store(offset + 3u, 5, 2);
+    madt_test.bytes[offset + 5u] = 1;
+    offset = madt_add(0x0a, 12);              /* the same for x2APIC */
+    madt_store(offset + 2u, 5, 2);
+    madt_store(offset + 4u, UINT32_C(0xffffffff), 4);
+    madt_test.bytes[offset + 8u] = 1;
+    madt_seal();
+}
+
+static lapisid_madt_report *madt_report_at(void *base, size_t offset)
+{
+    return (lapisid_madt_report *)(void *)((uint8_t *)base + offset);
+}
+
+/* Arguments that overlap, one pair at a time: INVALID_ARGUMENT, and nothing
+ * written, not even a report that overlaps. Arguments that only touch
+ * run. */
+static int madt_overlaps(void)
+{
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const uint32_t none = LAPISID_MADT_OFFSET_NONE;
+    const uint32_t max = LAPISID_MADT_PROCESSOR_MAX;
+    uint8_t *const bytes = madt_test.bytes;
+    struct madt_test_around around;
+    struct madt_test_around around_before;
+    struct madt_test_framed framed;
+    struct madt_test_framed framed_before;
+    struct madt_test_outputs outputs;
+    struct madt_test_outputs outputs_before;
+    lapisid_madt_report report;
+    lapisid_madt_result result;
+    lapisid_madt_result result_before;
+    lapisid_madt_report *placed;
+    uint8_t table[52];
+
+    REQUIRE(offsetof(struct madt_test_around, table) == 8u &&
+            offsetof(struct madt_test_around, after) == 60u &&
+            offsetof(struct madt_test_framed, table) == 12u &&
+            offsetof(struct madt_test_framed, after) == 64u &&
+            offsetof(struct madt_test_outputs, processors) == 8u &&
+            offsetof(struct madt_test_outputs, result) == 32u &&
+            offsetof(struct madt_test_outputs, report) == 48u &&
+            sizeof(lapisid_madt_report) == 8u);
+
+    /* One enabled Local APIC structure: 52 bytes. */
+    madt_begin();
+    madt_add_local_apic(0, LAPISID_MADT_FLAG_ENABLED);
+    madt_seal();
+    REQUIRE(madt_test_length == 52u);
+    memcpy(table, bytes, sizeof(table));
+    memset(madt_out, 0xa5, sizeof(madt_out));
+    memcpy(madt_out_before, madt_out, sizeof(madt_out_before));
+    memset(&result, 0x5a, sizeof(result));
+    memcpy(&result_before, &result, sizeof(result));
+
+    /* The report and the table bytes available: running into the table,
+     * starting at its last byte available; touching it at either end; and
+     * with no byte available, running into it overlaps nothing. */
+    memset(&around, 0x5a, sizeof(around));
+    memcpy(around.table, table, sizeof(table));
+    memcpy(&around_before, &around, sizeof(around));
+    REQUIRE(lapisid_madt_parse(around.table, 52, madt_out, max, &result,
+                               madt_report_at(&around, 4)) == invalid);
+    REQUIRE(lapisid_madt_parse(around.table, 53, madt_out, max, &result,
+                               &around.after) == invalid);
+    REQUIRE(memcmp(&around, &around_before, sizeof(around)) == 0 &&
+            memcmp(madt_out_before, madt_out, sizeof(madt_out)) == 0 &&
+            memcmp(&result_before, &result, sizeof(result)) == 0);
+    placed = madt_report_at(&around, 0);
+    REQUIRE(lapisid_madt_parse(around.table, 52, madt_out, max, &result,
+                               placed) == ok);
+    REQUIRE(placed->reason == LAPISID_MADT_OK && placed->offset == none &&
+            result.processor_count == 1u);
+    REQUIRE(lapisid_madt_parse(around.table, 52, madt_out, max, &result,
+                               &around.after) == ok);
+    REQUIRE(around.after.reason == LAPISID_MADT_OK &&
+            around.after.offset == none);
+    placed = madt_report_at(&around, 4);
+    REQUIRE(lapisid_madt_parse(around.table, 0, madt_out, max, &result,
+                               placed) == LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(placed->reason == LAPISID_MADT_TABLE_LENGTH &&
+            placed->offset == none);
+
+    /* The report and the capacity entries of processors, counted in whole
+     * entries, past LAPISID_MADT_PROCESSOR_MAX too: running into them,
+     * inside the last one, inside one past the bound; touching them at
+     * either end. */
+    memset(madt_out, 0xa5, sizeof(madt_out));
+    memcpy(&result, &result_before, sizeof(result));
+    memset(&outputs, 0x5a, sizeof(outputs));
+    memcpy(&outputs_before, &outputs, sizeof(outputs));
+    REQUIRE(lapisid_madt_parse(bytes, 52, outputs.processors, 2, &result,
+                               madt_report_at(&outputs, 4)) == invalid);
+    REQUIRE(lapisid_madt_parse(bytes, 52, madt_out, 16, &result,
+                               madt_report_at(&madt_out[15], 4)) == invalid);
+    REQUIRE(lapisid_madt_parse(bytes, 52, madt_out, max + 1u, &result,
+                               madt_report_at(&madt_out[max], 0)) == invalid);
+    REQUIRE(memcmp(&outputs, &outputs_before, sizeof(outputs)) == 0 &&
+            memcmp(madt_out_before, madt_out, sizeof(madt_out)) == 0 &&
+            memcmp(&result_before, &result, sizeof(result)) == 0);
+    placed = madt_report_at(&outputs, 0);
+    REQUIRE(lapisid_madt_parse(bytes, 52, outputs.processors, 2, &result,
+                               placed) == ok);
+    REQUIRE(placed->reason == LAPISID_MADT_OK && result.processor_count == 1u &&
+            outputs.processors[0].flags == LAPISID_MADT_FLAG_ENABLED);
+    placed = madt_report_at(&madt_out[16], 0);
+    REQUIRE(lapisid_madt_parse(bytes, 52, madt_out, 16, &result, placed) ==
+            ok);
+    REQUIRE(placed->reason == LAPISID_MADT_OK && placed->offset == none);
+
+    /* The report and *result: inside its second half, running into it;
+     * right after it. */
+    memset(madt_out, 0xa5, sizeof(madt_out));
+    memset(&outputs, 0x5a, sizeof(outputs));
+    REQUIRE(lapisid_madt_parse(bytes, 52, madt_out, max, &outputs.result,
+                               madt_report_at(&outputs, 40)) == invalid);
+    REQUIRE(lapisid_madt_parse(bytes, 52, madt_out, max, &outputs.result,
+                               madt_report_at(&outputs, 28)) == invalid);
+    REQUIRE(memcmp(&outputs, &outputs_before, sizeof(outputs)) == 0 &&
+            memcmp(madt_out_before, madt_out, sizeof(madt_out)) == 0);
+    REQUIRE(lapisid_madt_parse(bytes, 52, madt_out, max, &outputs.result,
+                               &outputs.report) == ok);
+    REQUIRE(outputs.report.reason == LAPISID_MADT_OK &&
+            outputs.result.processor_count == 1u &&
+            outputs.result.local_apic_address == UINT64_C(0xfee00000));
+
+    /* The processors and the table bytes available: running into the
+     * table, starting at its last byte available; touching it at either
+     * end. */
+    memset(&framed, 0x5a, sizeof(framed));
+    memcpy(framed.table, table, sizeof(table));
+    memcpy(&framed_before, &framed, sizeof(framed));
+    report.reason = (lapisid_madt_reason)99;
+    REQUIRE(lapisid_madt_parse(framed.table, 52, &framed.before, 2, &result,
+                               &report) == invalid);
+    REQUIRE(report.reason == LAPISID_MADT_INVALID_ARGUMENT &&
+            report.offset == none);
+    REQUIRE(lapisid_madt_parse(framed.table, 53, &framed.after, 1, &result,
+                               &report) == invalid);
+    REQUIRE(memcmp(&framed, &framed_before, sizeof(framed)) == 0);
+    REQUIRE(lapisid_madt_parse(framed.table, 52, &framed.before, 1, &result,
+                               &report) == ok);
+    REQUIRE(lapisid_madt_parse(framed.table, 52, &framed.after, 1, &result,
+                               &report) == ok);
+    REQUIRE(framed.before.type == 0 && framed.before.apic_id == 0 &&
+            framed.before.flags == LAPISID_MADT_FLAG_ENABLED &&
+            framed.after.type == 0 && framed.after.apic_id == 0 &&
+            framed.after.flags == LAPISID_MADT_FLAG_ENABLED);
+
+    /* *result and the table bytes available: inside the table, starting at
+     * its last byte available, running into it from before; touching it at
+     * either end. */
+    memcpy(madt_test_before, bytes, sizeof(madt_test_before));
+    REQUIRE(lapisid_madt_parse(bytes, 52, madt_out, max,
+            (lapisid_madt_result *)(void *)&bytes[40], &report) == invalid);
+    REQUIRE(lapisid_madt_parse(bytes, 57, madt_out, max,
+            (lapisid_madt_result *)(void *)&bytes[56], &report) == invalid);
+    REQUIRE(memcmp(madt_test_before, bytes, sizeof(madt_test_before)) == 0);
+    REQUIRE(lapisid_madt_parse(bytes, 56, madt_out, max,
+            (lapisid_madt_result *)(void *)&bytes[56], &report) == ok);
+    REQUIRE(((lapisid_madt_result *)(void *)&bytes[56])->processor_count ==
+            1u);
+    memcpy(&bytes[16], table, sizeof(table));
+    REQUIRE(lapisid_madt_parse(&bytes[16], 52, madt_out, max,
+            (lapisid_madt_result *)(void *)bytes, &report) == ok);
+    REQUIRE(((lapisid_madt_result *)(void *)bytes)->processor_count == 1u);
+    memcpy(&bytes[8], table, sizeof(table));
+    memcpy(madt_test_before, bytes, sizeof(madt_test_before));
+    REQUIRE(lapisid_madt_parse(&bytes[8], 52, madt_out, max,
+            (lapisid_madt_result *)(void *)bytes, &report) == invalid);
+    REQUIRE(memcmp(madt_test_before, bytes, sizeof(madt_test_before)) == 0);
+
+    /* The processors and *result: running into it with capacity 3, and
+     * processors that start inside it; touching it with capacity 2. */
+    madt_begin();
+    madt_add_local_apic(0, LAPISID_MADT_FLAG_ENABLED);
+    madt_seal();
+    memset(&outputs, 0x5a, sizeof(outputs));
+    REQUIRE(lapisid_madt_parse(bytes, 52, outputs.processors, 3,
+                               &outputs.result, &report) == invalid);
+    REQUIRE(lapisid_madt_parse(bytes, 52,
+            (lapisid_madt_processor *)(void *)((uint8_t *)(void *)&outputs +
+                                               36),
+            1, &outputs.result, &report) == invalid);
+    REQUIRE(memcmp(&outputs, &outputs_before, sizeof(outputs)) == 0);
+    REQUIRE(lapisid_madt_parse(bytes, 52, outputs.processors, 2,
+                               &outputs.result, &report) == ok);
+    REQUIRE(outputs.result.processor_count == 1u &&
+            outputs.processors[0].flags == LAPISID_MADT_FLAG_ENABLED);
+    return 0;
+}
+
+static int test_madt_parse_table(void)
+{
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const uint32_t none = LAPISID_MADT_OFFSET_NONE;
+    const uint32_t max = LAPISID_MADT_PROCESSOR_MAX;
+    const uint64_t lapic = UINT64_C(0xfee00000);
+    lapisid_madt_report report;
+    lapisid_madt_result result;
+    lapisid_madt_result result_before;
+    uint32_t i;
+
+    /* The header alone: no structure, and the header's address, which is
+     * the 32 bits at 36..39 (Flags after them is not part of it). */
+    madt_begin();
+    madt_seal();
+    REQUIRE(madt_parses(0, lapic) == 0);
+    madt_store(36, UINT32_C(0x44332211), 4);
+    madt_store(40, UINT32_C(0xffffffff), 4);
+    madt_seal();
+    REQUIRE(madt_parses(0, UINT64_C(0x44332211)) == 0);
+
+    /* Bytes available: 0 and 43 are too few, 44 hold the header. Bytes
+     * after Length are neither summed nor parsed: a processor structure and
+     * a Multiprocessor Wakeup structure there change nothing. */
+    madt_begin();
+    madt_seal();
+    REQUIRE(madt_fails_in(0, max, audit, LAPISID_MADT_TABLE_LENGTH, none) ==
+            0);
+    REQUIRE(madt_fails_in(43, max, audit, LAPISID_MADT_TABLE_LENGTH, none) ==
+            0);
+    REQUIRE(madt_parses_in(44, max, 0, lapic) == 0);
+    madt_add_local_apic(1, LAPISID_MADT_FLAG_ENABLED);
+    madt_add(0x10, 16);
+    REQUIRE(madt_parses_in(madt_test_length, max, 0, lapic) == 0);
+
+    /* Signature: each byte, the checksum made right again. */
+    for (i = 0; i < 4u; ++i) {
+        madt_begin();
+        madt_test.bytes[i] = (uint8_t)(madt_test.bytes[i] ^ 0x20u);
+        madt_seal();
+        REQUIRE(madt_fails(audit, LAPISID_MADT_SIGNATURE, none) == 0);
+    }
+
+    /* Length, the checksum made right for each: below the header, 0, one
+     * past the bytes available, a value whose top byte alone is past them,
+     * and the largest. */
+    madt_begin();
+    madt_seal_length(43);
+    REQUIRE(madt_fails(audit, LAPISID_MADT_TABLE_LENGTH, none) == 0);
+    madt_seal_length(0);
+    REQUIRE(madt_fails(audit, LAPISID_MADT_TABLE_LENGTH, none) == 0);
+    madt_seal_length(45);
+    REQUIRE(madt_fails(audit, LAPISID_MADT_TABLE_LENGTH, none) == 0);
+    madt_seal_length(UINT32_C(0x0100002c));
+    REQUIRE(madt_fails_in(64, max, audit, LAPISID_MADT_TABLE_LENGTH, none) ==
+            0);
+    madt_seal_length(UINT32_MAX);
+    REQUIRE(madt_fails(audit, LAPISID_MADT_TABLE_LENGTH, none) == 0);
+
+    /* Checksum: a header byte, the checksum byte, and the last byte inside
+     * Length (bit 31 of a processor's flags, which would be copied as it
+     * is). */
+    madt_begin();
+    madt_add_local_apic(0, LAPISID_MADT_FLAG_ENABLED);
+    madt_seal();
+    REQUIRE(madt_parses(1, lapic) == 0);
+    madt_test.bytes[24] = (uint8_t)(madt_test.bytes[24] + 1u);
+    REQUIRE(madt_fails(audit, LAPISID_MADT_CHECKSUM, none) == 0);
+    madt_seal();
+    madt_test.bytes[9] = (uint8_t)(madt_test.bytes[9] + 1u);
+    REQUIRE(madt_fails(audit, LAPISID_MADT_CHECKSUM, none) == 0);
+    madt_seal();
+    madt_test.bytes[51] = 0x80;
+    REQUIRE(madt_fails(audit, LAPISID_MADT_CHECKSUM, none) == 0);
+
+    /* Order of the header checks, all before any structure: bytes
+     * available, Signature, Length, Checksum. */
+    madt_begin();
+    madt_add(0x10, 16);
+    madt_seal();
+    REQUIRE(madt_fails(LAPISID_STATUS_UNSUPPORTED, LAPISID_MADT_WAKEUP_MAILBOX,
+                       44) == 0);
+    madt_test.bytes[20] = (uint8_t)(madt_test.bytes[20] ^ 1u);
+    REQUIRE(madt_fails(audit, LAPISID_MADT_CHECKSUM, none) == 0);
+    madt_store(4, 61, 4);
+    REQUIRE(madt_fails(audit, LAPISID_MADT_TABLE_LENGTH, none) == 0);
+    madt_test.bytes[0] = 0x46;
+    REQUIRE(madt_fails(audit, LAPISID_MADT_SIGNATURE, none) == 0);
+    REQUIRE(madt_fails_in(43, max, audit, LAPISID_MADT_TABLE_LENGTH, none) ==
+            0);
+
+    /* Arguments, before any byte is read: capacity 0 or past
+     * LAPISID_MADT_PROCESSOR_MAX, whatever the table holds; the capacity is
+     * the room given, not the count found. */
+    madt_begin();
+    madt_seal();
+    REQUIRE(madt_fails_in(44, 0, invalid, LAPISID_MADT_INVALID_ARGUMENT,
+                          none) == 0);
+    madt_add_local_apic(0, LAPISID_MADT_FLAG_ENABLED);
+    madt_seal();
+    REQUIRE(madt_fails_in(madt_test_length, 0, invalid,
+                          LAPISID_MADT_INVALID_ARGUMENT, none) == 0);
+    REQUIRE(madt_fails_in(madt_test_length, max + 1u, invalid,
+                          LAPISID_MADT_INVALID_ARGUMENT, none) == 0);
+    REQUIRE(madt_parses_in(madt_test_length, 1, 1, lapic) == 0);
+    REQUIRE(madt_parses_in(madt_test_length, max, 1, lapic) == 0);
+    /* Each pointer NULL, even with nothing to read. */
+    memset(madt_out, 0xa5, sizeof(madt_out));
+    memcpy(madt_out_before, madt_out, sizeof(madt_out_before));
+    memset(&result, 0x5a, sizeof(result));
+    memcpy(&result_before, &result, sizeof(result));
+    report.reason = (lapisid_madt_reason)99;
+    report.offset = 0;
+    REQUIRE(lapisid_madt_parse((const uint8_t *)0, madt_test_length, madt_out,
+                               max, &result, &report) == invalid);
+    REQUIRE(report.reason == LAPISID_MADT_INVALID_ARGUMENT &&
+            report.offset == none);
+    report.reason = (lapisid_madt_reason)99;
+    REQUIRE(lapisid_madt_parse((const uint8_t *)0, 0, madt_out, max, &result,
+                               &report) == invalid);
+    REQUIRE(report.reason == LAPISID_MADT_INVALID_ARGUMENT);
+    report.reason = (lapisid_madt_reason)99;
+    REQUIRE(lapisid_madt_parse(madt_test.bytes, madt_test_length,
+                               (lapisid_madt_processor *)0, max, &result,
+                               &report) == invalid);
+    REQUIRE(report.reason == LAPISID_MADT_INVALID_ARGUMENT);
+    report.reason = (lapisid_madt_reason)99;
+    REQUIRE(lapisid_madt_parse(madt_test.bytes, madt_test_length, madt_out,
+                               max, (lapisid_madt_result *)0, &report) ==
+            invalid);
+    REQUIRE(report.reason == LAPISID_MADT_INVALID_ARGUMENT);
+    REQUIRE(lapisid_madt_parse(madt_test.bytes, madt_test_length, madt_out,
+                               max, (lapisid_madt_result *)0,
+                               (lapisid_madt_report *)0) == invalid);
+    REQUIRE(memcmp(madt_out_before, madt_out, sizeof(madt_out)) == 0 &&
+            memcmp(&result_before, &result, sizeof(result)) == 0);
+    REQUIRE(madt_overlaps() == 0);
+    return 0;
+}
+
+static int test_madt_parse_structures(void)
+{
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const lapisid_status unsupported = LAPISID_STATUS_UNSUPPORTED;
+    const uint32_t enabled = LAPISID_MADT_FLAG_ENABLED;
+    const uint32_t unknown = LAPISID_LP_INDEX_UNKNOWN;
+    const uint32_t max = LAPISID_MADT_PROCESSOR_MAX;
+    const uint64_t lapic = UINT64_C(0xfee00000);
+    /* Length of each type 00h..0Ah; 0 for 06h..08h (I/O SAPIC, Local SAPIC,
+     * Platform Interrupt Source), which are not modeled. */
+    static const uint32_t lengths[11] = { 8, 12, 10, 8, 6, 12, 0, 0, 0, 16, 12 };
+    static const uint32_t short_types[3] = { 0x00, 0x10, 0x80 };
+    lapisid_svm_capability capability;
+    uint32_t type;
+    uint32_t offset;
+    uint32_t i;
+
+    /* The desktop-shaped table: 32 processor structures in table order,
+     * the others only measured. Fed to the match with the lab model's
+     * capture, it agrees; LP 5's structure disabled names LP 5 missing, and
+     * Online Capable instead is refused at that structure. */
+    svm_test_profile();
+    svm_test_captures(16);
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    madt_desktop();
+    REQUIRE(madt_parses(32, lapic) == 0);
+    for (i = 0; i < 32u; ++i)
+        REQUIRE(madt_entry_is(i, 0, i, i < 16u ? enabled : 0u));
+    fw_test_lists(16);
+    madt_to_fw(32);
+    REQUIRE(fw_match_ok(16) == 0);
+    madt_test.bytes[44u + 8u * 5u + 4u] = 0;
+    madt_seal();
+    REQUIRE(madt_parses(32, lapic) == 0);
+    madt_to_fw(32);
+    REQUIRE(fw_match_expect(16, 16, audit, LAPISID_FIRMWARE_LP_MADT_MISSING,
+                            5, unknown) == 0);
+    madt_test.bytes[44u + 8u * 5u + 4u] = 2;
+    madt_seal();
+    REQUIRE(madt_parses(32, lapic) == 0);
+    madt_to_fw(32);
+    REQUIRE(fw_match_expect(16, 16, unsupported,
+            LAPISID_FIRMWARE_LP_MADT_ONLINE_CAPABLE, unknown, 5) == 0);
+
+    /* Fields little-endian and copied as they are, undefined flag bits too
+     * (the match judges them): the x2APIC ID in all 32 bits, the override's
+     * address in all 64, after processor structures or before them. */
+    madt_begin();
+    madt_add_local_apic(0xfe, UINT32_C(0x80000001));
+    madt_add_x2apic(UINT32_C(0x04030201), UINT32_C(0x80000003));
+    madt_add_override(UINT64_C(0x0807060504030201));
+    madt_add_local_apic(0x7f, UINT32_C(0x00020100));
+    madt_seal();
+    REQUIRE(madt_parses(3, UINT64_C(0x0807060504030201)) == 0);
+    REQUIRE(madt_entry_is(0, 0, 0xfe, UINT32_C(0x80000001)) &&
+            madt_entry_is(1, 9, UINT32_C(0x04030201), UINT32_C(0x80000003)) &&
+            madt_entry_is(2, 0, 0x7f, UINT32_C(0x00020100)));
+    madt_begin();
+    madt_add_override(UINT64_C(0x000000fdfee00000));
+    madt_add_x2apic(UINT32_C(0xfffffffe), enabled);
+    madt_seal();
+    REQUIRE(madt_parses(1, UINT64_C(0x000000fdfee00000)) == 0);
+    REQUIRE(madt_entry_is(0, 9, UINT32_C(0xfffffffe), enabled));
+
+    /* Every type alone, its body zero: 00h..05h, 09h and 0Ah at their
+     * Length (a zero override is the address 0); 10h refused as the
+     * mailbox; every other type refused as not modeled, whatever its
+     * Length. */
+    for (type = 0; type < 256u; ++type) {
+        const int modeled = type < 11u && lengths[type] != 0;
+        madt_begin();
+        madt_add(type, modeled ? lengths[type] : 16u);
+        madt_seal();
+        if (type == 0x10u) {
+            REQUIRE(madt_fails(unsupported, LAPISID_MADT_WAKEUP_MAILBOX, 44) ==
+                    0);
+        } else if (!modeled) {
+            REQUIRE(madt_fails(audit, LAPISID_MADT_TYPE_NOT_MODELED, 44) ==
+                    0);
+        } else if (type == 0u || type == 9u) {
+            REQUIRE(madt_parses(1, lapic) == 0);
+            REQUIRE(madt_entry_is(0, type, 0, 0));
+        } else {
+            REQUIRE(madt_parses(0, type == 5u ? UINT64_C(0) : lapic) == 0);
+        }
+    }
+    madt_begin();
+    madt_add(0x0b, 82);
+    madt_seal();
+    REQUIRE(madt_fails(audit, LAPISID_MADT_TYPE_NOT_MODELED, 44) == 0);
+    madt_begin();
+    madt_add(0xff, 255);
+    madt_seal();
+    REQUIRE(madt_fails(audit, LAPISID_MADT_TYPE_NOT_MODELED, 44) == 0);
+
+    /* Each modeled type one byte short and one byte long. */
+    for (type = 0; type < 11u; ++type) {
+        if (lengths[type] == 0)
+            continue;
+        madt_begin();
+        madt_add(type, lengths[type] - 1u);
+        madt_seal();
+        REQUIRE(madt_fails(audit, LAPISID_MADT_STRUCTURE_LENGTH, 44) == 0);
+        madt_begin();
+        madt_add(type, lengths[type] + 1u);
+        madt_seal();
+        REQUIRE(madt_fails(audit, LAPISID_MADT_STRUCTURE_LENGTH, 44) == 0);
+    }
+
+    /* Length 0 and 1 would not step past the structure's own Type and
+     * Length bytes: refused before the type is looked at, the mailbox's and
+     * an OEM type's included. Length 2 is a structure like any other. */
+    for (i = 0; i < 6u; ++i) {
+        madt_begin();
+        offset = madt_add(short_types[i / 2u], 16);
+        madt_test.bytes[offset + 1u] = (uint8_t)(i % 2u);
+        madt_seal();
+        REQUIRE(madt_fails(audit, LAPISID_MADT_STRUCTURE_LENGTH, 44) == 0);
+    }
+    madt_begin();
+    madt_add(0x10, 2);
+    madt_seal();
+    REQUIRE(madt_fails(unsupported, LAPISID_MADT_WAKEUP_MAILBOX, 44) == 0);
+    madt_test.bytes[44] = 0x80;
+    madt_seal();
+    REQUIRE(madt_fails(audit, LAPISID_MADT_TYPE_NOT_MODELED, 44) == 0);
+
+    /* After the last structure, one byte left, even the mailbox's type;
+     * and a Length past the end of the table, even the mailbox's. */
+    madt_begin();
+    madt_add_local_apic(0, enabled);
+    madt_test_length += 1u;
+    madt_seal();
+    REQUIRE(madt_fails(audit, LAPISID_MADT_STRUCTURE_LENGTH, 52) == 0);
+    madt_test.bytes[52] = 0x10;
+    madt_seal();
+    REQUIRE(madt_fails(audit, LAPISID_MADT_STRUCTURE_LENGTH, 52) == 0);
+    madt_begin();
+    madt_add_local_apic(0, enabled);
+    madt_add(1, 12);
+    madt_test_length -= 1u;
+    madt_seal();
+    REQUIRE(madt_fails(audit, LAPISID_MADT_STRUCTURE_LENGTH, 52) == 0);
+    madt_test.bytes[52] = 0x10;
+    madt_seal();
+    REQUIRE(madt_fails(audit, LAPISID_MADT_STRUCTURE_LENGTH, 52) == 0);
+
+    /* Reserved bytes 2 and 3 of types 09h and 05h, each alone; the
+     * reserved fields of the types only measured are not read. */
+    for (i = 2; i < 4u; ++i) {
+        madt_begin();
+        madt_add_local_apic(0, enabled);
+        offset = madt_add_x2apic(1, enabled);
+        madt_test.bytes[offset + i] = 0x80;
+        madt_seal();
+        REQUIRE(madt_fails(audit, LAPISID_MADT_STRUCTURE_RESERVED, offset) ==
+                0);
+        madt_begin();
+        madt_add_local_apic(0, enabled);
+        offset = madt_add_override(lapic);
+        madt_test.bytes[offset + i] = 1;
+        madt_seal();
+        REQUIRE(madt_fails(audit, LAPISID_MADT_STRUCTURE_RESERVED, offset) ==
+                0);
+    }
+    madt_begin();
+    offset = madt_add(1, 12);
+    madt_test.bytes[offset + 3u] = 0xff;
+    offset = madt_add(0x0a, 12);
+    madt_test.bytes[offset + 9u] = 0xff;
+    madt_test.bytes[offset + 11u] = 0xff;
+    madt_seal();
+    REQUIRE(madt_parses(0, lapic) == 0);
+
+    /* A second override, even of the same address and after a processor
+     * structure; its reserved bytes are checked first. */
+    madt_begin();
+    madt_add_override(lapic);
+    madt_add_local_apic(0, enabled);
+    offset = madt_add_override(lapic);
+    madt_seal();
+    REQUIRE(madt_fails(audit, LAPISID_MADT_OVERRIDE_REPEATED, offset) == 0);
+    madt_test.bytes[offset + 3u] = 1;
+    madt_seal();
+    REQUIRE(madt_fails(audit, LAPISID_MADT_STRUCTURE_RESERVED, offset) == 0);
+
+    /* Capacity: LAPISID_MADT_PROCESSOR_MAX type 09h structures fill it, in
+     * table order. With room for one fewer, or with one structure more,
+     * the one that does not fit is refused. */
+    madt_begin();
+    for (i = 0; i < max; ++i)
+        madt_add_x2apic(i, i < LAPISID_LP_MAX_COUNT ? enabled : 0u);
+    madt_seal();
+    REQUIRE(madt_parses(max, lapic) == 0);
+    for (i = 0; i < max; ++i)
+        REQUIRE(madt_entry_is(i, 9, i,
+                              i < LAPISID_LP_MAX_COUNT ? enabled : 0u));
+    REQUIRE(madt_fails_in(madt_test_length, max - 1u, unsupported,
+                          LAPISID_MADT_CAPACITY, 44u + 16u * (max - 1u)) == 0);
+    offset = madt_add_x2apic(max, 0);
+    madt_seal();
+    REQUIRE(offset == 44u + 16u * max);
+    REQUIRE(madt_fails(unsupported, LAPISID_MADT_CAPACITY, offset) == 0);
+
+    /* Only types 00h and 09h count. Past capacity, a structure's own Length
+     * and reserved bytes come first, and a later structure's failure does
+     * not count. */
+    madt_begin();
+    madt_add_local_apic(0, enabled);
+    madt_add(1, 12);
+    madt_add(2, 10);
+    madt_add(4, 6);
+    madt_seal();
+    REQUIRE(madt_parses_in(madt_test_length, 1, 1, lapic) == 0);
+    offset = madt_add_x2apic(1, enabled);
+    madt_add(0x10, 16);
+    madt_seal();
+    REQUIRE(madt_fails_in(madt_test_length, 1, unsupported,
+                          LAPISID_MADT_CAPACITY, offset) == 0);
+    REQUIRE(madt_fails_in(madt_test_length, 2, unsupported,
+                          LAPISID_MADT_WAKEUP_MAILBOX, offset + 16u) == 0);
+    madt_test.bytes[offset + 2u] = 1;
+    madt_seal();
+    REQUIRE(madt_fails_in(madt_test_length, 1, audit,
+                          LAPISID_MADT_STRUCTURE_RESERVED, offset) == 0);
+    madt_test.bytes[offset + 2u] = 0;
+    madt_test.bytes[offset] = 0; /* type 00h, 16 bytes long */
+    madt_seal();
+    REQUIRE(madt_fails_in(madt_test_length, 1, audit,
+                          LAPISID_MADT_STRUCTURE_LENGTH, offset) == 0);
+
+    /* The first failing structure in table order decides. */
+    madt_begin();
+    madt_add_local_apic(0, enabled);
+    offset = madt_add(0x80, 16);
+    madt_add(0x10, 16);
+    madt_seal();
+    REQUIRE(madt_fails(audit, LAPISID_MADT_TYPE_NOT_MODELED, offset) == 0);
+    madt_test.bytes[offset] = 0x10;
+    madt_test.bytes[offset + 16u] = 0x80;
+    madt_seal();
+    REQUIRE(madt_fails(unsupported, LAPISID_MADT_WAKEUP_MAILBOX, offset) == 0);
     svm_test_profile();
     svm_test_captures(16);
     return 0;
@@ -8166,6 +8992,8 @@ int main(void)
     REQUIRE(test_svm_capability_gate_rules() == 0);
     REQUIRE(test_svm_capability_gate_topology() == 0);
     REQUIRE(test_svm_firmware_lp_match() == 0);
+    REQUIRE(test_madt_parse_table() == 0);
+    REQUIRE(test_madt_parse_structures() == 0);
     REQUIRE(test_vmcb_control_initialize() == 0);
     REQUIRE(test_vmcb_control_check() == 0);
     REQUIRE(test_svm_permission_map_layout() == 0);
@@ -8189,6 +9017,6 @@ int main(void)
     REQUIRE(test_vmcb_check_launch() == 0);
     REQUIRE(test_latency_policy() == 0);
     REQUIRE(test_uefi_exit_status() == 0);
-    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published), latency statistics/budget and UEFI exit status (not hardware activation)");
+    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate, MADT parser (synthetic tables) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published), latency statistics/budget and UEFI exit status (not hardware activation)");
     return 0;
 }

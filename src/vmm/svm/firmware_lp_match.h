@@ -2,6 +2,7 @@
 #define LAPISID_SVM_FIRMWARE_LP_MATCH_H
 
 #include "svm_capability.h"
+#include "../../firmware/acpi/madt.h"
 
 /* GATE4-01 (a): the LP captures the SVM gate accepted, matched against the
  * firmware's own lists of the platform's LPs. The gate sees only what each
@@ -51,23 +52,9 @@ typedef struct {
 #define LAPISID_MP_STATUS_HEALTHY UINT32_C(0x00000004)
 #define LAPISID_MP_STATUS_DEFINED UINT32_C(0x00000007)
 
-/* One Processor Local APIC (type 0) or Processor Local x2APIC (type 9)
- * structure of the MADT, as the platform layer copied it. */
-typedef struct {
-    uint32_t type;    /* MADT structure type */
-    uint32_t apic_id; /* ApicId (type 0) or X2ApicId (type 9) */
-    uint32_t flags;   /* Local APIC Flags */
-} lapisid_madt_processor;
-
-#define LAPISID_MADT_TYPE_LOCAL_APIC 0u
-#define LAPISID_MADT_TYPE_LOCAL_X2APIC 9u
-#define LAPISID_MADT_FLAG_ENABLED UINT32_C(0x00000001)
-#define LAPISID_MADT_FLAG_ONLINE_CAPABLE UINT32_C(0x00000002)
-#define LAPISID_MADT_FLAGS_DEFINED UINT32_C(0x00000003)
-/* Firmware may list structures for processors that are absent, so the MADT
- * may hold more processor structures than there are LPs. LapisID reads at
- * most this many. */
-#define LAPISID_MADT_PROCESSOR_MAX (2u * LAPISID_LP_MAX_COUNT)
+/* The MADT processor records (lapisid_madt_processor), their types and
+ * flags and LAPISID_MADT_PROCESSOR_MAX are defined in firmware/acpi/madt.h,
+ * whose lapisid_madt_parse copies them from the table. */
 
 typedef enum {
     LAPISID_FIRMWARE_LP_OK = 0,
@@ -116,7 +103,8 @@ typedef struct {
  * their x2APIC IDs and LP 0's ApicIdSize (Fn8000_0008_ECX[15:12]), as the
  * gate's package rule does. Capture i must have been taken on the firmware's
  * ProcessorNumber i. madt_processors holds every type 0 and type 9 structure
- * of the MADT, in table order.
+ * of the MADT, in table order, as lapisid_madt_parse (firmware/acpi/madt.h)
+ * returns them.
  *
  * Order of evaluation:
  * 1. Arguments (INVALID_ARGUMENT): an array is NULL; logical_processor_count
