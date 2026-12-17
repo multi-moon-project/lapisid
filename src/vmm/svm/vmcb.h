@@ -2,6 +2,7 @@
 #define LAPISID_VMCB_H
 
 #include "svm_capability.h"
+#include "npt_regions.h"
 #include "npt_space.h"
 #include "../ept_npt/translation_builder.h"
 #include "../ept_npt/page_ownership.h"
@@ -153,15 +154,18 @@ typedef struct {
  *   services may to wake or park an AP. After each #VMEXIT(INIT) it
  *   executes STGI in host mode, takes #SX, emulates INIT on the guest
  *   state, takes the SIPI vector from the guest's ICR write (the x2APIC
- *   ICR, MSR 830h, through the MSRPM, or the xAPIC ICR page through the
- *   NPT), and only then resumes the guest. R_INIT is cleared again on
- *   teardown. No guest ICR write of INIT or STARTUP reaches a physical
- *   APIC, whatever its destination mode (physical or logical), destination
- *   (an APIC ID, a logical set, FFh or FFFF_FFFFh) or shorthand (Table
- *   16-4). In x2APIC mode a logical destination is a cluster of up to 16
- *   IDs, matched through an LDR that the hardware derives from each
- *   x2APIC ID, captured or not. The only INIT the runtime sends is its
- *   own, in physical mode and without shorthand, to a captured LP's ID:
+ *   ICR, MSR 830h, through the MSRPM; lapisid_vmcb_check_launch requires
+ *   x2APIC mode, because the xAPIC ICR, on the APIC page that the NPT
+ *   leaves out, would reach the runtime only as a #VMEXIT(NPF) that no
+ *   handler takes yet), and only then resumes the guest. R_INIT is
+ *   cleared again on teardown. No guest ICR write of INIT or STARTUP
+ *   reaches a physical APIC, whatever its destination mode (physical or
+ *   logical), destination (an APIC ID, a logical set, FFh or FFFF_FFFFh)
+ *   or shorthand (Table 16-4). In x2APIC mode a logical destination is a
+ *   cluster of up to 16 IDs, matched through an LDR that the hardware
+ *   derives from each x2APIC ID, captured or not. The only INIT the
+ *   runtime sends is its own, in physical mode and without shorthand, to
+ *   a captured LP's ID:
  *   that is how a captured LP takes the guest's INIT as #VMEXIT(INIT).
  *   Guest NMI and SMI IPIs, which also end HLT, likewise never reach an ID
  *   outside the captured set, nor go out in a broadcast, logical or
@@ -375,7 +379,11 @@ lapisid_status lapisid_vmcb_check_npt_ownership(
  * own layout and has been marked PREPARED in group with layouts[i].vmcb_pa
  * as its control page, and before any LP executes VMRUN. vmcbs[i] is LP
  * i's VMCB as the BSP reads it, that is the page at layouts[i].vmcb_pa
- * (VA = PA). It returns OK only if, in this order:
+ * (VA = PA). map is the platform's memory type map, built from every LP's
+ * capture (lapisid_mtrr_map_build), and host_pat the PAT MSR (277h) value
+ * the launcher loads on every LP before its first VMRUN and keeps while
+ * any LP may run the guest; the nested walk takes its PAT indexes from it
+ * (npt_regions.h). It returns OK only if, in this order:
  * 1. group is not NULL (INVALID_ARGUMENT, and then nothing is written);
  * 2. no other argument is NULL and logical_processor_count is the group's
  *    LP count, 1..LAPISID_LP_MAX_COUNT (INVALID_ARGUMENT);
@@ -394,7 +402,21 @@ lapisid_status lapisid_vmcb_check_npt_ownership(
  *    the capability's, and the ledger serves exactly the group's LPs
  *    (AUDIT_REQUIRED), so the group launches exactly the LPs the gate
  *    checked;
- * 7. for every LP i in index order: vmcbs[i] is no lower LP's pointer
+ * 7. the space's regions pass lapisid_npt_regions_check for capability,
+ *    map and host_pat (whose status is returned): the map is one build
+ *    could have written, for the capability's width and LP count; PA0 of
+ *    host_pat is WB and a WC piece has a WC PA field; and no region holds a
+ *    byte of the local APIC page, spans two MTRR types, or has another PAT
+ *    index than the one that keeps the guest's memory types. So the tables
+ *    every LP publishes are the ones checked against the platform's memory
+ *    types and the PAT the LPs will hold;
+ * 8. the map records x2APIC mode (APIC_BASE.EXTD, the same on every LP;
+ *    UNSUPPORTED otherwise). The INIT obligation above needs every guest
+ *    ICR write to reach the runtime: in x2APIC mode that is one intercepted
+ *    MSR (830h), while in xAPIC mode every access to the APIC page, every
+ *    EOI included, would be a #VMEXIT(NPF), and the runtime has no xAPIC
+ *    handler (docs/18 section 13.7, decision 2);
+ * 9. for every LP i in index order: vmcbs[i] is no lower LP's pointer
  *    (INVALID_ARGUMENT); the VMCB passes lapisid_vmcb_check_control for
  *    layouts[i] (whose status is returned, INVALID_ARGUMENT for NULL);
  *    layouts[i] names the space's root as N_CR3, the VMCB's TLB_CONTROL is
@@ -409,8 +431,9 @@ lapisid_status lapisid_vmcb_check_npt_ownership(
  * LAPISID_LP_INDEX_UNKNOWN when no single LP is at fault, so no LP can be
  * marked active any more and the caller rolls back every LP
  * (lapisid_lp_group_rollback). A group that already failed keeps its first
- * failure. Nothing else is written: the VMCBs, ledger, space and tables are
- * only read. After OK the caller releases every LP; each LP marks itself
+ * failure. Nothing else is written: the VMCBs, ledger, space, tables,
+ * regions and map are only read. After OK the caller releases every LP,
+ * each with host_pat in its PAT MSR; each LP marks itself
  * active only after its own first VMRUN succeeded, and the runtime writes
  * TLB_CONTROL 00h only after that VMRUN has consumed the flush. The IPIs,
  * the wait with its timeout and the serialization of the reports into the
@@ -419,6 +442,7 @@ lapisid_status lapisid_vmcb_check_npt_ownership(
 lapisid_status lapisid_vmcb_check_launch(
     const lapisid_svm_capability *capability,
     const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
+    const lapisid_mtrr_map *map, uint64_t host_pat,
     const lapisid_vmcb_control_layout *layouts,
     const lapisid_vmcb *const *vmcbs, uint32_t logical_processor_count,
     lapisid_lp_group *group);

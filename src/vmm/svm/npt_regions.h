@@ -30,9 +30,11 @@
  * (npt_space.h already requires that of PA0 for the table walks).
  *
  * The local APIC page. Leaving the page out of the NPT makes every guest
- * access to it a #VMEXIT(NPF), which is how the runtime sees a guest ICR
- * write in xAPIC mode (the INIT obligation in vmcb.h). It is cut out
- * whatever the APIC mode, because the guest may later switch the mode.
+ * access to it a #VMEXIT(NPF), which is how the runtime would see a guest
+ * ICR write in xAPIC mode (the INIT obligation in vmcb.h). No handler
+ * takes that exit yet, so lapisid_vmcb_check_launch requires x2APIC mode.
+ * The page is cut out whatever the APIC mode, because the guest may later
+ * switch the mode.
  *
  * What the guest may reach (the source ranges) is the platform layer's
  * policy decision: the UEFI memory map lists RAM and some MMIO, but not,

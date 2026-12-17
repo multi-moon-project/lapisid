@@ -1263,3 +1263,73 @@ Hasil gate di live:
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
 | `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## Langkah 4 (desain B) — pengikatan peta MTRR dan mode x2APIC ke launch, keputusan delegasi pemilik (2026-12-17)
+
+Potongan ini menutup butir "Berikutnya" pertama di `CHECKPOINT.md` untuk sisi region. Keputusan launch kini sendiri memeriksa daftar region space terhadap peta MTRR dan PAT host, dan menolak mode xAPIC. Rincian di `docs/18` §14.
+
+### Keputusan pemilik
+
+Pemilik mendelegasikan ketiga keputusan `docs/18` §13.7 ("keputusan saya untuk ke 3 point, bebas sebagusnya project ini berjalan, saya memberi kebebeasan untuk komputer ini"). Delegasi ini tidak dipakai untuk mengubah firmware, boot atau setelan keamanan; tindakan seperti itu dicatat sebagai tindakan pemilik.
+
+- **Keputusan 2 (diterapkan):** x2APIC wajib saat launch. Alasannya ada di `docs/18` §14.1: biaya satu exit per interrupt di mode xAPIC, AVIC yang memerlukan virtualisasi interrupt penuh, dan tidak adanya handler xAPIC.
+- **Keputusan 1 dan 3:** analisis independen (satu analis dan satu verifikator adversarial per keputusan) masih berjalan saat potongan ini dikomit. Aturannya akan dicatat di `docs/18` §14.1. Tidak ada kode di potongan ini yang bergantung padanya.
+
+### Pemeriksaan sebelum perubahan
+
+- **Kode yang dibaca:** `vmcb.{h,c}` (`lapisid_vmcb_check_launch`, kewajiban INIT), `npt_regions.h` (kontrak `lapisid_npt_regions_check`), `npt_regions.c` (status tiap penolakan), `mtrr_map.h` (field peta, `lapisid_mtrr_map_check`), `npt_space.h` (kapasitas pool dan binding), serta fixture launch dan MTRR di `test_native.c`.
+- **Celah:** `check_launch` meluncurkan space apa pun yang masih terikat ke ledger, termasuk region yang melintasi dua tipe MTRR, memetakan halaman APIC, atau memakai indeks PAT yang salah. `docs/18` §13.6 menyebut pemeriksaan ulang sebelum publikasi hanya sebagai kewajiban teks.
+
+### Yang diimplementasikan
+
+- **`src/vmm/svm/vmcb.{h,c}`.** `lapisid_vmcb_check_launch` mendapat argumen `map` dan `host_pat`. Peta NULL ditolak di langkah 2. Setelah binding dan jumlah LP ledger, langkah 7 menjalankan `lapisid_npt_regions_check` atas `space->regions` dan mengembalikan statusnya. Langkah 8 menolak peta yang tidak mencatat mode x2APIC dengan `UNSUPPORTED`. Keduanya dicatat ke grup tanpa LP. Pemeriksaan VMCB per LP kini langkah 9. Komentar kewajiban INIT kini menyebut bahwa jalur ICR xAPIC tidak punya handler.
+- **`src/vmm/svm/npt_regions.h`.** Hanya komentar halaman APIC.
+- **`tests/unit/test_native.c`.** Fixture launch kini memakai space dari region fixture MTRR dengan peta x2APIC (`launch_space_fixture`, termasuk empat varian region yang ditolak pemeriksaan region). Kasus baru ada di `docs/18` §14.3.
+- **Dokumen.** Di `docs/18`: judul, status, §9.4 (urutan `check_launch` langkah 7–9), §13.6, §13.7, §13.9 dan §14 baru. Di `CHECKPOINT.md`: butir selesai, butir keputusan dan butir berikutnya.
+
+### Bukti
+
+- **Test.** Jumlah `REQUIRE` naik dari 2570 ke 2625. Fungsi test tetap 56, dan test Python tetap 112. Semua kasus launch lama tetap dengan ekspektasi yang sama.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_launch2.py`, di luar repo. Ada 62 mutan: 47 mutan launch lama (L02 dan L36 ditulis ulang untuk teks baru) dan 15 baru (L41–L55). Di Clang 16.0.6 dan GCC 13.2.0 verdict-nya identik: 61 mati, dan 1 bertahan sesuai prediksi sebelum run (`run17-launch2.txt`, `run17-launch2-gcc.txt`).
+  - L52 ekuivalen: `x2apic_mode != 1` dan `== 0` hanya berbeda untuk EXTD 2 atau lebih, yang sudah ditolak `lapisid_mtrr_map_check` di langkah 7.
+  - Dua kasus test ditambahkan sebelum run supaya mutan yang direncanakan dapat mati: peta NULL dengan grup VMX (L41) dan varian region terakhir (L51).
+  - Empat mutan lama mati karena access violation, sama seperti run4 (L01, L03, L11, L28). Semua mutan baru mati oleh `REQUIRE`.
+- **Privasi.** Semua nilai di test sintetis.
+
+### Risiko dan belum diimplementasikan
+
+- Platform yang menyerahkan LP dalam mode xAPIC ditolak saat launch sampai setelan firmware diubah (tindakan pemilik) atau loader mengeset EXTD (belum dirancang).
+- Peta terikat ke capability hanya lewat lebar dan jumlah LP. Pengikatan capture gate, daftar LP firmware dan capture MTRR ke `check_launch` adalah potongan berikutnya.
+- PAT host tetap janji pemanggil sampai runtime memuatnya.
+- Keputusan 1 dan 3 belum dicatat. IOIO_PROT (`docs/18` §8.8) dan `migrate-v1` untuk bundle lab masih menunggu pemilik.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Ketujuh file live lama dicadangkan ke `lapisid-work/live_backup_28` beserta SHA-256-nya, dan pemeriksaan checksum cadangan OK untuk 7 file.
+- Ketujuh file potongan ini disalin; semuanya berubah, tidak ada file baru. `diff -rq` (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |

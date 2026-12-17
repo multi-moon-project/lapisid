@@ -298,6 +298,7 @@ static lapisid_status launch_refused(lapisid_lp_group *group,
 lapisid_status lapisid_vmcb_check_launch(
     const lapisid_svm_capability *capability,
     const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
+    const lapisid_mtrr_map *map, uint64_t host_pat,
     const lapisid_vmcb_control_layout *layouts,
     const lapisid_vmcb *const *vmcbs, uint32_t logical_processor_count,
     lapisid_lp_group *group)
@@ -311,6 +312,7 @@ lapisid_status lapisid_vmcb_check_launch(
     if (capability == (const lapisid_svm_capability *)0 ||
         ledger == (const lapisid_page_ledger *)0 ||
         space == (const lapisid_npt_space *)0 ||
+        map == (const lapisid_mtrr_map *)0 ||
         layouts == (const lapisid_vmcb_control_layout *)0 ||
         vmcbs == (const lapisid_vmcb *const *)0 ||
         logical_processor_count == 0 ||
@@ -354,6 +356,14 @@ lapisid_status lapisid_vmcb_check_launch(
     if (ledger->logical_processor_count != logical_processor_count)
         return launch_refused(group, unknown,
                               LAPISID_STATUS_AUDIT_REQUIRED);
+    /* The tables the LPs will publish against the platform's memory types
+     * and the PAT they will hold, then the APIC mode the runtime handles. */
+    status = lapisid_npt_regions_check(capability, map, host_pat,
+                                       space->regions, space->region_count);
+    if (status != LAPISID_STATUS_OK)
+        return launch_refused(group, unknown, status);
+    if (map->x2apic_mode != 1u)
+        return launch_refused(group, unknown, LAPISID_STATUS_UNSUPPORTED);
     for (i = 0; i < logical_processor_count; ++i) {
         const lapisid_vmcb *vmcb = vmcbs[i];
         /* A pointer repeated from a lower LP would leave this LP's own page
