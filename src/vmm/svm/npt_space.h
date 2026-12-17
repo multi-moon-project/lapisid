@@ -67,8 +67,11 @@
  * - Publication: the builder's table writes are visible before any LP is
  *   released to its first VMRUN, every LP's VMCB carries N_CR3 = root_pa,
  *   and the first VMRUN on each LP flushes with the capability's
- *   TLB_CONTROL (vmcb.h). The pool of a published space is never built
- *   into again until every LP has left the guest for good.
+ *   TLB_CONTROL (vmcb.h). lapisid_vmcb_check_launch checks the VMCB side
+ *   of this for every LP at once and records a refusal in the LP group so
+ *   every LP is rolled back; the ordering of the writes is the runtime's.
+ *   The pool of a published space is never built into again until every
+ *   LP has left the guest for good.
  */
 
 #define LAPISID_NPT_LEVEL_COUNT 4u

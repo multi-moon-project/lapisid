@@ -6634,6 +6634,505 @@ static int test_npt_space_binding(void)
     return 0;
 }
 
+/* The design B launch rendezvous (docs/18 section 9.4, step 3) over the NPT
+ * fixture's two LPs: each LP's own VMCB, the shared MSRPM and IOPM, and
+ * N_CR3 = the space's root. */
+static lapisid_vmcb launch_vmcbs[2];
+static lapisid_vmcb launch_vmcbs_before[2];
+static lapisid_lp_state launch_states[2];
+static lapisid_lp_state launch_states_before[2];
+static lapisid_lp_state launch_many_states[LAPISID_LP_MAX_COUNT + 1u];
+static lapisid_page_record launch_records_before[NPT_TEST_RECORDS];
+static unsigned char launch_ledger_before[sizeof(lapisid_page_ledger)];
+static uint8_t launch_policy = 0x5a;
+
+/* LP lp's own step 2 from a junk page: initialize, then the control check. */
+static int launch_vmcb_ready(const lapisid_svm_capability *capability,
+                             const lapisid_vmcb_control_layout *layouts,
+                             uint32_t lp)
+{
+    memset(&launch_vmcbs[lp], 0xa5, sizeof(launch_vmcbs[lp]));
+    REQUIRE(lapisid_vmcb_initialize_control(capability, &layouts[lp],
+            &launch_vmcbs[lp]) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_vmcb_check_control(capability, &layouts[lp],
+            &launch_vmcbs[lp]) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+/* A fresh two-LP group of backend at root; the LPs in prepared_mask are
+ * marked PREPARED with their layout's VMCB as control page. */
+static int launch_group(lapisid_lp_group *group, lapisid_backend backend,
+                        uint64_t root, uint32_t prepared_mask,
+                        const lapisid_vmcb_control_layout *layouts)
+{
+    uint32_t lp;
+    REQUIRE(lapisid_lp_group_initialize(launch_states, 2, backend,
+            &launch_policy, root, group) == LAPISID_STATUS_OK);
+    for (lp = 0; lp < 2u; ++lp) {
+        if (((prepared_mask >> lp) & 1u) != 0u)
+            REQUIRE(lapisid_lp_group_mark_prepared(group, lp,
+                    layouts[lp].vmcb_pa) == LAPISID_STATUS_OK);
+    }
+    return 0;
+}
+
+/* Both LPs ran step 2 (initialize, control and ownership checks) and were
+ * marked PREPARED in a fresh SVM group rooted at the space's root. */
+static int launch_setup(const lapisid_svm_capability *capability,
+                        lapisid_vmcb_control_layout *layouts,
+                        const lapisid_vmcb **vmcbs, lapisid_lp_group *group)
+{
+    uint32_t lp;
+    for (lp = 0; lp < 2u; ++lp) {
+        memset(&layouts[lp], 0, sizeof(layouts[lp]));
+        layouts[lp].vmcb_pa = UINT64_C(0x08020000) + UINT64_C(0x1000) * lp;
+        layouts[lp].msrpm_pa = UINT64_C(0x08030000);
+        layouts[lp].iopm_pa = UINT64_C(0x08032000);
+        layouts[lp].nested_cr3_pa = npt_test_space.root_pa;
+        layouts[lp].guest_asid = 1;
+        REQUIRE(launch_vmcb_ready(capability, layouts, lp) == 0);
+        REQUIRE(lapisid_vmcb_check_npt_ownership(capability, &npt_ledger,
+                &npt_test_space, &layouts[lp], lp) == LAPISID_STATUS_OK);
+        vmcbs[lp] = &launch_vmcbs[lp];
+    }
+    return launch_group(group, LAPISID_BACKEND_SVM, npt_test_space.root_pa,
+                        3u, layouts);
+}
+
+/* lapisid_vmcb_check_launch returns status. OK writes nothing; a refusal
+ * changes only the group's failure record, to failed_lp and status, with
+ * the group ROLLBACK_REQUIRED. The VMCBs, LP records, ledger, its records,
+ * the space and its tables are only read. */
+static int launch_expect(const lapisid_svm_capability *capability,
+    const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
+    const lapisid_vmcb_control_layout *layouts,
+    const lapisid_vmcb *const *vmcbs, uint32_t count, lapisid_lp_group *group,
+    lapisid_status status, uint32_t failed_lp)
+{
+    lapisid_lp_group expected;
+    memcpy(&expected, group, sizeof(expected));
+    memcpy(launch_vmcbs_before, launch_vmcbs, sizeof(launch_vmcbs));
+    memcpy(launch_states_before, launch_states, sizeof(launch_states));
+    memcpy(launch_records_before, npt_records, sizeof(npt_records));
+    memcpy(launch_ledger_before, &npt_ledger, sizeof(launch_ledger_before));
+    memcpy(npt_tables_before, npt_tables, sizeof(npt_tables_before));
+    memcpy(npt_space_before, &npt_test_space, sizeof(npt_space_before));
+    if (status != LAPISID_STATUS_OK) {
+        expected.phase = LAPISID_LP_GROUP_ROLLBACK_REQUIRED;
+        expected.failed_logical_processor = failed_lp;
+        expected.launch_failure = status;
+    }
+    REQUIRE(lapisid_vmcb_check_launch(capability, ledger, space, layouts,
+            vmcbs, count, group) == status);
+    REQUIRE(memcmp(group, &expected, sizeof(expected)) == 0);
+    REQUIRE(memcmp(launch_vmcbs_before, launch_vmcbs, sizeof(launch_vmcbs)) == 0);
+    REQUIRE(memcmp(launch_states_before, launch_states, sizeof(launch_states)) == 0);
+    REQUIRE(memcmp(launch_records_before, npt_records, sizeof(npt_records)) == 0);
+    REQUIRE(memcmp(launch_ledger_before, &npt_ledger, sizeof(launch_ledger_before)) == 0);
+    REQUIRE(memcmp(npt_tables_before, npt_tables, sizeof(npt_tables)) == 0);
+    REQUIRE(memcmp(npt_space_before, &npt_test_space, sizeof(npt_space_before)) == 0);
+    return 0;
+}
+
+/* After a refused launch no LP can be marked active, and the rollback
+ * releases every LP that reported, the highest index first. */
+static int launch_rolls_back(lapisid_lp_group *group, uint32_t reported_mask)
+{
+    lp_cleanup_log log;
+    size_t released = 0;
+    uint32_t lp;
+    memset(&log, 0, sizeof(log));
+    log.fail_index = UINT32_MAX;
+    REQUIRE(lapisid_lp_group_mark_active(group, 0) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_lp_group_mark_active(group, 1) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_lp_group_rollback(group, record_lp_cleanup, &log) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(group->phase == LAPISID_LP_GROUP_ROLLED_BACK &&
+            group->prepared_count == 0 && group->active_count == 0);
+    for (lp = 2u; lp > 0; --lp) {
+        if (((reported_mask >> (lp - 1u)) & 1u) != 0u) {
+            REQUIRE(released < log.count && log.visited[released] == lp - 1u);
+            released++;
+        }
+    }
+    REQUIRE(log.count == released);
+    for (lp = 0; lp < 2u; ++lp)
+        REQUIRE(launch_states[lp].phase == LAPISID_LP_EMPTY);
+    return 0;
+}
+
+static int test_vmcb_check_launch(void)
+{
+    static const uint8_t wrong_flush[3] = {0x00, 0x01, 0x07};
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const lapisid_status unsupported = LAPISID_STATUS_UNSUPPORTED;
+    const lapisid_status absent = LAPISID_STATUS_NOT_INITIALIZED;
+    const uint32_t unknown = LAPISID_LP_INDEX_UNKNOWN;
+    const uint32_t shared = LAPISID_LP_INDEX_UNKNOWN;
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_svm_capability bad;
+    lapisid_svm_capability sme;
+    lapisid_vmcb_control_layout layouts[2];
+    const lapisid_vmcb *vmcbs[2];
+    lapisid_lp_group group;
+    lapisid_lp_group before;
+    lapisid_npt_space copy;
+    lapisid_page_ledger moved;
+    uint8_t other_policy = 0xa5;
+    uint64_t saved;
+    uint32_t lp;
+    uint32_t i;
+    REQUIRE(npt_build_fixture(NPT_TEST_NEEDED, &capability, &legacy) == 0);
+    REQUIRE(npt_test_space.root_pa == NPT_TEST_POOL_PA);
+
+    /* Both LPs prepared from one space with the lab capability: OK without
+     * a write. Each VMCB names the root as N_CR3 (0B0h) and holds the first
+     * flush 03h (05Ch); then every LP may be marked active. */
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, ok, 0) == 0);
+    for (lp = 0; lp < 2u; ++lp) {
+        REQUIRE(launch_vmcbs[lp].bytes[0x05c] == 0x03);
+        for (i = 0; i < 8u; ++i)
+            REQUIRE(launch_vmcbs[lp].bytes[0x0b0 + i] ==
+                    (uint8_t)(NPT_TEST_POOL_PA >> (8u * i)));
+    }
+    REQUIRE(lapisid_lp_group_mark_active(&group, 0) == ok);
+    REQUIRE(lapisid_lp_group_mark_active(&group, 1) == ok);
+    REQUIRE(group.phase == LAPISID_LP_GROUP_ACTIVE);
+    /* A second launch of a running group is refused and rolls it back. */
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+
+    /* Without FlushByAsid the first flush is 01h, which passes; under the
+     * lab capability 01h is not the first flush. VMCBs with 03h fail the
+     * legacy capability's control check. */
+    REQUIRE(launch_setup(&legacy, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_vmcbs[0].bytes[0x05c] == 0x01 &&
+            launch_vmcbs[1].bytes[0x05c] == 0x01);
+    REQUIRE(launch_expect(&legacy, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, ok, 0) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 0) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&legacy, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 0) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+
+    /* No group: refused, and nothing anywhere is written. */
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    memcpy(&before, &group, sizeof(before));
+    memcpy(launch_vmcbs_before, launch_vmcbs, sizeof(launch_vmcbs));
+    memcpy(launch_states_before, launch_states, sizeof(launch_states));
+    REQUIRE(lapisid_vmcb_check_launch(&capability, &npt_ledger,
+            &npt_test_space, layouts, vmcbs, 2, (lapisid_lp_group *)0) ==
+            invalid);
+    REQUIRE(memcmp(&group, &before, sizeof(group)) == 0);
+    REQUIRE(memcmp(launch_vmcbs_before, launch_vmcbs, sizeof(launch_vmcbs)) == 0);
+    REQUIRE(memcmp(launch_states_before, launch_states, sizeof(launch_states)) == 0);
+    /* Every other NULL argument and every LP count but the group's. */
+    for (i = 0; i < 8u; ++i) {
+        const lapisid_svm_capability *c = &capability;
+        const lapisid_page_ledger *l = &npt_ledger;
+        const lapisid_npt_space *s = &npt_test_space;
+        const lapisid_vmcb_control_layout *y = layouts;
+        const lapisid_vmcb *const *v = vmcbs;
+        uint32_t n = 2;
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        switch (i) {
+        case 0: c = (const lapisid_svm_capability *)0; break;
+        case 1: l = (const lapisid_page_ledger *)0; break;
+        case 2: s = (const lapisid_npt_space *)0; break;
+        case 3: y = (const lapisid_vmcb_control_layout *)0; break;
+        case 4: v = (const lapisid_vmcb *const *)0; break;
+        case 5: n = 0; break;
+        case 6: n = 1; break;
+        default: n = 3; break;
+        }
+        REQUIRE(launch_expect(c, l, s, y, v, n, &group, invalid, unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    }
+    /* The LP count limit: at LAPISID_LP_MAX_COUNT the check goes on and
+     * finds LP 2 missing; one more is refused before any LP record. */
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    memset(launch_many_states, 0, sizeof(launch_many_states));
+    memcpy(launch_many_states, launch_states, sizeof(launch_states));
+    group.states = launch_many_states;
+    group.logical_processor_count = LAPISID_LP_MAX_COUNT;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, LAPISID_LP_MAX_COUNT, &group, absent, 2) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    group.states = launch_many_states;
+    group.logical_processor_count = LAPISID_LP_MAX_COUNT + 1u;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, LAPISID_LP_MAX_COUNT + 1u, &group, invalid, unknown) == 0);
+    /* A damaged group that counts no LP is refused like a count of 0. */
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    group.logical_processor_count = 0;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 0, &group, invalid, unknown) == 0);
+    group.logical_processor_count = 2;
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    /* A capability the gate could not produce, judged before the group:
+     * UNSUPPORTED also for a VMX group. */
+    bad = capability;
+    bad.asid_count = 1;
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&bad, &npt_ledger, &npt_test_space, layouts, vmcbs,
+            2, &group, unsupported, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_VMX, npt_test_space.root_pa,
+            3u, layouts) == 0);
+    REQUIRE(launch_expect(&bad, &npt_ledger, &npt_test_space, layouts, vmcbs,
+            2, &group, unsupported, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+
+    /* The group: VMX, another root, no policy, no states. */
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_VMX, npt_test_space.root_pa,
+            3u, layouts) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_SVM,
+            npt_pool[1].physical_address, 3u, layouts) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    group.immutable_policy = (const void *)0;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    group.states = (lapisid_lp_state *)0;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    group.states = launch_states;
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    /* An LP that failed its own step 2 already requested the rollback: the
+     * check refuses the group and keeps that first failure; a rolled-back
+     * group is refused and stays as it is. */
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(lapisid_lp_group_fail(&group, 1, unsupported) == ok);
+    memcpy(&before, &group, sizeof(before));
+    REQUIRE(lapisid_vmcb_check_launch(&capability, &npt_ledger,
+            &npt_test_space, layouts, vmcbs, 2, &group) == audit);
+    REQUIRE(memcmp(&group, &before, sizeof(group)) == 0);
+    REQUIRE(group.launch_failure == unsupported &&
+            group.failed_logical_processor == 1);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    memcpy(&before, &group, sizeof(before));
+    REQUIRE(lapisid_vmcb_check_launch(&capability, &npt_ledger,
+            &npt_test_space, layouts, vmcbs, 2, &group) == audit);
+    REQUIRE(memcmp(&group, &before, sizeof(group)) == 0);
+
+    /* The LP records: an LP that never reported, the first LP in index
+     * order; an LP marked active before the rendezvous; each field of a
+     * prepared record changed; swapped control pages; the counters. */
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_SVM, npt_test_space.root_pa,
+            1u, layouts) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, absent, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 1u) == 0);
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_SVM, npt_test_space.root_pa,
+            2u, layouts) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, absent, 0) == 0);
+    REQUIRE(launch_rolls_back(&group, 2u) == 0);
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_SVM, npt_test_space.root_pa,
+            0u, layouts) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, absent, 0) == 0);
+    REQUIRE(launch_rolls_back(&group, 0u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(lapisid_lp_group_mark_active(&group, 0) == ok);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 0) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    for (i = 0; i < 6u; ++i) {
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        switch (i) {
+        case 0: launch_states[1].phase = (lapisid_lp_phase)7; break;
+        case 1: launch_states[1].logical_processor_index = 0; break;
+        case 2: launch_states[1].backend = LAPISID_BACKEND_VMX; break;
+        case 3: launch_states[1].immutable_policy = &other_policy; break;
+        case 4:
+            launch_states[1].translation_root_pa = npt_pool[1].physical_address;
+            break;
+        default:
+            launch_states[1].control_page_pa = UINT64_C(0x08040000);
+            break;
+        }
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, audit, 1) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    }
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_SVM, npt_test_space.root_pa,
+            0u, layouts) == 0);
+    REQUIRE(lapisid_lp_group_mark_prepared(&group, 0, layouts[1].vmcb_pa) == ok);
+    REQUIRE(lapisid_lp_group_mark_prepared(&group, 1, layouts[0].vmcb_pa) == ok);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 0) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    group.prepared_count = 3;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    group.active_count = 1;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+
+    /* The binding, once for the group: a table entry changed, an unbuilt
+     * space, one table page more in the ledger, another effective width,
+     * and a ledger that serves more LPs than the group has. */
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    saved = npt_tables[7].entries[0];
+    npt_tables[7].entries[0] = saved ^ UINT64_C(0x2);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    npt_tables[7].entries[0] = saved;
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    copy = npt_test_space;
+    copy.built = 0;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &copy, layouts, vmcbs, 2,
+            &group, invalid, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(lapisid_page_ledger_claim(&npt_ledger, UINT64_C(0x08050000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(lapisid_page_ledger_release(&npt_ledger, UINT64_C(0x08050000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    svm_test_captures(16);
+    for (i = 0; i < 16u; ++i)
+        svm_captures[i].syscfg = LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN;
+    REQUIRE(svm_gate_passes(16, &sme) == 0);
+    REQUIRE(sme.npt_change_tlb_control == 0x03);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&sme, &npt_ledger, &npt_test_space, layouts, vmcbs,
+            2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    moved = npt_ledger;
+    moved.logical_processor_count = 3;
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &moved) == ok);
+    REQUIRE(launch_expect(&capability, &moved, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+
+    /* Each LP's VMCB: missing, the same page as a lower LP's, a changed
+     * intercept or N_CR3, a layout the control check refuses, N_CR3 of
+     * another table in both layout and VMCB, and a TLB_CONTROL other than
+     * the first flush. The lowest failing LP is reported. */
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    vmcbs[0] = (const lapisid_vmcb *)0;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, invalid, 0) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    vmcbs[1] = (const lapisid_vmcb *)0;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, invalid, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    vmcbs[1] = vmcbs[0];
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layouts[1], vmcbs[1]) ==
+            ok);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, invalid, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    launch_vmcbs[1].bytes[0x00e] ^= 0x04; /* the CPUID intercept, bit 18 */
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    launch_vmcbs[1].bytes[0x0b1] ^= 0x10; /* N_CR3 now table 1 */
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    layouts[1].guest_asid = 0;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, invalid, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    layouts[1].nested_cr3_pa = npt_pool[1].physical_address;
+    REQUIRE(launch_vmcb_ready(&capability, layouts, 1) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    for (i = 0; i < 3u; ++i) {
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        launch_vmcbs[1].bytes[0x05c] = wrong_flush[i];
+        REQUIRE(lapisid_vmcb_check_control(&capability, &layouts[1],
+                vmcbs[1]) == ok);
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, audit, 1) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    }
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    launch_vmcbs[0].bytes[0x05c] = 0x00;
+    launch_vmcbs[1].bytes[0x05c] = 0x00;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 0) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+
+    /* The claims: LP 1's MSRPM on a free page, its IOPM not at the claim's
+     * start, its VMCB on a free page, and the two VMCBs swapped between the
+     * LPs, each consistently in layout, VMCB and LP record. */
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    layouts[1].msrpm_pa = UINT64_C(0x08040000);
+    REQUIRE(launch_vmcb_ready(&capability, layouts, 1) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    layouts[1].iopm_pa = UINT64_C(0x08033000);
+    REQUIRE(launch_vmcb_ready(&capability, layouts, 1) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    layouts[1].vmcb_pa = UINT64_C(0x08040000);
+    REQUIRE(launch_vmcb_ready(&capability, layouts, 1) == 0);
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_SVM, npt_test_space.root_pa,
+            3u, layouts) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    layouts[0].vmcb_pa = UINT64_C(0x08021000);
+    layouts[1].vmcb_pa = UINT64_C(0x08020000);
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_SVM, npt_test_space.root_pa,
+            3u, layouts) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 0) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+
+    /* After all of that the unchanged setup still launches. */
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, ok, 0) == 0);
+    return 0;
+}
+
 static int test_latency_policy(void)
 {
     uint64_t samples[LAPISID_LATENCY_SAMPLE_COUNT];
@@ -6762,8 +7261,9 @@ int main(void)
     REQUIRE(test_npt_space_widths() == 0);
     REQUIRE(test_npt_space_range_edges() == 0);
     REQUIRE(test_npt_space_binding() == 0);
+    REQUIRE(test_vmcb_check_launch() == 0);
     REQUIRE(test_latency_policy() == 0);
     REQUIRE(test_uefi_exit_status() == 0);
-    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space (built, audited and ledger-bound host-side only; never published), latency statistics/budget and UEFI exit status (not hardware activation)");
+    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published), latency statistics/budget and UEFI exit status (not hardware activation)");
     return 0;
 }

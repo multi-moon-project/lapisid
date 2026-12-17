@@ -239,7 +239,9 @@ typedef struct {
  *   first VMRUN on an ASID and after every NPT change that decreases a
  *   permission, clears a present bit or changes a translation; section
  *   15.16.1 allows only 011b or 001b there, never 07h. It writes 00h only
- *   after a VMRUN has consumed that flush.
+ *   after a VMRUN has consumed that flush. At launch,
+ *   lapisid_vmcb_check_launch requires exactly npt_change_tlb_control in
+ *   every LP's VMCB.
  */
 
 /*
@@ -342,13 +344,67 @@ lapisid_status lapisid_vmcb_check_ownership(
  *   capability's effective width;
  * - N_CR3 is the space's root, and the VMCB, MSRPM and IOPM are claimed
  *   as in lapisid_vmcb_check_ownership (AUDIT_REQUIRED otherwise).
- * Writes nothing. Every LP's layout passes this with the same space
- * before any LP is released to its first VMRUN (npt_space.h).
+ * Writes nothing. Each LP runs it for its own layout before it reports
+ * to the launch rendezvous; lapisid_vmcb_check_launch then checks every LP
+ * together before any LP is released to its first VMRUN.
  */
 lapisid_status lapisid_vmcb_check_npt_ownership(
     const lapisid_svm_capability *capability,
     const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
     const lapisid_vmcb_control_layout *layout,
     uint32_t logical_processor_index);
+
+/*
+ * The design B launch decision (docs/18 section 9.4, step 3). The BSP runs
+ * it once, after every LP has run lapisid_vmcb_initialize_control,
+ * lapisid_vmcb_check_control and lapisid_vmcb_check_npt_ownership for its
+ * own layout and has been marked PREPARED in group with layouts[i].vmcb_pa
+ * as its control page, and before any LP executes VMRUN. vmcbs[i] is LP
+ * i's VMCB as the BSP reads it, that is the page at layouts[i].vmcb_pa
+ * (VA = PA). It returns OK only if, in this order:
+ * 1. group is not NULL (INVALID_ARGUMENT, and then nothing is written);
+ * 2. no other argument is NULL and logical_processor_count is the group's
+ *    LP count, 1..LAPISID_LP_MAX_COUNT (INVALID_ARGUMENT);
+ * 3. the capability is one the gate could produce (UNSUPPORTED);
+ * 4. the group is an SVM group still PREPARING, with states and a policy,
+ *    whose translation root is the space's root (AUDIT_REQUIRED);
+ * 5. every LP, in index order, was marked PREPARED (NOT_INITIALIZED for an
+ *    LP that never reported, AUDIT_REQUIRED for any other phase, such as
+ *    an LP marked active before the rendezvous) and its record holds its
+ *    own index, SVM, the group's policy and root, and layouts[i].vmcb_pa
+ *    as its control page (AUDIT_REQUIRED); then the group counts every LP
+ *    as prepared and none as active (AUDIT_REQUIRED);
+ * 6. the space is still bound to capability and ledger
+ *    (lapisid_npt_space_check_binding, whose status is returned), checked
+ *    once for the whole group, and the ledger serves exactly the group's
+ *    LPs (AUDIT_REQUIRED);
+ * 7. for every LP i in index order: vmcbs[i] is no lower LP's pointer
+ *    (INVALID_ARGUMENT); the VMCB passes lapisid_vmcb_check_control for
+ *    layouts[i] (whose status is returned, INVALID_ARGUMENT for NULL);
+ *    layouts[i] names the space's root as N_CR3, the VMCB's TLB_CONTROL is
+ *    exactly the capability's first flush (npt_change_tlb_control), and
+ *    the VMCB, MSRPM and IOPM are claimed as lapisid_vmcb_check_npt_ownership
+ *    requires (AUDIT_REQUIRED).
+ * So every LP publishes the same N_CR3, the same MSRPM and IOPM (the ledger
+ * admits one claim of each) and a first VMRUN that flushes this guest's
+ * TLB entries, and no LP has run the guest yet.
+ * On every failure with a non-NULL group the failure is recorded there
+ * (lapisid_lp_group_fail) against the first failing LP, or
+ * LAPISID_LP_INDEX_UNKNOWN when no single LP is at fault, so no LP can be
+ * marked active any more and the caller rolls back every LP
+ * (lapisid_lp_group_rollback). A group that already failed keeps its first
+ * failure. Nothing else is written: the VMCBs, ledger, space and tables are
+ * only read. After OK the caller releases every LP; each LP marks itself
+ * active only after its own first VMRUN succeeded, and the runtime writes
+ * TLB_CONTROL 00h only after that VMRUN has consumed the flush. The IPIs,
+ * the wait with its timeout and the serialization of the reports into the
+ * group are the runtime launcher's, which does not exist yet.
+ */
+lapisid_status lapisid_vmcb_check_launch(
+    const lapisid_svm_capability *capability,
+    const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
+    const lapisid_vmcb_control_layout *layouts,
+    const lapisid_vmcb *const *vmcbs, uint32_t logical_processor_count,
+    lapisid_lp_group *group);
 
 #endif

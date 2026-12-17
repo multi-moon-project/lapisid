@@ -597,3 +597,70 @@ Setelah penyalinan ke live: 13 file live lama dicadangkan ke `lapisid-work/live_
 | `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Komit `35ebc88` di cabang `p7c-step4-npt-design-b` (didorong ke `origin`, bukan `main`).
+
+## P7c langkah 4 (desain B) — keputusan launch seluruh LP, host-side (2026-12-17)
+
+Potongan kedua desain B adalah keputusan rendezvous BSP sebelum VMRUN pertama (`docs/18` §9.4 langkah 3). Keputusan itu memeriksa tiga hal:
+
+- semua LP sudah melapor ke grup P7a dan belum ada yang aktif;
+- binding space diperiksa sekali untuk seluruh grup;
+- setiap VMCB mempublikasikan N_CR3 = root yang sama, dengan TLB_CONTROL tepat flush pertama.
+
+Setiap penolakan dicatat ke grup, sehingga tidak ada LP yang dapat ditandai aktif dan seluruh LP di-rollback. IPI, penantian dengan timeout, serialisasi laporan LP dan VMRUN belum ada.
+
+### Pemeriksaan sebelum perubahan
+
+- Kode yang diubah dan dependensinya dibaca: `lp_state.{h,c}` (P7a), `vmcb.{h,c}`, `page_ownership.h`, `npt_space.h`, serta `docs/18` §8.5 dan §9.4.
+- P7a sengaja tanpa rendezvous. `mark_active` hanya mewajibkan grup `PREPARING` dan LP `PREPARED`, dan test P7a memodelkan LP aktif di samping LP yang belum prepared, yaitu kegagalan setelah sebagian LP diluncurkan. Karena itu tidak ada gerbang rilis baru di P7a, dan semantik P7a tidak berubah. Keputusan launch memakai grup P7a apa adanya, dan penolakan dicatat lewat `lapisid_lp_group_fail`, yang membuat `mark_active` ditolak.
+- Memanggil `check_npt_ownership` per LP di BSP berarti mengaudit seluruh space sekali per LP. Aturan klaim VMCB/MSRPM/IOPM dipindah ke satu helper statis yang dipakai keduanya, dan binding diperiksa sekali.
+- Ledger hanya menerima satu klaim MSRPM dan satu klaim IOPM, sehingga kesamaan peta antar LP sudah tersirat dari pemeriksaan klaim. Pemeriksaan kesamaan tersendiri hanya akan menjadi mutan ekuivalen, jadi tidak ditambahkan.
+- Tidak ada defect baru di kode lama yang dibaca.
+
+### Yang diimplementasikan
+
+- **`lapisid_vmcb_check_launch`** (`vmcb.{h,c}`). Urutan dan status ada di `docs/18` §9.4. Kegagalan dicatat ke grup terhadap LP pertama yang gagal, atau `LAPISID_LP_INDEX_UNKNOWN`. Grup yang sudah gagal mempertahankan kegagalan pertamanya. Selain catatan itu, tidak ada yang ditulis.
+- **`npt_claims_hold`** (statis di `vmcb.c`). Aturan klaim yang kini dipakai `check_npt_ownership` dan `check_launch`. Perilaku `check_npt_ownership` tidak berubah: semua test lama lulus, dan kedelapan mutannya mati.
+- **Dokumentasi.** Komentar `vmcb.h` (urutan launch dan kewajiban TLB_CONTROL) dan `npt_space.h` (publikasi), `docs/18` §8.5 dan §9 (status, tabel API, §9.4–§9.7), serta `CHECKPOINT.md`.
+
+### Bukti
+
+- **Test.** `test_vmcb_check_launch` dan lima helper. Jumlah `REQUIRE` naik dari 1730 ke 1910, dan fungsi test dari 46 ke 47. Cakupannya ada di `docs/18` §9.6. Setiap kasus gagal memeriksa status, LP yang dicatat, tidak adanya tulisan ke VMCB, record LP, ledger, space dan tabel, serta rollback seluruh LP.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_launch.py`, di luar repo. Ada 47 mutan, dan semuanya mati dengan verdict identik di Clang 16.0.6 dan GCC 13.2.0. Empat di antaranya mati karena akses NULL.
+  - Run pertama (48 mutan) menemukan pemeriksaan NULL VMCB yang ekuivalen, karena `check_control` sudah menolak NULL dengan status dan LP yang sama. Pemeriksaan itu dihapus.
+  - Satu snippet mutan juga cocok di `check_ownership` P7b, sehingga mutannya tidak jalan. Snippet diperbaiki, dan mutannya mati di run ketiga.
+  - Dua celah test ditemukan saat merencanakan mutan dan ditutup sebelum run: grup rusak dengan jumlah LP 0, dan capability yang dinilai sebelum grup.
+
+### Risiko dan belum diimplementasikan
+
+- **Bagian runtime belum ada.** IPI, penantian dengan timeout, serialisasi laporan LP ke grup, VMRUN, `mark_active` setelah VMRUN, dan penulisan TLB_CONTROL 00h.
+- **VA = PA untuk `vmcbs[i]`.** Pointer ganda ditolak, tetapi kecocokan pointer dengan `layouts[i].vmcb_pa` tidak dapat diperiksa host-side (`docs/18` §9.5).
+- **Di luar keputusan launch.** Isi MSRPM/IOPM tidak diperiksa ulang di rendezvous (`docs/18` §8.5 langkah 1), dan host save area per LP belum termasuk.
+- **Berikutnya.** Region dari memory map UEFI dan MTRR tanpa halaman local APIC, kewajiban NXE/PAT/LA57 host, dan GATE4-01(a): pencocokan capture dengan daftar LP firmware.
+  - Untuk GATE4-01(a), halaman spesifikasi resmi (ACPI MADT, UEFI PI MP Services) di uefi.org menolak fetch otomatis (HTTP 403). Field yang dipakai harus dikutip dari salinan spesifikasi yang dapat dibaca, bukan dari ingatan.
+- **Tidak berubah.** Keputusan IOIO_PROT (`docs/18` §8.8) dan IOMMU/DMA.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, sebelum penyalinan ke live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Setelah penyalinan ke live: 7 file live lama dicadangkan ke `lapisid-work/live_backup_19` beserta SHA-256-nya, lalu `diff -rq` menunjukkan live identik byte dengan staging (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`). Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`. Ketiga run native mencetak baris PASS yang menyebut keputusan launch seluruh LP.
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |

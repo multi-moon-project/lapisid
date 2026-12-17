@@ -238,6 +238,27 @@ lapisid_status lapisid_vmcb_check_ownership(
     return status;
 }
 
+/* The VMCB is LP logical_processor_index's one-page CONTROL_PAGE claim, the
+ * MSRPM the shared two-page MSR_PERMISSION_MAP claim and the IOPM the shared
+ * three-page IO_PERMISSION_MAP claim, each starting at the layout's
+ * address. On a ledger that passes lapisid_page_ledger_audit, which admits
+ * one claim of each map, every LP for which this holds names the same
+ * MSRPM and IOPM. */
+static int npt_claims_hold(const lapisid_page_ledger *ledger,
+                           const lapisid_vmcb_control_layout *layout,
+                           uint32_t logical_processor_index)
+{
+    return lapisid_page_ledger_check_claim(ledger, layout->vmcb_pa,
+               LAPISID_PAGE_CONTROL_PAGE, logical_processor_index, 1u) ==
+               LAPISID_STATUS_OK &&
+        lapisid_page_ledger_check_claim(ledger, layout->msrpm_pa,
+               LAPISID_PAGE_MSR_PERMISSION_MAP, LAPISID_LP_INDEX_UNKNOWN,
+               2u) == LAPISID_STATUS_OK &&
+        lapisid_page_ledger_check_claim(ledger, layout->iopm_pa,
+               LAPISID_PAGE_IO_PERMISSION_MAP, LAPISID_LP_INDEX_UNKNOWN,
+               3u) == LAPISID_STATUS_OK;
+}
+
 lapisid_status lapisid_vmcb_check_npt_ownership(
     const lapisid_svm_capability *capability,
     const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
@@ -257,16 +278,100 @@ lapisid_status lapisid_vmcb_check_npt_ownership(
     status = lapisid_npt_space_check_binding(space, capability, ledger);
     if (status != LAPISID_STATUS_OK)
         return status;
-    if (layout->nested_cr3_pa != space->root_pa)
+    if (layout->nested_cr3_pa != space->root_pa ||
+        !npt_claims_hold(ledger, layout, logical_processor_index))
         return LAPISID_STATUS_AUDIT_REQUIRED;
-    status = lapisid_page_ledger_check_claim(ledger, layout->vmcb_pa,
-        LAPISID_PAGE_CONTROL_PAGE, logical_processor_index, 1u);
-    if (status == LAPISID_STATUS_OK)
-        status = lapisid_page_ledger_check_claim(ledger, layout->msrpm_pa,
-            LAPISID_PAGE_MSR_PERMISSION_MAP, LAPISID_LP_INDEX_UNKNOWN, 2u);
-    if (status == LAPISID_STATUS_OK)
-        status = lapisid_page_ledger_check_claim(ledger, layout->iopm_pa,
-            LAPISID_PAGE_IO_PERMISSION_MAP, LAPISID_LP_INDEX_UNKNOWN, 3u);
-    return status == LAPISID_STATUS_OK ? LAPISID_STATUS_OK :
-        LAPISID_STATUS_AUDIT_REQUIRED;
+    return LAPISID_STATUS_OK;
+}
+
+/* Records a refused launch in the group and returns its status. A group
+ * that already failed keeps its first failure; a group that was rolled back
+ * refuses the report and cannot mark an LP active anyway. */
+static lapisid_status launch_refused(lapisid_lp_group *group,
+                                     uint32_t logical_processor_index,
+                                     lapisid_status status)
+{
+    (void)lapisid_lp_group_fail(group, logical_processor_index, status);
+    return status;
+}
+
+lapisid_status lapisid_vmcb_check_launch(
+    const lapisid_svm_capability *capability,
+    const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
+    const lapisid_vmcb_control_layout *layouts,
+    const lapisid_vmcb *const *vmcbs, uint32_t logical_processor_count,
+    lapisid_lp_group *group)
+{
+    const uint32_t unknown = LAPISID_LP_INDEX_UNKNOWN;
+    lapisid_status status;
+    uint32_t i;
+    uint32_t j;
+    if (group == (lapisid_lp_group *)0)
+        return LAPISID_STATUS_INVALID_ARGUMENT;
+    if (capability == (const lapisid_svm_capability *)0 ||
+        ledger == (const lapisid_page_ledger *)0 ||
+        space == (const lapisid_npt_space *)0 ||
+        layouts == (const lapisid_vmcb_control_layout *)0 ||
+        vmcbs == (const lapisid_vmcb *const *)0 ||
+        logical_processor_count == 0 ||
+        logical_processor_count > LAPISID_LP_MAX_COUNT ||
+        logical_processor_count != group->logical_processor_count)
+        return launch_refused(group, unknown,
+                              LAPISID_STATUS_INVALID_ARGUMENT);
+    if (!capability_is_usable(capability))
+        return launch_refused(group, unknown, LAPISID_STATUS_UNSUPPORTED);
+    /* The group: SVM, still collecting reports, with a policy, and the
+     * space's root as the root every LP was prepared with. */
+    if (group->backend != LAPISID_BACKEND_SVM ||
+        group->phase != LAPISID_LP_GROUP_PREPARING ||
+        group->states == (lapisid_lp_state *)0 ||
+        group->immutable_policy == (const void *)0 ||
+        group->translation_root_pa != space->root_pa)
+        return launch_refused(group, unknown,
+                              LAPISID_STATUS_AUDIT_REQUIRED);
+    /* Every LP reported and none has been launched: an LP marked active
+     * before this check ran VMRUN before the rendezvous. */
+    for (i = 0; i < logical_processor_count; ++i) {
+        const lapisid_lp_state *state = &group->states[i];
+        if (state->phase == LAPISID_LP_EMPTY)
+            return launch_refused(group, i, LAPISID_STATUS_NOT_INITIALIZED);
+        if (state->phase != LAPISID_LP_PREPARED ||
+            state->logical_processor_index != i ||
+            state->backend != LAPISID_BACKEND_SVM ||
+            state->immutable_policy != group->immutable_policy ||
+            state->translation_root_pa != group->translation_root_pa ||
+            state->control_page_pa != layouts[i].vmcb_pa)
+            return launch_refused(group, i, LAPISID_STATUS_AUDIT_REQUIRED);
+    }
+    if (group->prepared_count != logical_processor_count ||
+        group->active_count != 0)
+        return launch_refused(group, unknown,
+                              LAPISID_STATUS_AUDIT_REQUIRED);
+    /* One binding check for the whole group, right before the release. */
+    status = lapisid_npt_space_check_binding(space, capability, ledger);
+    if (status != LAPISID_STATUS_OK)
+        return launch_refused(group, unknown, status);
+    if (ledger->logical_processor_count != logical_processor_count)
+        return launch_refused(group, unknown,
+                              LAPISID_STATUS_AUDIT_REQUIRED);
+    for (i = 0; i < logical_processor_count; ++i) {
+        const lapisid_vmcb *vmcb = vmcbs[i];
+        /* A pointer repeated from a lower LP would leave this LP's own page
+         * unchecked. lapisid_vmcb_check_control refuses a NULL VMCB with
+         * INVALID_ARGUMENT before vmcb is read here. */
+        for (j = 0; j < i; ++j) {
+            if (vmcbs[j] == vmcb)
+                return launch_refused(group, i,
+                                      LAPISID_STATUS_INVALID_ARGUMENT);
+        }
+        status = lapisid_vmcb_check_control(capability, &layouts[i], vmcb);
+        if (status != LAPISID_STATUS_OK)
+            return launch_refused(group, i, status);
+        if (layouts[i].nested_cr3_pa != space->root_pa ||
+            vmcb->bytes[LAPISID_VMCB_TLB_CONTROL] !=
+                capability->npt_change_tlb_control ||
+            !npt_claims_hold(ledger, &layouts[i], i))
+            return launch_refused(group, i, LAPISID_STATUS_AUDIT_REQUIRED);
+    }
+    return LAPISID_STATUS_OK;
 }

@@ -336,8 +336,8 @@ Kewajiban pemanggil yang tidak dapat diperiksa di sini:
 Urutan launch (kode launch belum ada):
 
 1. BSP mengklaim MSR_PERMISSION_MAP (2 halaman) dan IO_PERMISSION_MAP (3 halaman), memetakannya VA = PA, WB dan C-bit 0, lalu memanggil `initialize` dan `check` untuk kedua peta sebelum AP dimulai.
-2. Setiap LP menjalankan `lapisid_vmcb_initialize_control`, `lapisid_vmcb_check_ownership`, kedua `check` peta dan `lapisid_vmcb_check_control`, lalu melapor ke rendezvous launch (desain B, §6). TLB_CONTROL untuk VMRUN pertama sudah ditulis `initialize_control` (flush capability).
-3. Tidak ada LP yang menjalankan VMRUN sebelum semua LP melapor `OK`. Satu hasil selain `OK` me-rollback semua LP sebelum ada VMRUN. Tidak ada peta cadangan, status parsial atau percobaan ulang dengan peta lain.
+2. Setiap LP menjalankan `lapisid_vmcb_initialize_control`, `lapisid_vmcb_check_ownership` (pada desain B `lapisid_vmcb_check_npt_ownership`, §9.4), kedua `check` peta dan `lapisid_vmcb_check_control`, lalu melapor ke rendezvous launch (desain B, §6). TLB_CONTROL untuk VMRUN pertama sudah ditulis `initialize_control` (flush capability).
+3. Tidak ada LP yang menjalankan VMRUN sebelum semua LP melapor `OK`; pada desain B, BSP memutuskan dengan `lapisid_vmcb_check_launch` (§9.4). Satu hasil selain `OK` me-rollback semua LP sebelum ada VMRUN. Tidak ada peta cadangan, status parsial atau percobaan ulang dengan peta lain.
 4. Setelah launch, pemeriksaan isi peta dan `check_ownership` tidak dijalankan lagi, karena peta dan NPT (desain B) tidak berubah. Peta tidak ditulis lagi. `check_control` dirancang untuk dijalankan sebelum setiap VMRUN, termasuk re-entry setelah #VMEXIT (`vmcb.h`); biayanya ikut diukur bersama jalur exit (docs/15 §4).
 
 ### 8.6 Catatan untuk langkah 5 (belum diimplementasikan)
@@ -506,7 +506,7 @@ SYSCFG lab belum terukur.
 
 ## 9. Langkah 4 (desain B) — ruang alamat NPT lengkap (`src/vmm/svm/npt_space.{h,c}`)
 
-Status 2026-12-17: **host-side saja.** Modul ini membangun, mengaudit dan mengikat NPT lengkap ke ledger dan capability. Belum ada pemanggil di loader. Tidak ada yang menulis N_CR3 ke VMCB yang dijalankan, mengeksekusi VMRUN, melakukan flush TLB, atau menjalankan rendezvous. Builder empat tabel P7b tetap ada untuk test lama dan tidak dipakai untuk launch desain B.
+Status 2026-12-17: **host-side saja.** Modul ini membangun, mengaudit dan mengikat NPT lengkap ke ledger dan capability. Keputusan rendezvous untuk seluruh LP (`lapisid_vmcb_check_launch`, §9.4) juga host-side. Belum ada pemanggil di loader. Tidak ada yang mengirim IPI, menunggu LP, mengeksekusi VMRUN atau melakukan flush TLB. Builder empat tabel P7b tetap ada untuk test lama dan tidak dipakai untuk launch desain B.
 
 ### 9.1 Model
 
@@ -542,6 +542,7 @@ Region dengan tipe MTRR yang berbeda harus dipisah di batas tipe itu. MTRR denga
 | `lapisid_npt_space_check_binding` | Pemeriksaan ulang tepat sebelum publikasi: capability, audit space, audit ledger, SVM, kedua lebar, aturan lebar alamat, range sama dengan ledger dan pool tepat halaman tabel ledger |
 | `lapisid_page_ledger_check_table_pool` | Pool sama tepat dengan halaman `TRANSLATION_TABLE` ledger (satu halaman per klaim, LP `UNKNOWN`) |
 | `lapisid_vmcb_check_npt_ownership` | Padanan `check_ownership` untuk desain B: binding space, N_CR3 = root space, VMCB = `CONTROL_PAGE` LP itu, MSRPM dan IOPM = klaim bersama |
+| `lapisid_vmcb_check_launch` | Keputusan rendezvous BSP sebelum VMRUN pertama untuk seluruh LP (§9.4 langkah 3). Setiap penolakan dicatat ke grup P7a (`lapisid_lp_group_fail`), sehingga seluruh LP di-rollback |
 | `lapisid_svm_capability_check` | Aturan capability yang dulu statis di `vmcb.c`, kini diekspor tanpa perubahan logika |
 
 Build memeriksa input dalam urutan ini, dan status kegagalan pertama yang dipakai:
@@ -556,13 +557,25 @@ Build memeriksa input dalam urutan ini, dan status kegagalan pertama yang dipaka
 
 Semua pemeriksaan terjadi sebelum tulisan pertama. Bila build gagal, tidak ada tabel pool atau byte `*space` yang berubah.
 
-### 9.4 Urutan publikasi yang direncanakan (belum diimplementasikan)
+### 9.4 Urutan publikasi (langkah 3 diimplementasikan host-side)
 
-1. **BSP.** Gate kapabilitas seluruh LP dijalankan. Ledger diinisialisasi dengan lebar efektif, dan pool, VMCB, MSRPM serta IOPM diklaim. Region dibentuk dari memory map UEFI, dipecah di batas MTRR, tanpa halaman local APIC (kewajiban INIT §3). Lalu `required_tables`, build dan audit.
-2. **Setiap LP.** `lapisid_vmcb_initialize_control` dengan N_CR3 = `root_pa` dan TLB_CONTROL = flush pertama capability (03h dengan FlushByAsid, selain itu 01h). Lalu `check_control` dan `check_npt_ownership` untuk LP itu.
-3. **Rendezvous.** Tidak ada LP yang menjalankan VMRUN sebelum semua LP lolos langkah 2 dan BSP menjalankan `check_binding` sekali lagi. Bila satu LP gagal, seluruh LP di-rollback (P7a) tanpa VMRUN.
-4. **VMRUN pertama** di setiap LP mengonsumsi flush itu. Sesudahnya runtime menulis TLB_CONTROL 00h (`vmcb.h`).
+1. **BSP.** Gate kapabilitas seluruh LP dijalankan. Ledger diinisialisasi dengan lebar efektif dan jumlah LP grup, dan pool, VMCB, MSRPM serta IOPM diklaim. Region dibentuk dari memory map UEFI, dipecah di batas MTRR, tanpa halaman local APIC (kewajiban INIT §3). Lalu `required_tables`, build dan audit. Grup P7a diinisialisasi dengan `root_pa` sebagai root, dan kedua peta izin ditulis dan diperiksa (§8.5 langkah 1). *Belum diimplementasikan.*
+2. **Setiap LP.** `lapisid_vmcb_initialize_control` dengan N_CR3 = `root_pa` dan TLB_CONTROL = flush pertama capability (03h dengan FlushByAsid, selain itu 01h). Lalu `check_control` dan `check_npt_ownership` untuk LP itu. LP yang lolos dilaporkan dengan `lapisid_lp_group_mark_prepared(group, lp, vmcb_pa)`, dan LP yang gagal dengan `lapisid_lp_group_fail`. P7a tidak memakai operasi atomik, jadi laporan harus diserialisasi, misalnya setiap LP menulis slot miliknya dan BSP menerapkannya ke grup menurut urutan indeks. *Fungsi per LP ada; serialisasi belum.*
+3. **Rendezvous.** BSP menunggu semua LP dengan timeout. LP yang tidak melapor tetap `EMPTY`. Lalu BSP menjalankan `lapisid_vmcb_check_launch` sekali. Bila hasilnya `OK`, semua LP dilepas. Selain itu, grup sudah `ROLLBACK_REQUIRED` dan seluruh LP di-rollback dengan `lapisid_lp_group_rollback` tanpa VMRUN. *Keputusan ini diimplementasikan host-side; IPI dan penantian belum.*
+4. **VMRUN pertama** di setiap LP mengonsumsi flush itu. LP menandai dirinya aktif (`mark_active`) hanya setelah VMRUN-nya berhasil. Sesudahnya runtime menulis TLB_CONTROL 00h (`vmcb.h`). *Belum diimplementasikan.*
 5. **Setelah launch.** NPT tidak berubah dan tidak ada shootdown. Proteksi baru atau remap MMIO memerlukan teardown seluruh LP dan relaunch. Pool yang sedang dipublikasikan tidak dibangun ulang sebelum semua LP keluar dari guest secara permanen.
+
+`lapisid_vmcb_check_launch` memeriksa dalam urutan ini, dan status kegagalan pertama yang dipakai:
+
+1. `group` NULL: `INVALID_ARGUMENT`, tanpa tulisan apa pun.
+2. Argumen lain NULL, atau jumlah LP bukan jumlah grup atau di luar 1..4096: `INVALID_ARGUMENT`.
+3. Capability yang tidak mungkin keluar dari gate: `UNSUPPORTED`.
+4. Grup bukan SVM, tidak lagi `PREPARING`, tanpa `states` atau policy, atau root-nya bukan root space: `AUDIT_REQUIRED`.
+5. Per LP menurut urutan indeks: belum melapor (`EMPTY`) memberi `NOT_INITIALIZED`. Fase lain, misalnya LP yang ditandai aktif sebelum rendezvous, atau record yang bukan miliknya (indeks, backend, policy, root, halaman kontrol = `layouts[i].vmcb_pa`) memberi `AUDIT_REQUIRED`. Lalu penghitung grup harus menyatakan semua LP prepared dan tidak ada yang aktif (`AUDIT_REQUIRED`).
+6. `lapisid_npt_space_check_binding` sekali untuk seluruh grup (statusnya dikembalikan). Ledger harus melayani tepat jumlah LP grup (`AUDIT_REQUIRED`).
+7. Per LP menurut urutan indeks: pointer VMCB yang sama dengan pointer LP yang lebih rendah memberi `INVALID_ARGUMENT`. Lalu `lapisid_vmcb_check_control` (statusnya dikembalikan; pointer NULL memberi `INVALID_ARGUMENT`). Lalu N_CR3 layout = root space, TLB_CONTROL VMCB tepat `npt_change_tlb_control`, serta klaim VMCB, MSRPM dan IOPM seperti di `check_npt_ownership` (`AUDIT_REQUIRED`).
+
+Setiap kegagalan dengan grup tidak NULL dicatat ke grup terhadap LP pertama yang gagal, atau `LAPISID_LP_INDEX_UNKNOWN` bila tidak ada satu LP yang bersalah. Grup yang sudah gagal mempertahankan kegagalan pertamanya. Selain catatan itu, tidak ada yang ditulis. Ledger hanya menerima satu klaim MSRPM dan satu klaim IOPM, sehingga semua LP yang lolos memakai peta yang sama tanpa pemeriksaan kesamaan tersendiri. Isi kedua peta tidak dibaca di sini: peta diperiksa sekali oleh BSP sebelum AP dimulai dan tidak ditulis lagi (§8.5).
 
 ### 9.5 Kewajiban runtime yang tidak dapat diperiksa host-side
 
@@ -572,6 +585,8 @@ Semua pemeriksaan terjadi sebelum tulisan pertama. Bila build gagal, tidak ada t
 - RAM guest yang dapat memuat page table guest harus writable, karena walk tabel guest adalah tulisan user di level nested (§15.25.5).
 - Semua halaman LapisID, termasuk tabel ini dan daftar region, berada di range ledger, dan range itu tidak ada di memory map yang diberikan ke Windows.
 - Pool ditulis dan dibaca lewat mapping WB dengan C-bit 0 dan VA = PA. Tidak ada perangkat yang menulisnya lewat DMA (IOMMU adalah tahap tersendiri).
+- `vmcbs[i]` yang diperiksa `lapisid_vmcb_check_launch` adalah halaman di `layouts[i].vmcb_pa` (VA = PA), yaitu VMCB yang benar-benar dijalankan LP i. Pointer ganda ditolak, tetapi kecocokan VA dengan PA tidak dapat diperiksa host-side.
+- Laporan LP ke grup P7a diserialisasi, dan antara `check_launch` yang `OK` dan VMRUN pertama setiap LP tidak ada yang menulis VMCB, ledger, space atau tabel. Semua LP menunggu di rendezvous.
 
 ### 9.6 Bukti
 
@@ -586,11 +601,20 @@ Semua pemeriksaan terjadi sebelum tulisan pertama. Bila build gagal, tidak ada t
 - **Mutasi.** Ada 85 mutan: 69 pada `npt_space.c`, 5 pada `check_table_pool`, 7 pada `check_npt_ownership` dan 4 pada `capability_is_usable`/`lapisid_svm_capability_check`. Sebanyak 83 mati dan 2 ekuivalen, dengan verdict identik di Clang 16.0.6 dan GCC 13.2.0:
   - pemeriksaan urutan PA di build, karena `check_table_pool` memeriksanya lagi dengan status yang sama;
   - pemeriksaan ulang setelah walk build, yang tidak dapat dicapai karena walk build mengklasifikasi persis seperti walk hitung. Pemeriksaan itu dipertahankan sebagai pertahanan.
+- **Test keputusan launch.** `test_vmcb_check_launch` memakai dua LP fixture NPT. Setiap LP menjalankan langkah 2 sendiri, lalu dilaporkan ke grup P7a. Jumlah `REQUIRE` naik dari 1730 ke 1910, dan fungsi test dari 46 ke 47.
+  - Hasil `OK` tidak menulis apa pun. Byte VMCB 05Ch dan 0B0h..0B7h dibandingkan dengan nilai literal (03h, atau 01h tanpa FlushByAsid, dan root 0800_0000h). Sesudahnya kedua LP dapat ditandai aktif.
+  - Setiap langkah urutan §9.4 punya kasus gagal dengan status dan LP yang tepat. Yang dibandingkan: catatan kegagalan grup, dan tidak ada tulisan ke VMCB, record LP, ledger, record ledger, space atau tabel. Lalu `mark_active` ditolak untuk kedua LP, dan rollback melepas tepat LP yang melapor dengan indeks tertinggi lebih dulu.
+  - Kasusnya mencakup batas 4096 LP, grup yang sudah aktif, sudah gagal atau sudah di-rollback, LP yang ditandai aktif sebelum rendezvous, setiap field record LP, pointer VMCB ganda, TLB_CONTROL 00h/01h/07h, flush yang benar untuk capability lain, klaim yang salah, dan dua LP yang gagal bersama (yang dilaporkan LP terendah).
+- **Mutasi keputusan launch.** Ada 47 mutan: 8 pada `check_npt_ownership` yang direfaktor dan helper klaimnya, serta 39 pada `check_launch`. Semuanya mati, dengan verdict identik di Clang 16.0.6 dan GCC 13.2.0. Empat mati karena akses NULL, karena pemeriksaan yang dihapus adalah satu-satunya penjaga sebelum dereferensi yang dijalankan test: grup NULL, array VMCB NULL, `states` NULL, dan pointer VMCB NULL tanpa `check_control`.
+  - Saat merencanakan mutan ditemukan dua celah test, yang ditutup sebelum run: grup rusak dengan jumlah LP 0, dan capability yang dinilai sebelum grup (UNSUPPORTED juga untuk grup VMX).
+  - Run pertama menemukan satu mutan ekuivalen: pemeriksaan NULL VMCB yang eksplisit, karena `check_control` sudah menolak NULL dengan status dan LP yang sama. Pemeriksaan itu dihapus.
+  - Satu snippet mutan juga cocok di `check_ownership` P7b, sehingga mutannya tidak jalan. Snippet itu diperbaiki dan mutannya mati di run berikutnya.
 - **Gate wajib.** Hasilnya di `PROGRESS.md`.
 
 ### 9.7 Risiko terbuka
 
-- **Runtime belum ada.** Belum ada VMRUN, rendezvous, pengambilan memory map UEFI dan MTRR, maupun penulisan N_CR3 ke VMCB yang dijalankan.
+- **Runtime belum ada.** Keputusan launch sudah ada host-side (`lapisid_vmcb_check_launch`), tetapi belum ada VMRUN, IPI, penantian rendezvous dengan timeout, serialisasi laporan LP ke grup, pengambilan memory map UEFI dan MTRR, maupun penulisan N_CR3 ke VMCB yang dijalankan.
+- **Keputusan launch membaca VMCB lewat pointer pemanggil.** Pointer ganda ditolak, tetapi bahwa `vmcbs[i]` adalah halaman di `layouts[i].vmcb_pa` (VA = PA) adalah kewajiban runtime (§9.5). Isi MSRPM/IOPM tidak diperiksa ulang di rendezvous (§8.5 langkah 1), dan host save area (VM_HSAVE_PA) per LP belum termasuk pemeriksaan launch.
 - **Kewajiban §9.5 belum diperiksa kode** (NXE, LA57, PAT host, A/D di RAM tabel guest).
 - **Ukuran.** Pool paling banyak 65536 tabel (256 MiB). Memetakan seluruh 2^48 dengan leaf 2 MiB membutuhkan 262.657 tabel dan ditolak, jadi region harus terbatas pada RAM dan MMIO yang ada. Leaf 1 GiB tidak dipakai; dampaknya pada TLB diukur nanti.
 - **Entri tabel non-leaf** selalu R/W dan tanpa NX, sehingga izin ditentukan oleh leaf.
