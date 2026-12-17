@@ -295,15 +295,38 @@ static lapisid_status launch_refused(lapisid_lp_group *group,
     return status;
 }
 
+/* Every field, so that padding takes no part. */
+static int capability_equal(const lapisid_svm_capability *a,
+                            const lapisid_svm_capability *b)
+{
+    return a->logical_processor_count == b->logical_processor_count &&
+        a->svm_revision == b->svm_revision &&
+        a->asid_count == b->asid_count &&
+        a->svm_feature_ecx == b->svm_feature_ecx &&
+        a->svm_feature_edx == b->svm_feature_edx &&
+        a->physical_address_bits == b->physical_address_bits &&
+        a->effective_physical_address_bits ==
+            b->effective_physical_address_bits &&
+        a->guest_physical_address_bits == b->guest_physical_address_bits &&
+        a->memory_encryption_enabled == b->memory_encryption_enabled &&
+        a->c_bit_position == b->c_bit_position &&
+        a->npt_change_tlb_control == b->npt_change_tlb_control;
+}
+
 lapisid_status lapisid_vmcb_check_launch(
     const lapisid_svm_capability *capability,
     const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
-    const lapisid_mtrr_map *map, uint64_t host_pat,
+    const lapisid_svm_launch_evidence *evidence, uint64_t host_pat,
     const lapisid_vmcb_control_layout *layouts,
     const lapisid_vmcb *const *vmcbs, uint32_t logical_processor_count,
     lapisid_lp_group *group)
 {
     const uint32_t unknown = LAPISID_LP_INDEX_UNKNOWN;
+    lapisid_svm_capability derived;
+    lapisid_svm_gate_report gate_report;
+    lapisid_firmware_lp_report firmware_report;
+    lapisid_mtrr_map map;
+    lapisid_mtrr_map_report map_report;
     lapisid_status status;
     uint32_t i;
     uint32_t j;
@@ -312,12 +335,17 @@ lapisid_status lapisid_vmcb_check_launch(
     if (capability == (const lapisid_svm_capability *)0 ||
         ledger == (const lapisid_page_ledger *)0 ||
         space == (const lapisid_npt_space *)0 ||
-        map == (const lapisid_mtrr_map *)0 ||
+        evidence == (const lapisid_svm_launch_evidence *)0 ||
         layouts == (const lapisid_vmcb_control_layout *)0 ||
         vmcbs == (const lapisid_vmcb *const *)0 ||
         logical_processor_count == 0 ||
         logical_processor_count > LAPISID_LP_MAX_COUNT ||
-        logical_processor_count != group->logical_processor_count)
+        logical_processor_count != group->logical_processor_count ||
+        evidence->profile == (const lapisid_cpuid_reference_profile *)0 ||
+        evidence->svm_captures == (const lapisid_svm_lp_capture *)0 ||
+        evidence->mtrr_captures == (const lapisid_mtrr_lp_capture *)0 ||
+        evidence->processors == (const lapisid_firmware_processor *)0 ||
+        evidence->madt_processors == (const lapisid_madt_processor *)0)
         return launch_refused(group, unknown,
                               LAPISID_STATUS_INVALID_ARGUMENT);
     if (!capability_is_usable(capability))
@@ -356,13 +384,37 @@ lapisid_status lapisid_vmcb_check_launch(
     if (ledger->logical_processor_count != logical_processor_count)
         return launch_refused(group, unknown,
                               LAPISID_STATUS_AUDIT_REQUIRED);
-    /* The tables the LPs will publish against the platform's memory types
-     * and the PAT they will hold, then the APIC mode the runtime handles. */
-    status = lapisid_npt_regions_check(capability, map, host_pat,
+    /* The platform evidence, recomputed from the captures rather than
+     * trusted: the gate's capability, the firmware's LP lists, and the
+     * memory type map. */
+    status = lapisid_svm_capability_evaluate(evidence->profile,
+        evidence->svm_captures, logical_processor_count, &derived,
+        &gate_report);
+    if (status != LAPISID_STATUS_OK)
+        return launch_refused(group, gate_report.logical_processor_index,
+                              status);
+    if (!capability_equal(&derived, capability))
+        return launch_refused(group, unknown,
+                              LAPISID_STATUS_AUDIT_REQUIRED);
+    status = lapisid_svm_firmware_lp_match(evidence->svm_captures,
+        logical_processor_count, evidence->processors,
+        evidence->processor_count, evidence->madt_processors,
+        evidence->madt_processor_count, &firmware_report);
+    if (status != LAPISID_STATUS_OK)
+        return launch_refused(group, firmware_report.logical_processor_index,
+                              status);
+    status = lapisid_mtrr_map_build(capability, evidence->svm_captures,
+        evidence->mtrr_captures, logical_processor_count, &map, &map_report);
+    if (status != LAPISID_STATUS_OK)
+        return launch_refused(group, map_report.logical_processor_index,
+                              status);
+    /* The tables the LPs will publish against that map and the PAT they
+     * will hold, then the APIC mode the runtime handles. */
+    status = lapisid_npt_regions_check(capability, &map, host_pat,
                                        space->regions, space->region_count);
     if (status != LAPISID_STATUS_OK)
         return launch_refused(group, unknown, status);
-    if (map->x2apic_mode != 1u)
+    if (map.x2apic_mode != 1u)
         return launch_refused(group, unknown, LAPISID_STATUS_UNSUPPORTED);
     for (i = 0; i < logical_processor_count; ++i) {
         const lapisid_vmcb *vmcb = vmcbs[i];

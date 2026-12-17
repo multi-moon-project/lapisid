@@ -8700,16 +8700,56 @@ static lapisid_lp_state launch_many_states[LAPISID_LP_MAX_COUNT + 1u];
 static lapisid_page_record launch_records_before[NPT_TEST_RECORDS];
 static unsigned char launch_ledger_before[sizeof(lapisid_page_ledger)];
 static uint8_t launch_policy = 0x5a;
-/* The launch fixture's MTRR map and host PAT (docs/18 section 13), and its
- * region count, MTRR_TEST_REGIONS of the MTRR fixture further below. */
+/* The launch fixture's host PAT (docs/18 section 13) and its region count,
+ * MTRR_TEST_REGIONS of the MTRR fixture further below. */
 #define MTRR_LAUNCH_REGIONS 11u
-static lapisid_mtrr_map launch_map;
-static lapisid_mtrr_map launch_map_before;
-static lapisid_mtrr_map launch_map_good;
 static const uint64_t launch_pat = LAPISID_NPT_HOST_PAT_EXAMPLE;
+/* The launch evidence (vmcb.h), kept apart from the gate, MTRR and
+ * firmware fixtures' globals, which later cases change: the profile, the
+ * SVM captures of the capability and of the legacy capability (FlushByAsid
+ * clear), the MTRR captures, and both firmware lists with room for one
+ * entry more. */
+typedef struct {
+    lapisid_cpuid_reference_profile profile;
+    lapisid_svm_lp_capture svm[2];
+    lapisid_svm_lp_capture svm_legacy[2];
+    lapisid_mtrr_lp_capture mtrr[2];
+    lapisid_firmware_processor mp[3];
+    lapisid_madt_processor madt[3];
+} launch_platform;
+static launch_platform launch_data;
+static launch_platform launch_data_good;
+static launch_platform launch_data_before;
+static lapisid_svm_launch_evidence launch_evidence;
+static lapisid_svm_launch_evidence launch_legacy_evidence;
+static lapisid_svm_launch_evidence launch_evidences_before[2];
+/* The map the launch check builds from that evidence, as the fixture
+ * expects it. */
+static lapisid_mtrr_map launch_map;
 
-/* Defined after the MTRR fixtures, which it uses: the space of the
- * launch test, built from the MTRR fixture's region list. */
+/* Back to the evidence as the fixture made it. */
+static void launch_evidence_reset(void)
+{
+    memcpy(&launch_data, &launch_data_good, sizeof(launch_data));
+    launch_evidence.profile = &launch_data.profile;
+    launch_evidence.svm_captures = launch_data.svm;
+    launch_evidence.mtrr_captures = launch_data.mtrr;
+    launch_evidence.processors = launch_data.mp;
+    launch_evidence.madt_processors = launch_data.madt;
+    launch_evidence.processor_count = 2;
+    launch_evidence.madt_processor_count = 2;
+    launch_legacy_evidence = launch_evidence;
+    launch_legacy_evidence.svm_captures = launch_data.svm_legacy;
+}
+
+/* Defined after the MTRR fixtures, which they use: the launch test's
+ * evidence, its space, built from the MTRR fixture's region list, and
+ * both. */
+static int launch_evidence_fixture(uint32_t encryption, uint32_t x2apic,
+                                   lapisid_svm_capability *capability,
+                                   lapisid_svm_capability *legacy);
+static int launch_space_build(uint32_t variant,
+                              const lapisid_svm_capability *capability);
 static int launch_space_fixture(uint32_t variant, uint32_t x2apic,
                                 lapisid_svm_capability *capability,
                                 lapisid_svm_capability *legacy);
@@ -8767,14 +8807,14 @@ static int launch_setup(const lapisid_svm_capability *capability,
                         3u, layouts);
 }
 
-/* lapisid_vmcb_check_launch with map and pat returns status. OK writes
- * nothing; a refusal changes only the group's failure record, to failed_lp
- * and status, with the group ROLLBACK_REQUIRED. The VMCBs, LP records,
- * ledger, its records, the space, its tables, its regions and the map are
- * only read. */
+/* lapisid_vmcb_check_launch with evidence and pat returns status. OK
+ * writes nothing; a refusal changes only the group's failure record, to
+ * failed_lp and status, with the group ROLLBACK_REQUIRED. The VMCBs, LP
+ * records, ledger, its records, the space, its tables, its regions and the
+ * evidence are only read. */
 static int launch_expect_with(const lapisid_svm_capability *capability,
     const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
-    const lapisid_mtrr_map *map, uint64_t pat,
+    const lapisid_svm_launch_evidence *evidence, uint64_t pat,
     const lapisid_vmcb_control_layout *layouts,
     const lapisid_vmcb *const *vmcbs, uint32_t count, lapisid_lp_group *group,
     lapisid_status status, uint32_t failed_lp)
@@ -8789,13 +8829,17 @@ static int launch_expect_with(const lapisid_svm_capability *capability,
     memcpy(npt_tables_before, npt_tables, sizeof(npt_tables_before));
     memcpy(npt_space_before, &npt_test_space, sizeof(npt_space_before));
     memcpy(regions_before, npt_regions, sizeof(regions_before));
-    memcpy(&launch_map_before, &launch_map, sizeof(launch_map_before));
+    memcpy(&launch_data_before, &launch_data, sizeof(launch_data_before));
+    memcpy(&launch_evidences_before[0], &launch_evidence,
+           sizeof(launch_evidence));
+    memcpy(&launch_evidences_before[1], &launch_legacy_evidence,
+           sizeof(launch_legacy_evidence));
     if (status != LAPISID_STATUS_OK) {
         expected.phase = LAPISID_LP_GROUP_ROLLBACK_REQUIRED;
         expected.failed_logical_processor = failed_lp;
         expected.launch_failure = status;
     }
-    REQUIRE(lapisid_vmcb_check_launch(capability, ledger, space, map, pat,
+    REQUIRE(lapisid_vmcb_check_launch(capability, ledger, space, evidence, pat,
             layouts, vmcbs, count, group) == status);
     REQUIRE(memcmp(group, &expected, sizeof(expected)) == 0);
     REQUIRE(memcmp(launch_vmcbs_before, launch_vmcbs, sizeof(launch_vmcbs)) == 0);
@@ -8805,20 +8849,35 @@ static int launch_expect_with(const lapisid_svm_capability *capability,
     REQUIRE(memcmp(npt_tables_before, npt_tables, sizeof(npt_tables)) == 0);
     REQUIRE(memcmp(npt_space_before, &npt_test_space, sizeof(npt_space_before)) == 0);
     REQUIRE(memcmp(regions_before, npt_regions, sizeof(regions_before)) == 0);
-    REQUIRE(memcmp(&launch_map_before, &launch_map, sizeof(launch_map)) == 0);
+    REQUIRE(memcmp(&launch_data_before, &launch_data, sizeof(launch_data)) == 0);
+    REQUIRE(memcmp(&launch_evidences_before[0], &launch_evidence,
+                   sizeof(launch_evidence)) == 0);
+    REQUIRE(memcmp(&launch_evidences_before[1], &launch_legacy_evidence,
+                   sizeof(launch_legacy_evidence)) == 0);
     return 0;
 }
 
-/* The same with the fixture's map and host PAT. */
+/* The same with the fixture's evidence for capability and host PAT. */
 static int launch_expect(const lapisid_svm_capability *capability,
     const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
     const lapisid_vmcb_control_layout *layouts,
     const lapisid_vmcb *const *vmcbs, uint32_t count, lapisid_lp_group *group,
     lapisid_status status, uint32_t failed_lp)
 {
-    return launch_expect_with(capability, ledger, space, &launch_map,
+    return launch_expect_with(capability, ledger, space, &launch_evidence,
                               launch_pat, layouts, vmcbs, count, group, status,
                               failed_lp);
+}
+
+/* The same with the legacy capability's evidence. */
+static int launch_expect_legacy(const lapisid_svm_capability *capability,
+    const lapisid_vmcb_control_layout *layouts,
+    const lapisid_vmcb *const *vmcbs, lapisid_lp_group *group,
+    lapisid_status status, uint32_t failed_lp)
+{
+    return launch_expect_with(capability, &npt_ledger, &npt_test_space,
+                              &launch_legacy_evidence, launch_pat, layouts,
+                              vmcbs, 2, group, status, failed_lp);
 }
 
 /* After a refused launch no LP can be marked active, and the rollback
@@ -8860,10 +8919,12 @@ static int test_vmcb_check_launch(void)
     const lapisid_status absent = LAPISID_STATUS_NOT_INITIALIZED;
     const uint32_t unknown = LAPISID_LP_INDEX_UNKNOWN;
     const uint32_t shared = LAPISID_LP_INDEX_UNKNOWN;
+    static lapisid_mtrr_map start_map;
     lapisid_svm_capability capability;
     lapisid_svm_capability legacy;
     lapisid_svm_capability bad;
     lapisid_svm_capability sme;
+    lapisid_svm_launch_evidence holes;
     lapisid_vmcb_control_layout layouts[2];
     const lapisid_vmcb *vmcbs[2];
     lapisid_lp_group group;
@@ -8874,13 +8935,18 @@ static int test_vmcb_check_launch(void)
     uint64_t saved;
     uint32_t lp;
     uint32_t i;
-    /* The space of the MTRR fixture's regions, the map with both LPs in
-     * x2APIC mode, and the example host PAT (PA0 WB, PA1 WC). */
+    /* The evidence record as vmcb.h states it: five pointers and two
+     * counts, no padding. */
+    REQUIRE(sizeof(lapisid_svm_launch_evidence) ==
+            5u * sizeof(void *) + 2u * sizeof(uint32_t) &&
+            sizeof(lapisid_svm_launch_evidence) == 48);
+    /* The evidence of two LPs, both in x2APIC mode, the space of the MTRR
+     * fixture's regions and the example host PAT (PA0 WB, PA1 WC). */
     REQUIRE(launch_space_fixture(0, 1, &capability, &legacy) == 0);
     REQUIRE(npt_test_space.root_pa == NPT_TEST_POOL_PA &&
             npt_test_space.region_count == MTRR_LAUNCH_REGIONS &&
             launch_map.x2apic_mode == 1);
-    memcpy(&launch_map_good, &launch_map, sizeof(launch_map_good));
+    memcpy(&start_map, &launch_map, sizeof(start_map));
 
     /* Both LPs prepared from one space with the lab capability: OK without
      * a write. Each VMCB names the root as N_CR3 (0B0h) and holds the first
@@ -8902,20 +8968,20 @@ static int test_vmcb_check_launch(void)
             vmcbs, 2, &group, audit, unknown) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
 
-    /* Without FlushByAsid the first flush is 01h, which passes; under the
-     * lab capability 01h is not the first flush. VMCBs with 03h fail the
-     * legacy capability's control check. */
+    /* Without FlushByAsid the first flush is 01h, which passes with the
+     * captures the legacy capability came from; under the lab capability
+     * 01h is not the first flush. VMCBs with 03h fail the legacy
+     * capability's control check. */
     REQUIRE(launch_setup(&legacy, layouts, vmcbs, &group) == 0);
     REQUIRE(launch_vmcbs[0].bytes[0x05c] == 0x01 &&
             launch_vmcbs[1].bytes[0x05c] == 0x01);
-    REQUIRE(launch_expect(&legacy, &npt_ledger, &npt_test_space, layouts,
-            vmcbs, 2, &group, ok, 0) == 0);
+    REQUIRE(launch_expect_legacy(&legacy, layouts, vmcbs, &group, ok, 0) == 0);
     REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
             vmcbs, 2, &group, audit, 0) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
-    REQUIRE(launch_expect(&legacy, &npt_ledger, &npt_test_space, layouts,
-            vmcbs, 2, &group, audit, 0) == 0);
+    REQUIRE(launch_expect_legacy(&legacy, layouts, vmcbs, &group, audit,
+            0) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
 
     /* No group: refused, and nothing anywhere is written. */
@@ -8923,18 +8989,20 @@ static int test_vmcb_check_launch(void)
     memcpy(&before, &group, sizeof(before));
     memcpy(launch_vmcbs_before, launch_vmcbs, sizeof(launch_vmcbs));
     memcpy(launch_states_before, launch_states, sizeof(launch_states));
+    memcpy(&launch_data_before, &launch_data, sizeof(launch_data_before));
     REQUIRE(lapisid_vmcb_check_launch(&capability, &npt_ledger,
-            &npt_test_space, &launch_map, launch_pat, layouts, vmcbs, 2,
+            &npt_test_space, &launch_evidence, launch_pat, layouts, vmcbs, 2,
             (lapisid_lp_group *)0) == invalid);
     REQUIRE(memcmp(&group, &before, sizeof(group)) == 0);
     REQUIRE(memcmp(launch_vmcbs_before, launch_vmcbs, sizeof(launch_vmcbs)) == 0);
     REQUIRE(memcmp(launch_states_before, launch_states, sizeof(launch_states)) == 0);
+    REQUIRE(memcmp(&launch_data_before, &launch_data, sizeof(launch_data)) == 0);
     /* Every other NULL argument and every LP count but the group's. */
     for (i = 0; i < 9u; ++i) {
         const lapisid_svm_capability *c = &capability;
         const lapisid_page_ledger *l = &npt_ledger;
         const lapisid_npt_space *s = &npt_test_space;
-        const lapisid_mtrr_map *m = &launch_map;
+        const lapisid_svm_launch_evidence *e = &launch_evidence;
         const lapisid_vmcb_control_layout *y = layouts;
         const lapisid_vmcb *const *v = vmcbs;
         uint32_t n = 2;
@@ -8943,25 +9011,59 @@ static int test_vmcb_check_launch(void)
         case 0: c = (const lapisid_svm_capability *)0; break;
         case 1: l = (const lapisid_page_ledger *)0; break;
         case 2: s = (const lapisid_npt_space *)0; break;
-        case 3: m = (const lapisid_mtrr_map *)0; break;
+        case 3: e = (const lapisid_svm_launch_evidence *)0; break;
         case 4: y = (const lapisid_vmcb_control_layout *)0; break;
         case 5: v = (const lapisid_vmcb *const *)0; break;
         case 6: n = 0; break;
         case 7: n = 1; break;
         default: n = 3; break;
         }
-        REQUIRE(launch_expect_with(c, l, s, m, launch_pat, y, v, n, &group,
+        REQUIRE(launch_expect_with(c, l, s, e, launch_pat, y, v, n, &group,
                 invalid, unknown) == 0);
         REQUIRE(launch_rolls_back(&group, 3u) == 0);
     }
-    /* A NULL map is refused with the other arguments, before the group:
-     * here a VMX group, which step 4 would refuse with AUDIT_REQUIRED. */
-    REQUIRE(launch_group(&group, LAPISID_BACKEND_VMX, npt_test_space.root_pa,
-            3u, layouts) == 0);
-    REQUIRE(launch_expect_with(&capability, &npt_ledger, &npt_test_space,
-            (const lapisid_mtrr_map *)0, launch_pat, layouts, vmcbs, 2, &group,
-            invalid, unknown) == 0);
-    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    /* NULL evidence, and each NULL array in it, is refused with the other
+     * arguments, before the group: here a VMX group, which step 4 would
+     * refuse with AUDIT_REQUIRED. With an SVM group the gate, the firmware
+     * match or the map build would refuse the array with the same status. */
+    for (i = 0; i < 6u; ++i) {
+        memcpy(&holes, &launch_evidence, sizeof(holes));
+        switch (i) {
+        case 0: break;
+        case 1: holes.profile = (const lapisid_cpuid_reference_profile *)0; break;
+        case 2: holes.svm_captures = (const lapisid_svm_lp_capture *)0; break;
+        case 3: holes.mtrr_captures = (const lapisid_mtrr_lp_capture *)0; break;
+        case 4: holes.processors = (const lapisid_firmware_processor *)0; break;
+        default:
+            holes.madt_processors = (const lapisid_madt_processor *)0;
+            break;
+        }
+        REQUIRE(launch_group(&group, LAPISID_BACKEND_VMX,
+                npt_test_space.root_pa, 3u, layouts) == 0);
+        REQUIRE(launch_expect_with(&capability, &npt_ledger, &npt_test_space,
+                i == 0 ? (const lapisid_svm_launch_evidence *)0 : &holes,
+                launch_pat, layouts, vmcbs, 2, &group, invalid,
+                unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    }
+    /* Each array NULL with an SVM group: the same refusal. */
+    for (i = 1; i < 6u; ++i) {
+        memcpy(&holes, &launch_evidence, sizeof(holes));
+        switch (i) {
+        case 1: holes.profile = (const lapisid_cpuid_reference_profile *)0; break;
+        case 2: holes.svm_captures = (const lapisid_svm_lp_capture *)0; break;
+        case 3: holes.mtrr_captures = (const lapisid_mtrr_lp_capture *)0; break;
+        case 4: holes.processors = (const lapisid_firmware_processor *)0; break;
+        default:
+            holes.madt_processors = (const lapisid_madt_processor *)0;
+            break;
+        }
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        REQUIRE(launch_expect_with(&capability, &npt_ledger, &npt_test_space,
+                &holes, launch_pat, layouts, vmcbs, 2, &group, invalid,
+                unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    }
     /* The LP count limit: at LAPISID_LP_MAX_COUNT the check goes on and
      * finds LP 2 missing; one more is refused before any LP record. */
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
@@ -9027,7 +9129,7 @@ static int test_vmcb_check_launch(void)
     REQUIRE(lapisid_lp_group_fail(&group, 1, unsupported) == ok);
     memcpy(&before, &group, sizeof(before));
     REQUIRE(lapisid_vmcb_check_launch(&capability, &npt_ledger,
-            &npt_test_space, &launch_map, launch_pat, layouts, vmcbs, 2,
+            &npt_test_space, &launch_evidence, launch_pat, layouts, vmcbs, 2,
             &group) == audit);
     REQUIRE(memcmp(&group, &before, sizeof(group)) == 0);
     REQUIRE(group.launch_failure == unsupported &&
@@ -9035,7 +9137,7 @@ static int test_vmcb_check_launch(void)
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
     memcpy(&before, &group, sizeof(before));
     REQUIRE(lapisid_vmcb_check_launch(&capability, &npt_ledger,
-            &npt_test_space, &launch_map, launch_pat, layouts, vmcbs, 2,
+            &npt_test_space, &launch_evidence, launch_pat, layouts, vmcbs, 2,
             &group) == audit);
     REQUIRE(memcmp(&group, &before, sizeof(group)) == 0);
 
@@ -9159,26 +9261,156 @@ static int test_vmcb_check_launch(void)
             2, &group, audit, unknown) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
 
-    /* The memory types and the APIC mode, once for the group after the
-     * binding (docs/18 section 13), none of them one LP's fault. The map:
-     * unbuilt or with EXTD 2, so that lapisid_mtrr_map_check refuses it,
-     * before its mode is looked at; of three LPs or 47 bits, another
-     * capability's. */
-    for (i = 0; i < 4u; ++i) {
+    /* The platform evidence, once for the group after the binding and the
+     * ledger's LP count (docs/18 section 15). The gate, run again on the
+     * captures: LP 1 with EFER.SVME set (another SVM owner), the profile's
+     * microcode revision not the captures' (LP 0 the first to differ), and
+     * a profile topology of three LPs (v2: none of them one LP's fault).
+     * Each refusal is the gate's own status and LP. */
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    launch_data.svm[1].efer |= LAPISID_EFER_SVME;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_evidence_reset();
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    launch_data.profile.model.microcode_revision ^= 1u;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, unsupported, 0) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_evidence_reset();
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    launch_data.profile.topology.logical_processor_count = 3;
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_evidence_reset();
+    /* The capability must be the one the gate gives for those captures, in
+     * every field: the legacy capability against the lab captures and the
+     * lab capability against the legacy ones (first flush), and one field
+     * changed at a time (SVM revision, ASID count, feature ECX, feature EDX
+     * without DecodeAssists, guest width 52, which leaves the space's
+     * width at 48). Each passes the capability check and the binding, and
+     * its own VMCBs pass, so only the comparison refuses it. The LP count
+     * cannot differ here, since the binding ties it to the ledger's, and
+     * neither can the encryption flag alone, since a usable capability
+     * with it set has a C-bit and one without it has none. */
+    REQUIRE(launch_setup(&legacy, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&legacy, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect_legacy(&capability, layouts, vmcbs, &group, audit,
+            unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    for (i = 0; i < 5u; ++i) {
+        bad = capability;
+        switch (i) {
+        case 0: bad.svm_revision = 2; break;
+        case 1: bad.asid_count = UINT32_C(0x4000); break;
+        case 2: bad.svm_feature_ecx = 1; break;
+        case 3: bad.svm_feature_edx &= ~UINT32_C(0x80); break;
+        default: bad.guest_physical_address_bits = 52; break;
+        }
+        REQUIRE(lapisid_svm_capability_check(&bad) == ok);
+        REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &bad,
+                &npt_ledger) == ok);
+        REQUIRE(launch_setup(&bad, layouts, vmcbs, &group) == 0);
+        REQUIRE(launch_expect(&bad, &npt_ledger, &npt_test_space, layouts,
+                vmcbs, 2, &group, audit, unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    }
+    /* With memory encryption on, the gate gives effective width 43 and
+     * C-bit 51 while the MTRRs keep 48 bits: the launch holds with a ledger
+     * and a space of width 43. A capability that differs from the gate's
+     * only in its physical width (47) or its C-bit (50), or only in its
+     * effective width (44) with a ledger and a space of that width, is
+     * refused. */
+    REQUIRE(launch_evidence_fixture(1, 1, &sme, &bad) == 0);
+    REQUIRE(sme.memory_encryption_enabled == 1 &&
+            sme.effective_physical_address_bits == 43 &&
+            sme.c_bit_position == 51);
+    REQUIRE(launch_space_build(0, &sme) == 0);
+    REQUIRE(launch_setup(&sme, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&sme, &npt_ledger, &npt_test_space, layouts, vmcbs,
+            2, &group, ok, 0) == 0);
+    for (i = 0; i < 3u; ++i) {
+        bad = sme;
+        switch (i) {
+        case 0: bad.physical_address_bits = 47; break;
+        case 1: bad.c_bit_position = 50; break;
+        default: bad.effective_physical_address_bits = 44; break;
+        }
+        REQUIRE(lapisid_svm_capability_check(&bad) == ok);
+        if (i == 2u)
+            REQUIRE(launch_space_build(0, &bad) == 0);
+        REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &bad,
+                &npt_ledger) == ok);
+        REQUIRE(launch_setup(&bad, layouts, vmcbs, &group) == 0);
+        REQUIRE(launch_expect(&bad, &npt_ledger, &npt_test_space, layouts,
+                vmcbs, 2, &group, audit, unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    }
+    REQUIRE(launch_space_fixture(0, 1, &capability, &legacy) == 0);
+    REQUIRE(memcmp(&launch_map, &start_map, sizeof(launch_map)) == 0);
+    /* The firmware lists (GATE4-01 (a)), with their own status and LP: MP
+     * entry 1 disabled (UNSUPPORTED, no LP), one MP entry for two LPs, MP
+     * entry 1 with another processor ID (LP 1), LP 1 in a package of its
+     * own (LP 1), a third enabled MADT structure for no captured LP, the
+     * same structure only Online Capable (UNSUPPORTED), and a MADT that
+     * names LP 0 only (LP 1). */
+    for (i = 0; i < 7u; ++i) {
         REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
         switch (i) {
-        case 0: launch_map.built = 0; break;
-        case 1: launch_map.x2apic_mode = 2; break;
-        case 2: launch_map.logical_processor_count = 3; break;
-        default: launch_map.physical_address_bits = 47; break;
+        case 0: launch_data.mp[1].status_flag = 0; break;
+        case 1: launch_evidence.processor_count = 1; break;
+        case 2: launch_data.mp[1].processor_id = 7; break;
+        case 3: launch_data.mp[1].package = 1; break;
+        case 4:
+        case 5:
+            launch_data.madt[2].type = LAPISID_MADT_TYPE_LOCAL_APIC;
+            launch_data.madt[2].apic_id = 2;
+            launch_data.madt[2].flags = i == 4u ? LAPISID_MADT_FLAG_ENABLED :
+                LAPISID_MADT_FLAG_ONLINE_CAPABLE;
+            launch_evidence.madt_processor_count = 3;
+            break;
+        default: launch_evidence.madt_processor_count = 1; break;
         }
-        REQUIRE(lapisid_mtrr_map_check(&launch_map) ==
-                (i < 2u ? invalid : ok));
         REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
-                layouts, vmcbs, 2, &group, i < 2u ? invalid : audit,
-                unknown) == 0);
-        memcpy(&launch_map, &launch_map_good, sizeof(launch_map));
+                layouts, vmcbs, 2, &group,
+                (i == 0 || i == 5u) ? unsupported : audit,
+                (i == 2u || i == 3u || i == 6u) ? 1u : unknown) == 0);
         REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
+    /* The MTRR captures, from which the check builds the map itself: LP 1's
+     * MTRRdefType with an MBZ bit, LP 1's frame buffer WB instead of WC,
+     * LP 1 in xAPIC mode while LP 0 is in x2APIC mode (each LP 1's fault),
+     * a WB range over the local APIC page on both LPs, and the frame buffer
+     * UC on both LPs, which builds a map whose UC frame buffer the WC
+     * region of the space does not match (neither one LP's fault). */
+    for (i = 0; i < 5u; ++i) {
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        switch (i) {
+        case 0: launch_data.mtrr[1].mtrr_def_type |= UINT64_C(1) << 12; break;
+        case 1: launch_data.mtrr[1].variable_base[3] = UINT64_C(0xd0000006); break;
+        case 2: launch_data.mtrr[1].apic_base &= ~LAPISID_APIC_BASE_EXTD; break;
+        case 3:
+            for (lp = 0; lp < 2u; ++lp) {
+                launch_data.mtrr[lp].variable_base[4] = UINT64_C(0xfee00006);
+                launch_data.mtrr[lp].variable_mask[4] =
+                    UINT64_C(0x0000fffffffff800);
+            }
+            break;
+        default:
+            launch_data.mtrr[0].variable_base[3] = UINT64_C(0xd0000000);
+            launch_data.mtrr[1].variable_base[3] = UINT64_C(0xd0000000);
+            break;
+        }
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, audit, i < 3u ? 1u : unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
     }
     /* The host PAT: PA0 UC, PA1 of the reserved type 2, no WC field, and
      * the lowest WC field PA2 while the frame buffer's WC region names
@@ -9194,8 +9426,8 @@ static int test_vmcb_check_launch(void)
         for (i = 0; i < 5u; ++i) {
             REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
             REQUIRE(launch_expect_with(&capability, &npt_ledger,
-                    &npt_test_space, &launch_map, pats[i], layouts, vmcbs, 2,
-                    &group, pat_status[i], unknown) == 0);
+                    &npt_test_space, &launch_evidence, pats[i], layouts,
+                    vmcbs, 2, &group, pat_status[i], unknown) == 0);
             if (pat_status[i] != ok)
                 REQUIRE(launch_rolls_back(&group, 3u) == 0);
         }
@@ -9223,7 +9455,7 @@ static int test_vmcb_check_launch(void)
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
     REQUIRE(launch_expect_with(&capability, &npt_ledger, &npt_test_space,
-            &launch_map, UINT64_C(0x0007040600070100), layouts, vmcbs, 2,
+            &launch_evidence, UINT64_C(0x0007040600070100), layouts, vmcbs, 2,
             &group, invalid, unknown) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
@@ -9233,11 +9465,16 @@ static int test_vmcb_check_launch(void)
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
     /* Back to x2APIC mode: the same map as at the start. */
     REQUIRE(launch_space_fixture(0, 1, &capability, &legacy) == 0);
-    REQUIRE(memcmp(&launch_map, &launch_map_good, sizeof(launch_map)) == 0);
-    /* The order around the map: an LP that never reported, the group, the
-     * binding and the ledger's LP count are judged before an unbuilt map;
-     * the unbuilt map before LP 0's changed VMCB. */
-    launch_map.built = 0;
+    REQUIRE(memcmp(&launch_map, &start_map, sizeof(launch_map)) == 0);
+    /* The order around the evidence, each pair judged as its earlier
+     * check: an LP that never reported, the group, the binding and the
+     * ledger's LP count before the gate (LP 1 with EFER.SVME set); the gate
+     * and the capability's equality before the firmware lists (MP entry 1
+     * disabled), and the equality before the MTRR captures (LP 1's
+     * MTRRdefType with an MBZ bit); the group and the firmware lists before
+     * the MTRR captures; those before the host PAT and before LP 0's
+     * changed VMCB. */
+    launch_data.svm[1].efer |= LAPISID_EFER_SVME;
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
     REQUIRE(launch_group(&group, LAPISID_BACKEND_SVM, npt_test_space.root_pa,
             1u, layouts) == 0);
@@ -9266,12 +9503,45 @@ static int test_vmcb_check_launch(void)
     REQUIRE(launch_expect(&bad, &moved, &npt_test_space, layouts, vmcbs, 2,
             &group, audit, unknown) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_data.mp[1].status_flag = 0;
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_evidence_reset();
+    launch_data.mp[1].status_flag = 0;
+    REQUIRE(launch_setup(&legacy, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&legacy, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_evidence_reset();
+    launch_data.mtrr[1].mtrr_def_type |= UINT64_C(1) << 12;
+    REQUIRE(launch_setup(&legacy, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&legacy, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_data.mp[1].status_flag = 0;
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, unsupported, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_VMX, npt_test_space.root_pa,
+            3u, layouts) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_data.mp[1].status_flag = launch_data_good.mp[1].status_flag;
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect_with(&capability, &npt_ledger, &npt_test_space,
+            &launch_evidence, UINT64_C(0x0007040600070100), layouts, vmcbs, 2,
+            &group, audit, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
     launch_vmcbs[0].bytes[0x00e] ^= 0x04;
     REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
-            vmcbs, 2, &group, invalid, unknown) == 0);
+            vmcbs, 2, &group, audit, 1) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
-    memcpy(&launch_map, &launch_map_good, sizeof(launch_map));
+    launch_evidence_reset();
 
     /* Each LP's VMCB: missing, the same page as a lower LP's, a changed
      * intercept or N_CR3, a layout the control check refuses, N_CR3 of
@@ -9701,31 +9971,69 @@ static int mtrr_fixed_layout(const lapisid_svm_capability *capability)
     return 0;
 }
 
-/* The launch test's space (test_vmcb_check_launch): the MTRR fixture's map,
- * with APIC_BASE.EXTD set on both LPs when x2apic is 1, copied to
- * launch_map; the NPT fixture's two-LP capabilities, its SVM ledger with
- * MTRR_TEST_TABLES table pages and a stale pool; and the space built from
- * the MTRR fixture's region list, which variant changes into one that
- * lapisid_npt_space_build accepts but lapisid_npt_regions_check refuses:
- * 1 joins the frame buffer's WC and UC pieces (two MTRR types), 2 joins
- * the pieces around the local APIC page (the page mapped), 3 gives the WC
- * piece PAT index 0 (host WB), 4 gives the last region, UC memory, PAT
- * index 1 (host WC). */
-static int launch_space_fixture(uint32_t variant, uint32_t x2apic,
-                                lapisid_svm_capability *capability,
-                                lapisid_svm_capability *legacy)
+/* The launch test's evidence (test_vmcb_check_launch), made from one
+ * capture set and kept in launch_data_good: the gate fixture's profile
+ * and two-LP captures of the lab model with the MTRR fixture's SYSCFG,
+ * plus MemEncryptionModEn when encryption is 1; the same captures with
+ * FlushByAsid clear; the MTRR fixture's captures, with APIC_BASE.EXTD set
+ * on both LPs when x2apic is 1; and the firmware fixture's MP services
+ * list and MADT for those captures. capability and legacy are what the
+ * gate gives for the captures and for the FlushByAsid ones (first flush
+ * 03h and 01h), and launch_map is the map lapisid_mtrr_map_build gives
+ * for them. launch_data and both evidence records are reset to it. */
+static int launch_evidence_fixture(uint32_t encryption, uint32_t x2apic,
+                                   lapisid_svm_capability *capability,
+                                   lapisid_svm_capability *legacy)
 {
-    lapisid_svm_capability map_capability;
-    uint32_t count = MTRR_TEST_REGIONS;
-    REQUIRE(mtrr_fixture(MTRR_TEST_SYSCFG, &map_capability) == 0);
+    const uint64_t syscfg = MTRR_TEST_SYSCFG | (encryption != 0 ?
+        LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN : UINT64_C(0));
+    REQUIRE(npt_gate_capability(2, 0, syscfg, capability) == 0);
+    REQUIRE(capability->npt_change_tlb_control == 0x03 &&
+            capability->physical_address_bits == 48 &&
+            capability->guest_physical_address_bits == 48);
+    mtrr_reset();
     if (x2apic != 0) {
         mtrr_captures[0].apic_base |= LAPISID_APIC_BASE_EXTD;
         mtrr_captures[1].apic_base |= LAPISID_APIC_BASE_EXTD;
     }
-    REQUIRE(mtrr_build_is(&map_capability, mtrr_runs_fixture, MTRR_TEST_RUNS,
+    REQUIRE(mtrr_build_is(capability, mtrr_runs_fixture, MTRR_TEST_RUNS,
             MTRR_TEST_APIC, x2apic) == 0);
     memcpy(&launch_map, &mtrr_test_map, sizeof(launch_map));
-    REQUIRE(npt_fixture(MTRR_TEST_TABLES, capability, legacy) == 0);
+    fw_test_lists(2);
+    REQUIRE(fw_madt_count == 2);
+    memset(&launch_data_good, 0, sizeof(launch_data_good));
+    memcpy(&launch_data_good.profile, &svm_profile, sizeof(svm_profile));
+    memcpy(launch_data_good.svm, svm_captures, sizeof(launch_data_good.svm));
+    memcpy(launch_data_good.mtrr, mtrr_captures,
+           sizeof(launch_data_good.mtrr));
+    memcpy(launch_data_good.mp, fw_processors, sizeof(launch_data_good.mp));
+    memcpy(launch_data_good.madt, fw_madt, sizeof(launch_data_good.madt));
+    svm_captures[0].svm_leaf.edx &= ~LAPISID_SVM_EDX_FLUSH_BY_ASID;
+    svm_captures[1].svm_leaf.edx &= ~LAPISID_SVM_EDX_FLUSH_BY_ASID;
+    REQUIRE(svm_gate_passes(2, legacy) == 0);
+    REQUIRE(legacy->npt_change_tlb_control == 0x01);
+    memcpy(launch_data_good.svm_legacy, svm_captures,
+           sizeof(launch_data_good.svm_legacy));
+    launch_evidence_reset();
+    return 0;
+}
+
+/* An SVM ledger for two LPs at the capability's effective width with
+ * MTRR_TEST_TABLES table pages, a stale pool, and the space built for
+ * capability from the MTRR fixture's region list, which variant changes
+ * into one that lapisid_npt_space_build accepts but
+ * lapisid_npt_regions_check refuses: 1 joins the frame buffer's WC and UC
+ * pieces (two MTRR types), 2 joins the pieces around the local APIC page
+ * (the page mapped), 3 gives the WC piece PAT index 0 (host WB), 4 gives
+ * the last region, UC memory, PAT index 1 (host WC). */
+static int launch_space_build(uint32_t variant,
+                              const lapisid_svm_capability *capability)
+{
+    uint32_t count = MTRR_TEST_REGIONS;
+    REQUIRE(npt_ledger_setup(&npt_ledger, npt_records, LAPISID_BACKEND_SVM,
+            capability->effective_physical_address_bits, MTRR_TEST_TABLES) ==
+            LAPISID_STATUS_OK);
+    npt_pool_setup();
     memset(npt_regions, 0, sizeof(npt_regions));
     memcpy(npt_regions, mtrr_expected_regions, sizeof(mtrr_expected_regions));
     if (variant == 1u || variant == 2u) {
@@ -9747,6 +10055,17 @@ static int launch_space_fixture(uint32_t variant, uint32_t x2apic,
             LAPISID_STATUS_OK);
     REQUIRE(lapisid_npt_space_audit(&npt_test_space) == LAPISID_STATUS_OK);
     return 0;
+}
+
+/* Both: the evidence with the fixture's SYSCFG (no memory encryption, so
+ * effective width 48) and the space of variant for its capability. */
+static int launch_space_fixture(uint32_t variant, uint32_t x2apic,
+                                lapisid_svm_capability *capability,
+                                lapisid_svm_capability *legacy)
+{
+    REQUIRE(launch_evidence_fixture(0, x2apic, capability, legacy) == 0);
+    REQUIRE(capability->effective_physical_address_bits == 48);
+    return launch_space_build(variant, capability);
 }
 
 static int test_mtrr_map_build(void)

@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, serta keputusan delegasi pemilik dan pengikatannya ke launch
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, serta bukti platform di launch
 
-Status 2026-12-16, ditambah §9 sampai §14 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §15 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -573,14 +573,17 @@ Semua pemeriksaan terjadi sebelum tulisan pertama. Bila build gagal, tidak ada t
 `lapisid_vmcb_check_launch` memeriksa dalam urutan ini, dan status kegagalan pertama yang dipakai:
 
 1. `group` NULL: `INVALID_ARGUMENT`, tanpa tulisan apa pun.
-2. Argumen lain NULL, atau jumlah LP bukan jumlah grup atau di luar 1..4096: `INVALID_ARGUMENT`.
+2. Argumen lain NULL, termasuk bukti platform dan setiap pointer di dalamnya (§15), atau jumlah LP bukan jumlah grup atau di luar 1..4096: `INVALID_ARGUMENT`.
 3. Capability yang tidak mungkin keluar dari gate: `UNSUPPORTED`.
 4. Grup bukan SVM, tidak lagi `PREPARING`, tanpa `states` atau policy, atau root-nya bukan root space: `AUDIT_REQUIRED`.
 5. Per LP menurut urutan indeks: belum melapor (`EMPTY`) memberi `NOT_INITIALIZED`. Fase lain, misalnya LP yang ditandai aktif sebelum rendezvous, atau record yang bukan miliknya (indeks, backend, policy, root, halaman kontrol = `layouts[i].vmcb_pa`) memberi `AUDIT_REQUIRED`. Lalu penghitung grup harus menyatakan semua LP prepared dan tidak ada yang aktif (`AUDIT_REQUIRED`).
 6. `lapisid_npt_space_check_binding` sekali untuk seluruh grup (statusnya dikembalikan). Binding ini juga mewajibkan jumlah LP ledger sama dengan jumlah LP capability. Lalu ledger harus melayani tepat jumlah LP grup (`AUDIT_REQUIRED`). Karena itu grup meluncurkan tepat LP yang diperiksa gate.
-7. `lapisid_npt_regions_check` atas region space, dengan capability, peta MTRR dan PAT host yang akan dimuat setiap LP (statusnya dikembalikan). Peta harus dapat ditulis build untuk lebar dan jumlah LP capability. PA0 PAT host harus WB, dan potongan WC harus punya entri WC. Tidak ada region yang boleh memuat byte halaman APIC, melintasi dua tipe MTRR, atau memakai indeks PAT selain menurut §13.3. Dengan begitu tabel yang dipublikasikan setiap LP adalah tabel yang sudah diperiksa terhadap tipe memori platform dan PAT yang akan dipegang LP (§14).
-8. Peta mencatat mode x2APIC, yaitu APIC_BASE.EXTD yang sama di setiap LP (`UNSUPPORTED` bila tidak; keputusan 2 di §14.1).
-9. Per LP menurut urutan indeks: pointer VMCB yang sama dengan pointer LP yang lebih rendah memberi `INVALID_ARGUMENT`. Lalu `lapisid_vmcb_check_control` (statusnya dikembalikan; pointer NULL memberi `INVALID_ARGUMENT`). Lalu N_CR3 layout = root space, TLB_CONTROL VMCB tepat `npt_change_tlb_control`, serta klaim VMCB, MSRPM dan IOPM seperti di `check_npt_ownership` (`AUDIT_REQUIRED`).
+7. Gate dijalankan ulang atas profil dan capture SVM dari bukti platform (`lapisid_svm_capability_evaluate`; status dan LP dari report gate). Capability hasilnya harus sama dengan capability argumen di setiap field (`AUDIT_REQUIRED`, tanpa LP). Langkah 7 sampai 9 ditambahkan di §15.
+8. Capture yang sama dicocokkan dengan daftar LP MP services dan MADT (`lapisid_svm_firmware_lp_match`, GATE4-01 (a); status dan LP dari report-nya; §15).
+9. Peta MTRR dibangun di sini dari capability, SYSCFG capture SVM yang sama dan capture MTRR dari bukti (`lapisid_mtrr_map_build`; status dan LP dari report-nya; §15).
+10. `lapisid_npt_regions_check` atas region space, dengan capability, peta itu dan PAT host yang akan dimuat setiap LP (statusnya dikembalikan). PA0 PAT host harus WB, dan potongan WC harus punya entri WC. Tidak ada region yang boleh memuat byte halaman APIC, melintasi dua tipe MTRR, atau memakai indeks PAT selain menurut §13.3. Dengan begitu tabel yang dipublikasikan setiap LP adalah tabel yang sudah diperiksa terhadap tipe memori platform dan PAT yang akan dipegang LP (§14).
+11. Peta mencatat mode x2APIC, yaitu APIC_BASE.EXTD yang sama di setiap LP (`UNSUPPORTED` bila tidak; keputusan 2 di §14.1).
+12. Per LP menurut urutan indeks: pointer VMCB yang sama dengan pointer LP yang lebih rendah memberi `INVALID_ARGUMENT`. Lalu `lapisid_vmcb_check_control` (statusnya dikembalikan; pointer NULL memberi `INVALID_ARGUMENT`). Lalu N_CR3 layout = root space, TLB_CONTROL VMCB tepat `npt_change_tlb_control`, serta klaim VMCB, MSRPM dan IOPM seperti di `check_npt_ownership` (`AUDIT_REQUIRED`).
 
 Setiap kegagalan dengan grup tidak NULL dicatat ke grup terhadap LP pertama yang gagal, atau `LAPISID_LP_INDEX_UNKNOWN` bila tidak ada satu LP yang bersalah. Grup yang sudah gagal mempertahankan kegagalan pertamanya. Selain catatan itu, tidak ada yang ditulis. Ledger hanya menerima satu klaim MSRPM dan satu klaim IOPM, sehingga semua LP yang lolos memakai peta yang sama tanpa pemeriksaan kesamaan tersendiri. Isi kedua peta tidak dibaca di sini: peta diperiksa sekali oleh BSP sebelum AP dimulai dan tidak ditulis lagi (§8.5).
 
@@ -1154,11 +1157,11 @@ Yang tidak dibuktikan:
 ### 13.6 Kewajiban platform layer dan runtime
 
 - Di setiap LP, sebelum LapisID mengubah register mana pun, baca MTRRcap, MTRRdefType, kesebelas register fixed range, pasangan variabel 0..VCNT−1, TOP_MEM2 dan APIC_BASE. Register yang tidak ada dicatat 0, yaitu fixed range tanpa MTRRcap.FIX dan pasangan mulai VCNT. SYSCFG diambil dari capture gate SVM.
-- Bangun peta setelah gate `OK`, dari capture LP yang sama yang diterima gate.
+- Bangun peta setelah gate `OK`, dari capture LP yang sama yang diterima gate. Sejak §15 `check_launch` membangunnya sendiri dari bukti platform, sehingga pemanggil cukup menyerahkan capture itu.
 - Muat PAT host yang diberikan ke build region di setiap LP sebelum VMRUN pertama, dengan PA0 = WB (§9.5). PAT itu tidak diubah selama LP mana pun dapat menjalankan guest.
 - Tulisan guest ke MTRR, SYSCFG, TOP_MEM2, IORR dan APIC_BASE tetap di-intercept (lantai §8.4). Perubahan tipe atau halaman APIC setelah build membatalkan peta dan daftar region, sedangkan NPT desain B tidak berubah setelah launch (§9.4 langkah 5). Handler tulisan itu belum ada (§13.7).
-- Jalankan lagi `lapisid_npt_regions_check` tepat sebelum publikasi. Sejak §14, `check_launch` menjalankannya sendiri atas region space, dengan peta dan PAT host yang diberikan pemanggil. Pemanggil tetap wajib memuat PAT yang sama itu di setiap LP.
-- Siapkan stack yang cukup. Di target UEFI (Clang `-O1`, `x86_64-pc-windows-msvc`), frame `lapisid_mtrr_map_build` 2568 byte dan frame `compute_runs` di bawahnya 952 byte, jadi sekitar 3,5 KiB untuk build peta. Frame setiap fungsi build region di bawah 256 byte.
+- Jalankan lagi `lapisid_npt_regions_check` tepat sebelum publikasi. Sejak §14, `check_launch` menjalankannya sendiri atas region space dengan PAT host yang diberikan pemanggil, dan sejak §15 dengan peta yang dibangunnya sendiri. Pemanggil tetap wajib memuat PAT yang sama itu di setiap LP.
+- Siapkan stack yang cukup. Di target UEFI (Clang `-O1`, `x86_64-pc-windows-msvc`), frame `lapisid_mtrr_map_build` 2568 byte dan frame `compute_runs` di bawahnya 952 byte, jadi sekitar 3,5 KiB untuk build peta. Frame setiap fungsi build region di bawah 256 byte. Untuk `check_launch`, yang sejak §15 membangun peta di dalam frame-nya sendiri, total yang terukur 5816 byte (§15.5).
 
 ### 13.7 Keputusan pemilik
 
@@ -1242,7 +1245,7 @@ Tulisan guest ke APIC_BASE tetap di-intercept (lantai MSRPM, §8.4). Selama `msr
 
 ### 14.2 Pengikatan ke `lapisid_vmcb_check_launch`
 
-`lapisid_vmcb_check_launch` kini menerima dua argumen baru: peta MTRR (`map`) dan nilai PAT host (`host_pat`) yang dimuat launcher di setiap LP sebelum VMRUN pertama. Dua langkah baru disisipkan antara binding (langkah 6) dan pemeriksaan VMCB per LP (kini langkah 9), seperti di §9.4:
+`lapisid_vmcb_check_launch` kini menerima dua argumen baru: peta MTRR (`map`) dan nilai PAT host (`host_pat`) yang dimuat launcher di setiap LP sebelum VMRUN pertama. Dua langkah baru disisipkan antara binding (langkah 6) dan pemeriksaan VMCB per LP (kini langkah 9), seperti di §9.4. *Sejak §15 argumen `map` diganti bukti platform, dan peta dibangun di dalam `check_launch`. Langkah 7 dan 8 di bawah menjadi langkah 10 dan 11, dan pemeriksaan VMCB menjadi langkah 12.*
 
 - **Langkah 7.** `lapisid_npt_regions_check` dijalankan atas `space->regions` dengan capability, peta dan PAT host itu, dan statusnya dikembalikan. Status itu `INVALID_ARGUMENT` untuk peta yang ditolak `lapisid_mtrr_map_check` atau PAT host yang cacat. Status itu `AUDIT_REQUIRED` untuk peta milik capability lain (lebar atau jumlah LP berbeda), potongan WC tanpa entri WC, region yang memuat halaman APIC atau melintasi dua tipe MTRR, dan indeks PAT yang salah.
 - **Langkah 8.** Peta harus mencatat mode x2APIC; bila tidak, hasilnya `UNSUPPORTED` (keputusan 2, §14.1).
@@ -1252,7 +1255,7 @@ Keduanya milik grup, bukan satu LP, sehingga kegagalannya dicatat dengan `LAPISI
 Yang tidak dibuktikan langkah ini:
 
 - **PAT host benar-benar dimuat.** `host_pat` adalah janji pemanggil. Pemuatan ke MSR 277h di setiap LP tetap kewajiban runtime (§9.5, §13.6).
-- **Peta berasal dari capture yang diterima gate.** Peta terikat ke capability hanya lewat lebar dan jumlah LP. `check_launch` tidak membangun ulang peta dari capture MTRR. Peta dari capture lain dengan lebar dan jumlah LP yang sama tetap lolos.
+- **Peta berasal dari capture yang diterima gate.** Peta terikat ke capability hanya lewat lebar dan jumlah LP. `check_launch` tidak membangun ulang peta dari capture MTRR. Peta dari capture lain dengan lebar dan jumlah LP yang sama tetap lolos. *Ditutup di §15: peta kini dibangun dari capture.*
 - **Range sumber.** Region diperiksa terhadap tipe memori, bukan terhadap kebijakan apa yang boleh dicapai guest (keputusan 1).
 
 ### 14.3 Bukti
@@ -1275,6 +1278,145 @@ Yang tidak dibuktikan langkah ini:
 ### 14.4 Risiko terbuka
 
 - **Platform xAPIC ditolak saat launch** sampai salah satu jalan di §14.1 dijalankan.
-- **Peta tidak dibangun ulang dari capture saat launch (§14.2).** Potongan berikutnya mengikat capture gate, pencocokan daftar LP firmware dan capture MTRR ke `check_launch`. Dengan itu capability dan peta dihitung ulang dari capture yang sama, bukan hanya dicocokkan lewat lebar dan jumlah LP.
+- **Peta tidak dibangun ulang dari capture saat launch (§14.2).** Ditutup di §15: capture gate, pencocokan daftar LP firmware dan capture MTRR kini diikat ke `check_launch`, dan capability serta peta dihitung ulang dari capture yang sama.
 - **PAT host** tetap janji pemanggil sampai runtime memuatnya (§9.5).
 - **Keputusan 1 dan 3** belum dicatat (§14.1).
+
+## 15. Langkah 4 (desain B) — bukti platform di launch (`lapisid_svm_launch_evidence`, `src/vmm/svm/vmcb.{h,c}`)
+
+Status 2026-12-17: **host-side saja.** `lapisid_vmcb_check_launch` kini menerima capture yang dipakai gate, kedua daftar LP firmware dan capture MTRR. Ia menghitung ulang capability, mencocokkan daftar firmware dan membangun peta MTRR sendiri, sebelum region diperiksa. Belum ada pemanggil, pengambilan CPUID atau MSR per LP, maupun pembacaan MP services dan MADT di UEFI.
+
+### 15.1 Celah yang ditutup
+
+Sebelum potongan ini, `check_launch` menerima capability dan peta MTRR sebagai hasil yang sudah dihitung pemanggil. Keduanya terikat ke platform hanya lewat lebar dan jumlah LP (§14.2):
+
+- capability dari capture lain dengan lebar dan jumlah LP yang sama lolos binding;
+- peta dari capture MTRR lain dengan lebar dan jumlah LP yang sama lolos `regions_check`;
+- pencocokan daftar LP firmware (§10, GATE4-01 (a)) tidak punya pemanggil, sehingga launch tidak bergantung padanya.
+
+Jadi pemanggil yang memakai capability dari capture lama, atau melewatkan pencocokan firmware, tidak terdeteksi.
+
+### 15.2 API dan urutan
+
+`lapisid_svm_launch_evidence` (`vmcb.h`) berisi pointer ke profil referensi, capture SVM, capture MTRR, daftar MP services dan struktur prosesor MADT, ditambah jumlah entri kedua daftar firmware. Ukurannya 48 byte tanpa padding; test mengunci ukuran itu. Entri i kedua array capture adalah LP i, yang di-capture di ProcessorNumber i firmware, dan setiap array berisi sejumlah LP grup.
+
+`check_launch` memakainya dalam tiga langkah baru antara jumlah LP ledger (langkah 6) dan region (kini langkah 10), seperti di §9.4:
+
+- **Langkah 7.** Gate dijalankan ulang atas profil dan capture SVM. Bila gagal, statusnya dikembalikan dan dicatat ke LP yang disebut report gate. Lalu capability hasil gate harus sama dengan capability argumen di setiap field (`AUDIT_REQUIRED`, tanpa LP). Perbandingannya per field, bukan per byte, karena isi padding tidak ditentukan.
+- **Langkah 8.** Capture yang sama dicocokkan dengan kedua daftar firmware (`lapisid_svm_firmware_lp_match`). Status dan LP diambil dari report-nya.
+- **Langkah 9.** Peta MTRR dibangun dari capability, SYSCFG capture SVM yang sama dan capture MTRR (`lapisid_mtrr_map_build`). Status dan LP diambil dari report-nya. Peta inilah yang diperiksa di langkah 10 dan 11.
+
+Alasan urutannya:
+
+- Langkah 7 mendahului langkah 8, karena pencocokan firmware mensyaratkan capture yang sudah diterima gate (`firmware_lp_match.h`).
+- Langkah 9 memakai capability argumen, yang sejak langkah 7 sama dengan capability gate di setiap field.
+- Ketiganya datang setelah binding dan jumlah LP ledger. Dengan begitu gate dijalankan ulang tepat untuk jumlah LP grup, yang sudah terbukti sama dengan jumlah LP ledger dan capability.
+- Ketiganya datang sebelum region dan VMCB, karena region diperiksa terhadap peta hasil langkah 9.
+
+Report ketiga fungsi itu adalah variabel lokal `check_launch`, jadi tidak dapat overlap dengan input pemanggil. Menurut header masing-masing, report ditulis pada setiap return kecuali bila overlap dengan input. Karena itu LP yang dicatat selalu LP yang ditulis fungsi itu.
+
+### 15.3 Yang dibuktikan dan yang tidak
+
+`OK` dari `check_launch` kini juga berarti:
+
+- capability yang dipakai untuk menyiapkan setiap VMCB adalah capability gate untuk capture yang diserahkan, termasuk topologi profil v2 (§12);
+- capture itu cocok dengan daftar LP MP services dan MADT;
+- region space cocok dengan peta MTRR yang dibangun dari capture MTRR yang diserahkan, dan peta itu mencatat mode x2APIC.
+
+Yang tidak dibuktikan:
+
+- **MAC profil.** `check_launch` tidak memverifikasi HMAC profil. Profil harus sudah diautentikasi dari bundle v2 (`tools/lapisid_reference_profiles.py`). Parser runtime-nya belum ada.
+- **Capture sama dengan hardware.** Bukti adalah salinan yang dibuat platform layer. `check_launch` tidak membaca CPUID, MSR atau tabel firmware, jadi capture yang dipalsukan secara konsisten tetap lolos. Capture lain dari capture yang dipakai menyiapkan VMCB hanya tertangkap bila capability-nya berbeda, atau bila peta dan daftar firmware-nya tidak cocok.
+- **Keadaan sejak capture.** Register yang berubah antara capture dan VMRUN tidak terlihat. Tulisan guest ke MSR itu tetap di-intercept (§8.4).
+- **Tiga field yang tidak dapat berbeda sendirian.**
+  - Jumlah LP sudah diikat binding ke ledger, sehingga perbedaannya selalu ditolak di langkah 6.
+  - Flag enkripsi memori tidak dapat berbeda sendirian di antara dua capability yang lolos pemeriksaan capability. Tanpa enkripsi C-bit-nya 0, dan dengan enkripsi C-bit-nya setidaknya lebar efektif.
+  - Flush pertama (`npt_change_tlb_control`) ditentukan oleh bit FlushByAsid di EDX fitur, baik oleh pemeriksaan capability di langkah 3 maupun oleh gate. Jadi dua capability dengan EDX yang sama selalu punya flush pertama yang sama.
+
+  Perbandingan ketiga field tetap ada, tetapi mutasinya ekuivalen (§15.6).
+- **Lebar fisik, lebar efektif dan C-bit** hanya dapat berbeda sendirian bila enkripsi memori aktif di kedua capability. Tanpa enkripsi, lebar efektif sama dengan lebar fisik dan C-bit 0. Test memakai bukti dengan SYSCFG.MemEncryptionModEn untuk ketiganya.
+
+### 15.4 Kewajiban platform layer dan runtime
+
+- Simpan bukti tanpa perubahan dari capture sampai keputusan launch, di memori yang tidak dapat ditulis Windows biasa (`CLAUDE.md`).
+- Capture i diambil di ProcessorNumber i (§10.5), dan setiap array berisi sejumlah LP grup.
+- Daftar MADT berisi setiap struktur tipe 0 dan 9 menurut urutan tabel, seperti hasil `lapisid_madt_parse`.
+- Profil adalah profil v2 terautentikasi yang sama dengan profil gate pertama.
+- Siapkan stack menurut §15.5.
+
+### 15.5 Stack
+
+Peta MTRR (2080 byte) kini berada di frame `check_launch`. Pengukuran memakai `-O1` x86-64 dan `-fstack-usage`. Untuk GCC, rantai panggilan diambil dari `-fcallgraph-info=su`; untuk Clang, dari instruksi call di assembly. Rekursi `walk_table` dihitung empat level:
+
+| Compiler | Frame `check_launch` | Frame `lapisid_mtrr_map_build` | Rantai terdalam |
+|---|---|---|---|
+| GCC 13.2.0 (x86_64-w64-mingw32) | 2336 byte | 3472 byte | 5816 byte, lewat `add_boundary` (8 byte) |
+| Clang 16.0.6, target default dan `x86_64-pc-windows-msvc` | 2296 byte | 2568 byte | 5816 byte, lewat `compute_runs` (952 byte) |
+
+Tidak ada frame yang mencapai 4096 byte, batas probe `__chkstk` di target MSVC (§13.8). Karena itu gate msvc-target, yang link tanpa CRT, tetap menjadi regression test-nya. Angka ini berubah bersama kode dan compiler. Alatnya, `lapisid-work/round17/stack/measure.sh` dan `deepest.py`, berada di luar repo dan hanya mengompilasi.
+
+### 15.6 Bukti
+
+- **Test.** `test_vmcb_check_launch` kini membuat seluruh bukti dari satu set capture:
+  - profil dan capture gate dua LP dengan SYSCFG fixture MTRR;
+  - capture yang sama tanpa FlushByAsid, untuk capability legacy;
+  - capture MTRR fixture dengan EXTD di kedua LP;
+  - daftar firmware fixture §10.
+
+  Capability, capability legacy dan peta yang diharapkan diturunkan dari capture itu, bukan ditulis terpisah. Jumlah `REQUIRE` naik dari 2625 ke 2691. Kasus baru:
+  - bukti NULL, dan setiap pointer NULL di dalamnya, dengan grup VMX: `INVALID_ARGUMENT`, jadi langkah 2 mendahului langkah 4. Dengan grup SVM hasilnya sama, karena fungsi yang dipanggil juga menolaknya;
+  - gate: LP 1 dengan EFER.SVME (`AUDIT_REQUIRED`, LP 1), microcode profil yang berbeda (`UNSUPPORTED`, LP 0), dan topologi profil tiga LP (`AUDIT_REQUIRED`, tanpa LP);
+  - kesamaan capability, semuanya `AUDIT_REQUIRED` tanpa LP:
+    - capability legacy dengan capture lab, dan sebaliknya;
+    - satu field diubah: revisi SVM, jumlah ASID, ECX fitur, EDX fitur tanpa DecodeAssists, dan lebar guest 52;
+    - dengan enkripsi memori aktif: lebar fisik 47, C-bit 50, dan lebar efektif 44 dengan ledger dan space selebar itu.
+
+    Setiap capability itu lolos pemeriksaan capability dan binding, dan VMCB-nya sendiri lolos, sehingga hanya perbandingan yang menolaknya. Launch dengan enkripsi aktif (lebar efektif 43) sendiri `OK`;
+  - daftar firmware:
+    - `UNSUPPORTED`, tanpa LP: entri MP 1 nonaktif, dan struktur MADT tambahan yang hanya Online Capable;
+    - `AUDIT_REQUIRED`, tanpa LP: satu entri MP untuk dua LP, dan struktur MADT ketiga yang enabled untuk ID tanpa capture;
+    - `AUDIT_REQUIRED`, LP 1: ID prosesor lain di entri 1, LP 1 dalam paket sendiri, dan MADT yang hanya menyebut LP 0;
+  - capture MTRR, semuanya `AUDIT_REQUIRED`:
+    - LP 1: MTRRdefType LP 1 dengan bit MBZ, frame buffer LP 1 WB, dan LP 1 dalam mode xAPIC;
+    - tanpa LP: range WB di atas halaman APIC di kedua LP, dan frame buffer UC di kedua LP, yang membangun peta yang tidak cocok dengan region WC space;
+  - urutan:
+    - LP yang belum melapor, grup VMX, binding dan jumlah LP ledger sebelum gate;
+    - gate dan kesamaan sebelum daftar firmware;
+    - kesamaan sebelum capture MTRR;
+    - grup dan daftar firmware sebelum capture MTRR;
+    - capture MTRR sebelum PAT host dan sebelum VMCB LP 0.
+
+  Kasus peta lama (belum dibangun, EXTD 2, tiga LP, 47 bit) diganti kasus capture MTRR, karena peta tidak lagi menjadi argumen. Setiap penolakan hanya menulis catatan grup. Bukti dibandingkan sebelum dan sesudah, bersama VMCB, record LP, ledger, space, tabel dan region.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_launch3.py`, di luar repo. Ada 100 mutan:
+  - 47 mutan `run_mutants_launch.py`; L02, L07 dan L36 ditulis ulang untuk teks baru;
+  - 13 dari L41–L55 `run_mutants_launch2.py`. L41 kini untuk bukti NULL, dan L50 dipotong ulang dari teks file. L49 dan L54 tidak dapat ditulis lagi: keduanya memindahkan pemeriksaan region ke sebelum binding atau jumlah LP ledger, padahal peta kini baru ada setelah build;
+  - 40 mutan baru, E01–E40:
+    - E01–E05: setiap pointer bukti NULL;
+    - E06–E09: gate (kegagalan diabaikan, LP, status, satu LP lebih sedikit);
+    - E10–E13: kesamaan (dilewati, LP, status, capability dibandingkan dengan dirinya);
+    - E14–E24: setiap field `capability_equal`;
+    - E25–E29: daftar firmware (dilewati, LP, status, kedua jumlah entri);
+    - E30–E34: peta (kegagalan diabaikan, LP, status, satu LP lebih sedikit, salinan capability gate);
+    - E35–E40: urutan (bukti sebelum binding, daftar firmware sebelum gate, peta sebelum daftar firmware, peta sebelum kesamaan, jumlah LP ledger sesudah bukti, dan bukti sesudah loop VMCB).
+
+  Di Clang 16.0.6 dan GCC 13.2.0 verdict-nya identik: 94 dari 100 mati (`run18-launch3.txt`, `run18-launch3-gcc.txt`). Yang bertahan:
+  - **Diprediksi sebelum run sebagai ekuivalen** (`run18-launch3-predictions.txt`):
+    - L52, seperti di §14.3;
+    - E14 (jumlah LP) dan E22 (flag enkripsi), lihat §15.3;
+    - E32 (status peta diganti `AUDIT_REQUIRED`). Setiap kegagalan build peta yang masih dapat terjadi setelah langkah 1 sampai 8 memang `AUDIT_REQUIRED`;
+    - E34 (peta dibangun dengan salinan capability gate), yang sama di setiap field.
+  - **Tidak diprediksi:** E24 (flush pertama tidak dibandingkan). Prediksinya mengandaikan pasangan legacy memisahkan flush pertama. Padahal capability legacy juga berbeda di EDX (FlushByAsid), yang tetap dibandingkan. Setelah run terbukti mutan ini juga ekuivalen (§15.3). Perbandingannya tetap dipertahankan.
+
+  Lima mutan mati karena crash, bukan karena `REQUIRE`, sesuai prediksi:
+  - L01, L03, L11 dan L28, seperti run sebelumnya;
+  - L41, karena kondisi yang sama lalu membaca `evidence->profile`.
+
+  Modul gate, pencocokan firmware dan peta MTRR tidak berubah, dan test-nya hanya bertambah. Hasil mutasi §10.6, §12.5 dan §13.8 tetap berlaku.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 15.7 Risiko terbuka
+
+- **Platform layer belum ada.** Belum ada yang mengisi bukti dari MP services, MADT, CPUID dan MSR di setiap LP.
+- **MAC profil** tidak diperiksa di sini (§15.3).
+- **Test memakai dua LP**, seperti di §13.9.
+- **Keputusan 1 dan 3** (§14.1).

@@ -2,6 +2,7 @@
 #define LAPISID_VMCB_H
 
 #include "svm_capability.h"
+#include "firmware_lp_match.h"
 #include "npt_regions.h"
 #include "npt_space.h"
 #include "../ept_npt/translation_builder.h"
@@ -373,20 +374,40 @@ lapisid_status lapisid_vmcb_check_npt_ownership(
     uint32_t logical_processor_index);
 
 /*
+ * What the platform layer read before the launch, from which
+ * lapisid_vmcb_check_launch recomputes the gate's capability, matches the
+ * firmware's LP lists and builds the memory type map itself, instead of
+ * trusting results computed earlier. Entry i of both capture arrays is LP
+ * i, captured on the firmware's ProcessorNumber i (firmware_lp_match.h),
+ * and each holds the group's LP count of entries. The profile is the
+ * authenticated reference profile (v2) the gate was run with; nothing here
+ * checks its MAC. 48 bytes, no padding.
+ */
+typedef struct {
+    const lapisid_cpuid_reference_profile *profile;
+    const lapisid_svm_lp_capture *svm_captures;    /* the SVM gate's */
+    const lapisid_mtrr_lp_capture *mtrr_captures;  /* mtrr_map.h */
+    const lapisid_firmware_processor *processors;  /* MP services */
+    const lapisid_madt_processor *madt_processors; /* types 0 and 9, in order */
+    uint32_t processor_count;
+    uint32_t madt_processor_count;
+} lapisid_svm_launch_evidence;
+
+/*
  * The design B launch decision (docs/18 section 9.4, step 3). The BSP runs
  * it once, after every LP has run lapisid_vmcb_initialize_control,
  * lapisid_vmcb_check_control and lapisid_vmcb_check_npt_ownership for its
  * own layout and has been marked PREPARED in group with layouts[i].vmcb_pa
  * as its control page, and before any LP executes VMRUN. vmcbs[i] is LP
  * i's VMCB as the BSP reads it, that is the page at layouts[i].vmcb_pa
- * (VA = PA). map is the platform's memory type map, built from every LP's
- * capture (lapisid_mtrr_map_build), and host_pat the PAT MSR (277h) value
- * the launcher loads on every LP before its first VMRUN and keeps while
- * any LP may run the guest; the nested walk takes its PAT indexes from it
- * (npt_regions.h). It returns OK only if, in this order:
+ * (VA = PA). host_pat is the PAT MSR (277h) value the launcher loads on
+ * every LP before its first VMRUN and keeps while any LP may run the
+ * guest; the nested walk takes its PAT indexes from it (npt_regions.h).
+ * It returns OK only if, in this order:
  * 1. group is not NULL (INVALID_ARGUMENT, and then nothing is written);
- * 2. no other argument is NULL and logical_processor_count is the group's
- *    LP count, 1..LAPISID_LP_MAX_COUNT (INVALID_ARGUMENT);
+ * 2. no other argument, and no pointer in *evidence, is NULL, and
+ *    logical_processor_count is the group's LP count,
+ *    1..LAPISID_LP_MAX_COUNT (INVALID_ARGUMENT);
  * 3. the capability is one the gate could produce (UNSUPPORTED);
  * 4. the group is an SVM group still PREPARING, with states and a policy,
  *    whose translation root is the space's root (AUDIT_REQUIRED);
@@ -402,21 +423,30 @@ lapisid_status lapisid_vmcb_check_npt_ownership(
  *    the capability's, and the ledger serves exactly the group's LPs
  *    (AUDIT_REQUIRED), so the group launches exactly the LPs the gate
  *    checked;
- * 7. the space's regions pass lapisid_npt_regions_check for capability,
- *    map and host_pat (whose status is returned): the map is one build
- *    could have written, for the capability's width and LP count; PA0 of
- *    host_pat is WB and a WC piece has a WC PA field; and no region holds a
- *    byte of the local APIC page, spans two MTRR types, or has another PAT
- *    index than the one that keeps the guest's memory types. So the tables
- *    every LP publishes are the ones checked against the platform's memory
- *    types and the PAT the LPs will hold;
- * 8. the map records x2APIC mode (APIC_BASE.EXTD, the same on every LP;
+ * 7. the gate, run again on the evidence's profile and SVM captures
+ *    (lapisid_svm_capability_evaluate), passes, and the capability it
+ *    gives equals *capability in every field (AUDIT_REQUIRED). So every
+ *    LP was prepared with the gate's capability for these captures;
+ * 8. the same captures match both firmware LP lists
+ *    (lapisid_svm_firmware_lp_match, GATE4-01 (a));
+ * 9. the memory type map built here from the capability, the same SVM
+ *    captures (SYSCFG) and the evidence's MTRR captures
+ *    (lapisid_mtrr_map_build) exists. In steps 7 to 9 the status of the
+ *    function named is returned, recorded against the LP its report names;
+ * 10. the space's regions pass lapisid_npt_regions_check for capability,
+ *    that map and host_pat (whose status is returned): PA0 of host_pat is
+ *    WB and a WC piece has a WC PA field, and no region holds a byte of the
+ *    local APIC page, spans two MTRR types, or has another PAT index than
+ *    the one that keeps the guest's memory types. So the tables every LP
+ *    publishes are the ones checked against the platform's memory types
+ *    and the PAT the LPs will hold;
+ * 11. that map records x2APIC mode (APIC_BASE.EXTD, the same on every LP;
  *    UNSUPPORTED otherwise). The INIT obligation above needs every guest
  *    ICR write to reach the runtime: in x2APIC mode that is one intercepted
  *    MSR (830h), while in xAPIC mode every access to the APIC page, every
  *    EOI included, would be a #VMEXIT(NPF), and the runtime has no xAPIC
- *    handler (docs/18 section 13.7, decision 2);
- * 9. for every LP i in index order: vmcbs[i] is no lower LP's pointer
+ *    handler (docs/18 section 14.1, decision 2);
+ * 12. for every LP i in index order: vmcbs[i] is no lower LP's pointer
  *    (INVALID_ARGUMENT); the VMCB passes lapisid_vmcb_check_control for
  *    layouts[i] (whose status is returned, INVALID_ARGUMENT for NULL);
  *    layouts[i] names the space's root as N_CR3, the VMCB's TLB_CONTROL is
@@ -432,17 +462,22 @@ lapisid_status lapisid_vmcb_check_npt_ownership(
  * marked active any more and the caller rolls back every LP
  * (lapisid_lp_group_rollback). A group that already failed keeps its first
  * failure. Nothing else is written: the VMCBs, ledger, space, tables,
- * regions and map are only read. After OK the caller releases every LP,
- * each with host_pat in its PAT MSR; each LP marks itself
- * active only after its own first VMRUN succeeded, and the runtime writes
- * TLB_CONTROL 00h only after that VMRUN has consumed the flush. The IPIs,
- * the wait with its timeout and the serialization of the reports into the
- * group are the runtime launcher's, which does not exist yet.
+ * regions and evidence are only read. The map (2080 bytes) lives in this
+ * function's frame. Measured at -O1 for x86-64, that frame is 2336 bytes
+ * with GCC 13.2 and 2296 with Clang 16, and the deepest call chain below
+ * it, through lapisid_mtrr_map_build, brings the stack to 5816 bytes with
+ * either; no frame reaches the 4 KiB at which the MSVC target probes the
+ * stack (docs/18 section 15). After OK the caller
+ * releases every LP, each with host_pat in its PAT MSR; each LP marks
+ * itself active only after its own first VMRUN succeeded, and the runtime
+ * writes TLB_CONTROL 00h only after that VMRUN has consumed the flush. The
+ * IPIs, the wait with its timeout and the serialization of the reports
+ * into the group are the runtime launcher's, which does not exist yet.
  */
 lapisid_status lapisid_vmcb_check_launch(
     const lapisid_svm_capability *capability,
     const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
-    const lapisid_mtrr_map *map, uint64_t host_pat,
+    const lapisid_svm_launch_evidence *evidence, uint64_t host_pat,
     const lapisid_vmcb_control_layout *layouts,
     const lapisid_vmcb *const *vmcbs, uint32_t logical_processor_count,
     lapisid_lp_group *group);

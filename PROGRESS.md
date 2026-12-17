@@ -1333,3 +1333,89 @@ Hasil gate di live:
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
 | `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## Langkah 4 (desain B) — bukti platform di launch: gate, daftar LP firmware dan peta MTRR dihitung ulang dari capture (2026-12-17)
+
+Potongan ini menutup butir "Berikutnya" di `CHECKPOINT.md` yang mengikat capture gate, pencocokan daftar LP firmware dan capture MTRR ke `check_launch`. Keputusan launch kini menghitung sendiri apa yang sebelumnya diterima sebagai hasil jadi. Rincian di `docs/18` §15.
+
+### Pemeriksaan sebelum perubahan
+
+- **Kode yang dibaca:** `vmcb.{h,c}` (`lapisid_vmcb_check_launch`, `launch_refused`), `svm_capability.{h,c}` (kontrak report gate, `capability_is_usable`, urutan per LP), `firmware_lp_match.{h,c}` (LP dan indeks firmware tiap alasan), `mtrr_map.{h,c}` (LP tiap alasan, pemakaian SYSCFG capture SVM, kontrak report), `npt_space.c` (`lapisid_npt_space_check_binding`, `address_bits_for`), `reference_profile.c` (`lapisid_reference_capture_matches`), serta fixture gate, firmware, MTRR dan launch di `test_native.c`.
+- **Celah:** capability dan peta yang diterima `check_launch` terikat ke platform hanya lewat lebar dan jumlah LP (`docs/18` §14.2). Pencocokan daftar LP firmware tidak punya pemanggil. Ketiga fungsi yang kini dipanggil menulis report pada setiap return kecuali bila report overlap dengan input; report di `check_launch` adalah variabel lokal, jadi LP yang dicatat selalu yang ditulis fungsi itu.
+- **Ketidakselarasan fixture yang ditemukan:** fixture launch lama menurunkan capability dari capture dengan SYSCFG 0, sedangkan peta dibangun dari capture dengan SYSCFG `740000h`. Kedua capability kebetulan sama di setiap field, jadi tidak ada test yang salah. Namun bukti dari dua set capture tidak akan lolos pemeriksaan kesamaan. Fixture baru membuat seluruh bukti dari satu set capture.
+
+### Yang diimplementasikan
+
+- **`src/vmm/svm/vmcb.{h,c}`.**
+  - `lapisid_svm_launch_evidence` baru: profil, capture SVM, capture MTRR, daftar MP services dan MADT beserta jumlahnya (48 byte, tanpa padding).
+  - `lapisid_vmcb_check_launch` menerima bukti itu sebagai ganti peta. Bukti NULL dan setiap pointer NULL di dalamnya ditolak di langkah 2.
+  - Setelah jumlah LP ledger:
+    - langkah 7: gate dijalankan ulang, lalu kesamaan setiap field lewat `capability_equal` (per field, bukan `memcmp`, karena `src/` freestanding dan isi padding tidak ditentukan);
+    - langkah 8: `lapisid_svm_firmware_lp_match`;
+    - langkah 9: `lapisid_mtrr_map_build` ke peta lokal.
+
+    Region dan mode x2APIC menjadi langkah 10 dan 11, dan VMCB per LP langkah 12.
+  - Komentar header mencatat stack yang terukur.
+- **`tests/unit/test_native.c`.**
+  - Fixture launch dipecah menjadi `launch_evidence_fixture` (bukti dari satu set capture, dengan atau tanpa enkripsi memori), `launch_space_build` (ledger dan space untuk capability apa pun) dan `launch_space_fixture`.
+  - Bukti disimpan di `launch_data`, dan `launch_evidence_reset` memulihkannya. `launch_expect_with` membandingkan bukti sebelum dan sesudah.
+  - Kasus baru ada di `docs/18` §15.6.
+- **Dokumen.**
+  - `docs/18`: judul, status, §9.4 (langkah 2 dan 7–12), §13.6, §14.2, §14.4 dan §15 baru.
+  - `CHECKPOINT.md`: butir selesai, butir GATE4-01 (a) dan butir berikutnya.
+
+### Bukti
+
+- **Test.** Jumlah `REQUIRE` naik dari 2625 ke 2691. Fungsi test tetap 56 dan test Python tetap 112. Semua prediksi status dan LP kasus baru terpenuhi pada run pertama di Clang, termasuk microcode profil yang berbeda (`UNSUPPORTED`, LP 0) dan topologi profil tiga LP (`AUDIT_REQUIRED`, tanpa LP).
+- **Stack.** Diukur dengan `-fstack-usage` pada `-O1` x86-64. Alatnya `lapisid-work/round17/stack/measure.sh` dan `deepest.py`, di luar repo; untuk GCC rantai panggilan diambil dari `-fcallgraph-info=su`, dan untuk Clang dari assembly.
+
+  | Compiler | Frame `check_launch` | Frame `lapisid_mtrr_map_build` | Rantai terdalam |
+  |---|---|---|---|
+  | GCC 13.2.0 | 2336 byte | 3472 byte | 5816 byte |
+  | Clang 16.0.6, target default dan msvc | 2296 byte | 2568 byte | 5816 byte |
+
+  Tidak ada frame yang mencapai 4096 byte (`__chkstk`).
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_launch3.py`, di luar repo. Ada 100 mutan: 47 mutan launch lama (L02, L07 dan L36 ditulis ulang), 13 dari L41–L55, dan 40 mutan baru E01–E40. Di Clang 16.0.6 dan GCC 13.2.0 verdict-nya identik: 94 mati (`run18-launch3.txt`, `run18-launch3-gcc.txt`).
+  - Lima yang bertahan diprediksi ekuivalen sebelum run (`run18-launch3-predictions.txt`): L52, E14 (jumlah LP), E22 (flag enkripsi), E32 (status peta diganti `AUDIT_REQUIRED`) dan E34 (peta dari salinan capability gate).
+  - **E24 tidak diprediksi.** Mutan ini menghapus perbandingan flush pertama. Prediksi mengandaikan pasangan legacy memisahkan field itu, padahal capability legacy juga berbeda di EDX. Analisis setelah run (`run18-launch3-analysis.txt`): langkah 3 dan gate sama-sama menurunkan flush pertama dari FlushByAsid, sehingga field itu tidak dapat berbeda sendirian dan mutannya ekuivalen. Perbandingannya tetap dipertahankan.
+  - Lima mutan mati karena crash, sesuai prediksi: L01, L03, L11, L28 dan L41. Selebihnya mati oleh `REQUIRE`.
+  - Modul gate, pencocokan firmware dan peta MTRR tidak berubah, jadi hasil mutasinya (`docs/18` §10.6, §12.5, §13.8) tetap berlaku.
+- **Privasi.** Semua nilai di test sintetis. Tidak ada evidence lab yang dibaca untuk potongan ini.
+
+### Risiko dan belum diimplementasikan
+
+- Platform layer yang mengisi bukti belum ada: capture CPUID/MSR per LP lewat MP services, salinan daftar MP services dan MADT, memory map UEFI dan pemuatan PAT host.
+- MAC profil tidak diperiksa di `check_launch`; profil harus sudah diautentikasi dari bundle v2.
+- Bukti adalah salinan. Capture yang dipalsukan secara konsisten tidak dapat dideteksi host-side.
+- Keputusan 1 dan 3 belum dicatat (`docs/18` §14.1). IOIO_PROT (`docs/18` §8.8) dan `migrate-v1` untuk bundle lab masih menunggu pemilik.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Keenam file live lama dicadangkan ke `lapisid-work/live_backup_29` beserta SHA-256-nya. Checksum itu diperiksa terhadap cadangan dan terhadap live sebelum penyalinan, dan hasilnya OK untuk 6 file.
+- Keenam file potongan ini disalin; semuanya berubah, tidak ada file baru. `diff -rq` (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
