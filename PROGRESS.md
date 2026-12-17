@@ -1034,3 +1034,80 @@ Hasil gate di live:
 | `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+## GATE4-01 (b) — format bundle v2, host-side (2026-12-17)
+
+Potongan kedua GATE4-01 (b). Bundle referensi bertanda tangan kini membawa dan menandatangani topologi yang diikat gate SVM sejak potongan sebelumnya (`docs/18` §12).
+
+### Pemeriksaan sebelum perubahan
+
+- **Kode yang dibaca:** `tools/lapisid_reference_profiles.py`, `schemas/cpu-reference.schema.json`, `tests/unit/test_reference_profiles.py`, fixture publik dan README-nya, validator schema `_validate_types` di `tools/lapisid_profiles.py`, serta `docs/16`.
+- **Temuan.** `_validate_types` tidak menegakkan `minimum` dan `maximum` schema. Tool v1 sudah memeriksa rentang register secara eksplisit (`_require_u32`). Karena itu batas jumlah LP 1..4096 dan ECX `uint32` di v2 juga diperiksa eksplisit di Python, dan mutan Y06–Y09 membuktikan pemeriksaan itu diuji. Ini bukan defect pada v1, karena semua field berangka v1 sudah diperiksa `_require_u32`.
+- **Pemakai format.** Tool, test Python, fixture, README dan `docs/16`. Tidak ada decoder runtime C. Bundle lab pemilik tidak dibaca.
+
+### Yang diimplementasikan
+
+- **Schema.** `schema_version` const 2. Payload mewajibkan `topology` (`logical_processor_count` 1..4096, `address_leaf_ecx` `uint32`) tanpa field lain.
+- **Tool:**
+  - domain HMAC `LAPISID-CPU-REFERENCE-V2\x00`;
+  - `_refuse_v1`: bundle dengan `schema_version` integer 1 ditolak sebelum pemeriksaan schema, dengan pesan untuk menambahkan topologi dan menandatangani ulang;
+  - `_validate_topology` memeriksa jumlah dan ECX untuk setiap backend;
+  - `_validate_svm_topology` menerapkan aturan himpunan LP gate pada profil sendiri: HTT dan NC, NC+1 = LogicalProcessorCount, 2^ApicIdSize ≥ NC+1, dan package utuh;
+  - `make_lab_payload` memakai topologi sintetis (4 LP, ECX 0, `vmx`);
+  - pesan PASS menyebut v2 dan topologi LP.
+- **Fixture.** `tests/fixtures/cpu-reference.lab.json` dibuat ulang lewat `sign --force` dengan key test publik. Diff-nya hanya `schema_version` 2, blok `topology` dan MAC baru (LF dipertahankan).
+- **Test.** Jumlah test Python naik dari 97 ke 105, dengan delapan test baru di `test_reference_profiles.py` (rincian di `docs/18` §12.6). Dua test lama disesuaikan: payload yang diurutkan ulang kini memuat topologi, dan `schema_version` 2 bukan lagi contoh nilai yang ditolak (diganti 3).
+- **Dokumentasi.**
+  - `docs/16` §1 sampai §3: format v2, aturan topologi, domain baru, langkah penandatanganan ulang oleh pemilik, dan pencatatan topologi saat capture;
+  - `docs/18` judul §12, status, §2, §7, §10, §12.4, §12.6 baru dan §12.7;
+  - `docs/02` §2, `tests/fixtures/README.md` dan `CHECKPOINT.md`.
+
+### Bukti
+
+- **Mutasi.** `lapisid-work/round17/mutation/run_mutants_refprof.py` adalah alat baru yang menyalin `tools/`, `schemas/` dan `tests/` ke direktori sementara per mutan, lalu menjalankan `test_reference_profiles.py`. Ada 31 mutan:
+  - 23 pada tool (Y01–Y23): domain, label versi, penolakan v1 dan pemeriksaan tipenya, batas jumlah, pemeriksaan ECX, setiap aturan `svm` dan field yang dibacanya, serta pemeriksaan topologi yang dilewati;
+  - 6 pada schema (Y24–Y29);
+  - 1 pada fixture (Y30);
+  - 1 mutan yang diprediksi ekuivalen sebelum run (E01). Mutan ini menghapus pemeriksaan tipe jumlah LP, yang sudah ditegakkan schema.
+
+  Hasilnya baseline PASS, 30 dari 30 mutan non-ekuivalen mati, dan E01 bertahan sesuai prediksi (`run11-refprof.txt`).
+- **Privasi.** Payload `svm` di test adalah nilai sintetis tingkat model, dalam bentuk fixture C `svm_test_packages`. Key test publik hanya dipakai lewat tool dan tidak dicetak. Payload, bundle dan key pemilik tidak dibaca.
+
+### Risiko dan belum diimplementasikan
+
+- **Bundle lab pemilik.** Bundle v1 yang ada tidak lagi lolos `verify` sampai pemilik menambahkan `topology` dan menandatanganinya ulang (`docs/16` §2).
+- **Decoder runtime** yang mengautentikasi bundle v2 dan mengisi struct profil belum ada.
+- **Backend dan vendor.** Tool tidak mengikat backend ke vendor (`svm` dengan vendor Intel lolos tool). Gate SVM menolaknya (`VENDOR_NOT_AMD`).
+- **Berikutnya.** Region memory map UEFI dan MTRR (langkah 4, sisi platform), keputusan IOIO_PROT (`docs/18` §8.8), serta IOMMU/DMA.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, setelah perubahan tool, schema, fixture, test dan dokumen, sebelum penyalinan ke live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 105 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Kesepuluh file live lama dicadangkan ke `lapisid-work/live_backup_25` beserta SHA-256-nya, dan pemeriksaan checksum cadangan OK untuk 10 file.
+- `diff -rq` menunjukkan live identik byte dengan staging, di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 105 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |

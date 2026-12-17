@@ -31,7 +31,7 @@ Topologi, dengan NC = Fn8000_0008_ECX[7:0] dan ApicIdSize = Fn8000_0008_ECX[15:1
 - HTT set berarti NC ≥ 1 dan LogicalProcessorCount (Fn0000_0001_EBX[23:16]) = NC+1. Karena Fn0000_0001 terikat ke profil, NC ikut terikat ke model referensi.
 - Bit x2APIC ID di atas ApicIdSize bit terendah menamai package, dan setiap package yang muncul harus berisi tepat NC+1 LP yang di-capture. Karena x2APIC ID unik, satu package berisi paling banyak 2^ApicIdSize LP, sehingga ApicIdSize yang terlalu kecil untuk NC+1 ditolak.
 - ApicIdSize 0 memilih metode legacy. Menurut Vol. 3 E.4.7 dan E.5.2, MNLP-nya NC+1 (prosesor legacy single/dual-core), tetapi metode itu tidak menamai bit package di x2APIC ID. Gate sengaja tidak menebak batas package tersebut: setiap LP diperlakukan sebagai package tersendiri, sehingga hanya NC 0 (HTT clear) yang lolos. Ini pilihan fail-closed yang lebih ketat dari E.5.2. Prosesor legacy dengan NC di atas 0 ditolak `AUDIT_REQUIRED`/`LP_SET_INVALID` walaupun capture-nya lengkap. Model lab memakai ApicIdSize 4, jadi tidak terdampak. Sebelum review ketiga, ApicIdSize 0 hanya menuntut jumlah LP kelipatan NC+1.
-- Aturan himpunan LP di atas hanya melihat capture. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware sehingga package yang masing-masing kurang LP tergabung menjadi satu, lolos dari aturan itu. Sejak 2026-12-17, langkah berikutnya menolak keduanya: jumlah LP dan Fn8000_0008_ECX harus sama dengan topologi profil v2 (§12). Topologi itu belum dibawa bundle bertanda tangan (§7).
+- Aturan himpunan LP di atas hanya melihat capture. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware sehingga package yang masing-masing kurang LP tergabung menjadi satu, lolos dari aturan itu. Sejak 2026-12-17, langkah berikutnya menolak keduanya: jumlah LP dan Fn8000_0008_ECX harus sama dengan topologi profil v2 (§12). Bundle v2 menandatangani topologi itu, tetapi belum ada decoder runtime (§7).
 - Lab: NC 15, ApicIdSize 4, LogicalProcessorCount 16, x2APIC ID 0..15, satu package lengkap.
 
 Hasil gate (`lapisid_svm_capability`) saat ini hanya dipakai `vmcb.c` (`lapisid_vmcb_initialize_control()` dan `lapisid_vmcb_check_control()`). Isinya: jumlah LP, revisi SVM (8 bit), NASID, flag Fn8000_000A, lebar fisik, lebar efektif (dikurangi PhysAddrReduction bila `SYSCFG.MemEncryptionModeEn` diset), lebar guest, C-bit, dan TLB_CONTROL setelah perubahan NPT (`03h` dengan FlushByAsid, selain itu `01h`). Ledger dan builder NPT tidak menerima capability. Lebar ledger diberikan pemanggil dan wajib sama dengan lebar efektif gate (§4, §7), sedangkan builder memakai batas tetap 2^48.
@@ -190,7 +190,7 @@ Rekomendasi untuk milestone lab pertama: **B**. Pilihan ini tidak menambah inter
 - Pemeriksaan lebar mengandalkan SYSCFG yang tidak berubah setelah gate. Bila tulisan guest ke SYSCFG tidak di-intercept, guest dapat menyalakan SME atau SME-MK. Akibatnya alamat yang sudah diterima dapat menjadi alias lewat C-bit (bila C-bit berada di bawah lebar fisik) atau lewat field EncrKeyID. MSRPM yang dibangun meng-intercept setiap RDMSR/WRMSR begitu launch memakainya, dan tulis ke SYSCFG termasuk lantai (§8.4). Model lab tidak terdampak: C-bit 51 berada di atas lebar fisik 48, dan Fn8000_0023_EAX bernilai 0 (MemHmk 0, SME-MK tidak didukung; diukur user-mode di PC pemilik, 2026-12-16).
 - Pemeriksaan lebar menolak setiap leaf NPT dengan C-bit 1, sehingga memori guest belum dapat dipetakan terenkripsi dengan host key. Desain B (§9) mempertahankan aturan ini: setiap region harus berakhir di bawah lebar efektif, sehingga tidak ada leaf dengan C-bit 1. Bila guest kelak memerlukan memori terenkripsi host key, itu perubahan desain tersendiri.
 - Ikatan builder–ledger mengandaikan alamat virtual dan fisik setiap tabel menunjuk halaman yang sama, dan harus diperiksa ulang tepat sebelum publikasi (§4). Keduanya kewajiban pemanggil. Scrubbing halaman saat klaim dan release juga tugas pemanggil dan belum ada.
-- Topologi (GATE4-01): dengan profil v1, ApicIdSize dan jumlah package tidak terikat ke profil. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware, lolos. CPUID saja tidak dapat menutupnya. Pilihannya: (a) platform layer mencocokkan capture dengan enumerasi LP firmware (MP services/MADT) dan menolak selisih, dan/atau (b) format profil v2 mengikat Fn8000_0008_ECX dan jumlah LP ke model lab. Pilihan (b) mengubah format bundle bertanda tangan (`docs/16`). **Keputusan pemilik (2026-12-16):** keduanya, dimulai dari (a), yaitu pencocokan dengan daftar LP firmware, lalu (b) profil v2. **Pilihan (a), host-side (2026-12-17, §10):** `lapisid_svm_firmware_lp_match` menolak kedua kasus itu bila daftar MP services dari firmware menyebut prosesor yang tidak di-capture, atau MADT menyebutnya enabled atau Online Capable. Prosesor yang tidak disebut kedua daftar dengan cara itu tidak terdeteksi (§10.4). Platform layer yang menyalin daftar itu belum ada (parser MADT host-side ada sejak 2026-12-17, §11). **Pilihan (b), sisi C (2026-12-17, §12):** struct profil memuat jumlah LP dan Fn8000_0008_ECX platform referensi, dan gate menolak capture yang berbeda (`TOPOLOGY_MISMATCH`), sehingga kedua kasus itu ditolak tanpa bergantung pada daftar firmware. Format bundle bertanda tangan masih v1 dan belum membawa topologi (`docs/16`), dan belum ada decoder runtime. Ikatan ke platform yang ditandatangani pemilik baru lengkap setelah format v2 dan profil lab yang ditandatangani ulang.
+- Topologi (GATE4-01): dengan profil v1, ApicIdSize dan jumlah package tidak terikat ke profil. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware, lolos. CPUID saja tidak dapat menutupnya. Pilihannya: (a) platform layer mencocokkan capture dengan enumerasi LP firmware (MP services/MADT) dan menolak selisih, dan/atau (b) format profil v2 mengikat Fn8000_0008_ECX dan jumlah LP ke model lab. Pilihan (b) mengubah format bundle bertanda tangan (`docs/16`). **Keputusan pemilik (2026-12-16):** keduanya, dimulai dari (a), yaitu pencocokan dengan daftar LP firmware, lalu (b) profil v2. **Pilihan (a), host-side (2026-12-17, §10):** `lapisid_svm_firmware_lp_match` menolak kedua kasus itu bila daftar MP services dari firmware menyebut prosesor yang tidak di-capture, atau MADT menyebutnya enabled atau Online Capable. Prosesor yang tidak disebut kedua daftar dengan cara itu tidak terdeteksi (§10.4). Platform layer yang menyalin daftar itu belum ada (parser MADT host-side ada sejak 2026-12-17, §11). **Pilihan (b), sisi C (2026-12-17, §12):** struct profil memuat jumlah LP dan Fn8000_0008_ECX platform referensi, dan gate menolak capture yang berbeda (`TOPOLOGY_MISMATCH`), sehingga kedua kasus itu ditolak tanpa bergantung pada daftar firmware. **Format bundle v2 (2026-12-17, §12.6):** bundle bertanda tangan kini membawa topologi, dan bundle v1 ditolak (`docs/16`). Belum ada decoder runtime, dan profil lab belum ditandatangani ulang sebagai v2 (tindakan pemilik, §12.7).
 - Record ledger yang ditulis ulang tetap well-formed tidak terdeteksi (§4). Record harus berada di range terlindungi sebagai `HYPERVISOR_IMAGE`.
 - Belum ada intercept #AC/#DB. Tanpanya, guest dapat memicu loop exception mikrokode (kelas CVE-2015-5307/8104). Ini harus dirancang bersama encoder injeksi `#GP(0)`.
 - Struktur host di luar range ledger tidak terlindungi. Pemeriksaan bahwa semua halaman LapisID ada di range dan diklaim adalah tugas loader dan belum ada.
@@ -644,7 +644,7 @@ Setiap kegagalan dengan grup tidak NULL dicatat ke grup terhadap LP pertama yang
 
 ## 10. GATE4-01 (a) — pencocokan capture dengan daftar LP firmware (`src/vmm/svm/firmware_lp_match.{h,c}`)
 
-Status 2026-12-17: **host-side saja.** `lapisid_svm_firmware_lp_match` adalah fungsi murni. Ia membandingkan capture yang sudah diterima gate dengan dua daftar LP milik firmware. Belum ada platform layer yang menyalin daftar itu di UEFI, dan belum ada pemanggil di loader. Parser MADT host-side ada di §11. Topologi profil v2 (GATE4-01 (b)) diikat gate sejak 2026-12-17 (§12); format bundle v2 belum ada.
+Status 2026-12-17: **host-side saja.** `lapisid_svm_firmware_lp_match` adalah fungsi murni. Ia membandingkan capture yang sudah diterima gate dengan dua daftar LP milik firmware. Belum ada platform layer yang menyalin daftar itu di UEFI, dan belum ada pemanggil di loader. Parser MADT host-side ada di §11. Topologi profil v2 (GATE4-01 (b)) diikat gate dan ditandatangani bundle v2 sejak 2026-12-17 (§12).
 
 ### 10.1 Celah yang ditutup
 
@@ -879,9 +879,9 @@ Yang tidak dibuktikan:
 - **MADT lab belum dibaca.** Bila firmware lab memuat tipe yang tidak dimodelkan (misalnya tipe OEM) atau struktur dengan panjang revisi baru, launch ditolak sampai diaudit. Pelonggaran per tipe memerlukan audit firmware lab.
 - **Platform layer belum ada.** Belum ada jalur RSDP → XSDT → MADT, checksum RSDP dan XSDT, maupun salinan tabel ke memori milik LapisID.
 
-## 12. GATE4-01 (b) — topologi profil v2 di gate SVM (`src/cpu/reference_profile/`, `src/vmm/svm/svm_capability.{h,c}`)
+## 12. GATE4-01 (b) — topologi profil v2 (`src/cpu/reference_profile/`, `src/vmm/svm/svm_capability.{h,c}`, `tools/lapisid_reference_profiles.py`)
 
-Status 2026-12-17: **host-side, sisi C saja.** Struct profil in-memory memuat topologi platform referensi, dan gate SVM mengikat capture ke topologi itu. Format bundle bertanda tangan masih v1 (`docs/16`) dan belum membawa topologi. Belum ada decoder runtime yang mengisi struct dari bundle, sehingga topologi saat ini hanya diisi test.
+Status 2026-12-17: **host-side saja.** Struct profil in-memory memuat topologi platform referensi, dan gate SVM mengikat capture ke topologi itu (§12.1–§12.5). Bundle bertanda tangan format v2 membawa dan menandatangani topologi yang sama, dan bundle v1 ditolak (§12.6, `docs/16`). Belum ada decoder runtime yang mengisi struct dari bundle, sehingga topologi di struct saat ini hanya diisi test. Profil lab belum ditandatangani ulang sebagai v2; itu tindakan pemilik.
 
 ### 12.1 Celah yang ditutup
 
@@ -923,7 +923,7 @@ Alasan:
 
 Yang tidak dibuktikan:
 
-- **Asal topologi.** Belum ada bundle v2 dan decoder runtime. Ikatan ke platform yang ditandatangani pemilik baru bermakna setelah topologi ikut ditandatangani dan decoder runtime memvalidasinya.
+- **Asal topologi.** Bundle v2 menandatangani topologi (§12.6), tetapi belum ada decoder runtime yang membacanya ke struct. Ikatan gate ke platform yang ditandatangani pemilik baru berlaku setelah decoder itu ada dan profil lab ditandatangani ulang sebagai v2.
 - **x2APIC ID dan nomor package.** Profil hanya mengikat jumlah LP dan ECX, bukan ID yang dipakai. ID dicocokkan dengan daftar firmware (§10).
 - **Profil dari platform yang sudah kehilangan LP.** Bila profil dibuat dari capture yang kehilangan LP, gate meloloskan capture yang sama. Pencocokan firmware masih menolaknya bila salah satu daftar menyebut prosesor yang hilang. Profil harus dibuat dari platform referensi yang lengkap (`docs/16` §3).
 
@@ -942,14 +942,36 @@ Yang tidak dibuktikan:
 - **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_topo.py`, di luar repo. Ada 14 mutan: 11 pada langkah 4 dan 3 pada batas `validate`. Contohnya: jumlah atau ECX tidak diperiksa, ECX 16 bit atau hanya NC dan ApicIdSize, jumlah sebagai batas bawah atau atas, langkah dilewati, status `UNSUPPORTED`, indeks LP 0, urutan sebelum aturan himpunan LP, alasan `LP_SET_INVALID`, jumlah 0 diterima, batas meleset satu, dan batas dihapus. Semuanya mati, dengan verdict identik di Clang 16.0.6 dan GCC 13.2.0. Satu mutan tidak dijalankan karena ekuivalen: membaca ECX LP terakhir alih-alih LP 0. Langkah 2 sudah menyamakan leaf itu di setiap LP.
 - **Gate wajib.** Hasilnya di `PROGRESS.md`.
 
-### 12.6 Langkah berikutnya
+### 12.6 Format bundle v2 (`tools/lapisid_reference_profiles.py`, `schemas/cpu-reference.schema.json`)
 
-- **Format bundle v2:**
-  - `schema_version` 2 dengan payload `topology` (`logical_processor_count`, `address_leaf_ecx`);
-  - domain HMAC baru `LAPISID-CPU-REFERENCE-V2\x00`;
-  - bundle v1 ditolak, tanpa downgrade;
-  - validasi jumlah 1..4096 dan, untuk `svm`, konsistensi NC dengan Fn0000_0001 profil (HTT dan LogicalProcessorCount).
+Format dan aturannya dijelaskan di `docs/16` §1. Ringkasnya:
 
-  Perubahan ini mencakup schema, `tools/lapisid_reference_profiles.py`, test Python, fixture publik dan `docs/16`.
-- **Pemilik** menandatangani ulang profil lab sebagai v2 setelah format itu tersedia. Agen tidak membaca key maupun bundle.
+- Envelope `schema_version` 2, dengan payload `topology` (`logical_processor_count`, `address_leaf_ecx`) yang wajib.
+- Domain HMAC baru `LAPISID-CPU-REFERENCE-V2\x00`, sehingga MAC v1 tidak pernah berlaku untuk bundle v2.
+- Bundle v1 ditolak sebelum pemeriksaan schema, dengan pesan yang meminta penandatanganan ulang. Tidak ada jalur downgrade atau migrasi otomatis. Payload tanpa topologi tidak dapat ditandatangani.
+- Jumlah LP 1..4096 dan ECX `uint32` diperiksa eksplisit, karena validator schema repo tidak menegakkan `minimum` dan `maximum`.
+- Untuk `svm`, tool menolak topologi yang tidak akan pernah diterima gate bersama `capture.leaf1` payload yang sama. Aturannya: HTT dan NC, NC+1 = LogicalProcessorCount, 2^ApicIdSize ≥ NC+1, dan package utuh. Profil seperti itu sekarang ditolak saat penandatanganan, bukan baru di gate sebagai `TOPOLOGY_MISMATCH` (§12.3).
+
+Fixture publik `tests/fixtures/cpu-reference.lab.json` dibuat ulang lewat `sign` dengan key test publik. Perubahannya hanya `schema_version` 2, topologi sintetis (4 LP, ECX 0, `vmx`) dan MAC baru.
+
+**Bukti.**
+
+- **Test.** Jumlah test Python naik dari 97 ke 105. Delapan test baru di `test_reference_profiles.py` menguji:
+  - bundle v1 asli dan bundle v2 yang dilabel v1;
+  - payload v1 yang dilabel v2, dengan dan tanpa MAC baru;
+  - MAC atas domain v1;
+  - nilai `schema_version` selain integer 1 (`True`, `1.0`, `"1"`, 0, 3), yang menghasilkan error schema dan bukan pesan v1;
+  - batas jumlah LP (0, −1, 4097, 2^32; 1 dan 4096 lolos) dan tipe salah;
+  - ECX di luar `uint32` dan tipe salah;
+  - field topologi yang hilang atau asing;
+  - topologi yang diubah setelah penandatanganan;
+  - topologi `svm` yang dapat diterima gate: bentuk lab, dua package, 144 thread dengan ApicIdSize 8, satu LP per package, bit ECX lain, dan 4096 LP;
+  - setiap aturan `svm`;
+  - CLI untuk bundle dan payload v1.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_refprof.py`, di luar repo. Alat ini menyalin `tools/`, `schemas/` dan `tests/` ke direktori sementara per mutan. Hasilnya di `PROGRESS.md`.
+
+### 12.7 Langkah berikutnya
+
+- **Pemilik** menambahkan `topology` ke payload profil lab dan menandatanganinya ulang sebagai v2 (`docs/16` §2). Bundle v1 yang ada tidak lagi lolos `verify`. Agen tidak membaca key, payload maupun bundle.
+- **Decoder runtime** yang mengautentikasi bundle v2 dan mengisi struct profil belum ada (`docs/16` §3).
 - **Sisi VMX** belum menafsirkan topologi.

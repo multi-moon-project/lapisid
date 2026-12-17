@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "payload": {
     "model": {
       "profile_id": "lab-reference-vmx-v1",
@@ -2585,11 +2585,15 @@
           "edx": 1140850943
         }
       }
-    ]
+    ],
+    "topology": {
+      "logical_processor_count": 4,
+      "address_leaf_ecx": 0
+    }
   },
   "authentication": {
     "algorithm": "HMAC-SHA256",
     "key_id": "lab-reference-signer-v1",
-    "mac": "e3d2102df6e49aa1389c0678436be77b55d5d3c746d7504494cfff0b5447572c"
+    "mac": "c83c13934f6c756c56f760528708fe2ed4105a7ffc61f0aa05befaae2b232ea0"
   }
 }

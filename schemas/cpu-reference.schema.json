@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["schema_version", "payload", "authentication"],
   "properties": {
-    "schema_version": { "const": 1 },
+    "schema_version": { "const": 2 },
     "payload": { "$ref": "#/$defs/payload" },
     "authentication": {
       "type": "object",
@@ -34,7 +34,7 @@
     "payload": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["model", "capture", "interface_responses"],
+      "required": ["model", "capture", "interface_responses", "topology"],
       "properties": {
         "model": {
           "type": "object",
@@ -72,6 +72,15 @@
               "subleaf": { "const": 0 },
               "result": { "$ref": "#/$defs/registers" }
             }
+          }
+        },
+        "topology": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["logical_processor_count", "address_leaf_ecx"],
+          "properties": {
+            "logical_processor_count": { "type": "integer", "minimum": 1, "maximum": 4096 },
+            "address_leaf_ecx": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
           }
         }
       }

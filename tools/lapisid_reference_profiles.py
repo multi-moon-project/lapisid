@@ -4,6 +4,9 @@
 No processor query or measurement is performed. Keys are read from explicitly
 provisioned files outside Git. A valid MAC does not prove that the source data
 is a native capture; model and capture-state checks remain mandatory.
+
+Bundle format v2 also signs the reference platform's LP topology; v1 bundles
+are refused, with no downgrade path (docs/16 section 1).
 """
 
 from __future__ import annotations
@@ -31,7 +34,14 @@ REFERENCE_SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "cp
 REFERENCE_SCHEMA = read_utf8_json(REFERENCE_SCHEMA_PATH)
 INTERFACE_LEAF_BASE = 0x40000000
 INTERFACE_LEAF_COUNT = 256
-AUTH_DOMAIN = b"LAPISID-CPU-REFERENCE-V1\x00"
+# Format v2 signs the reference platform's LP topology (docs/18 §12). The
+# domain names the version, so no v1 MAC verifies as v2.
+BUNDLE_SCHEMA_VERSION = 2
+AUTH_DOMAIN = b"LAPISID-CPU-REFERENCE-V2\x00"
+# LAPISID_LP_MAX_COUNT in src/vmm/core/lp_state.h.
+LP_MAX_COUNT = 4096
+# CPUID Fn0000_0001_EDX[28], HTT.
+LEAF1_EDX_HTT = 1 << 28
 
 
 class ReferenceProfileError(ValueError):
@@ -73,6 +83,45 @@ def _capture_vendor_bytes(capture):
                     for register in ("ebx", "edx", "ecx"))
 
 
+def _validate_svm_topology(leaf1, topology):
+    """Refuse a topology that the SVM gate can never accept with this leaf 1.
+
+    These are the gate's LP-set rules (svm_capability.h step 3) applied to the
+    profile itself, after AMD64 APM Vol. 3 Table E-5, E.4.7 and E.5.2: with HTT
+    set, NC + 1 equals LogicalProcessorCount and NC is at least 1; with HTT
+    clear, NC is 0; 2^ApicIdSize holds NC + 1 IDs (ApicIdSize 0 makes every LP
+    a package of its own); and the LP count is whole packages of NC + 1.
+    Other bits of Fn8000_0008_ECX are not interpreted; the gate compares all 32.
+    """
+    ecx = topology["address_leaf_ecx"]
+    threads = (ecx & 0xFF) + 1
+    apic_id_size = (ecx >> 12) & 0xF
+    if leaf1["edx"] & LEAF1_EDX_HTT:
+        if threads < 2 or (leaf1["ebx"] >> 16) & 0xFF != threads:
+            raise ReferenceProfileError(
+                "topology.address_leaf_ecx: with HTT set, NC must be at least 1 and "
+                "NC + 1 must equal capture.leaf1 LogicalProcessorCount")
+    elif threads != 1:
+        raise ReferenceProfileError(
+            "topology.address_leaf_ecx: with HTT clear in capture.leaf1, NC must be 0")
+    if (1 << apic_id_size) < threads:
+        raise ReferenceProfileError(
+            "topology.address_leaf_ecx: ApicIdSize too small for NC + 1 threads per package")
+    if topology["logical_processor_count"] % threads != 0:
+        raise ReferenceProfileError(
+            "topology.logical_processor_count must be whole packages of NC + 1 threads")
+
+
+def _validate_topology(model, capture, topology):
+    count = topology["logical_processor_count"]
+    if type(count) is not int or not 1 <= count <= LP_MAX_COUNT:
+        raise ReferenceProfileError(
+            f"topology.logical_processor_count: expected 1..{LP_MAX_COUNT} logical processors")
+    _require_u32(topology["address_leaf_ecx"], "topology.address_leaf_ecx")
+    if model["backend"] == "svm":
+        _validate_svm_topology(capture["leaf1"], topology)
+
+
 def validate_reference_payload(payload):
     """Reject malformed, incomplete, or wrongly matched reference datasets."""
     _check_schema(payload, REFERENCE_SCHEMA["$defs"]["payload"], REFERENCE_SCHEMA)
@@ -104,13 +153,23 @@ def validate_reference_payload(payload):
                 f"interface_responses[{index}] must be leaf 0x{expected_leaf:08x} exactly once in order")
         if entry["subleaf"] != 0:
             raise ReferenceProfileError("only explicitly captured interface subleaf zero is supported")
+    _validate_topology(model, capture, payload["topology"])
+
+
+def _refuse_v1(bundle):
+    """Name the way out of a v1 bundle instead of a bare schema error."""
+    version = bundle.get("schema_version") if isinstance(bundle, dict) else None
+    if type(version) is int and version == 1:
+        raise ReferenceProfileError(
+            "schema_version 1 bundle refused: v1 does not sign the LP topology; "
+            "add payload.topology and sign the payload again as v2")
 
 
 def build_signed_bundle(payload, key, key_id):
     """Validate and authenticate a complete payload without file output."""
     validate_reference_payload(payload)
     bundle = {
-        "schema_version": 1,
+        "schema_version": BUNDLE_SCHEMA_VERSION,
         "payload": copy.deepcopy(payload),
         "authentication": {
             "algorithm": "HMAC-SHA256",
@@ -124,6 +183,7 @@ def build_signed_bundle(payload, key, key_id):
 
 def verify_reference_bundle(bundle, key, expected_key_id=None):
     """Return the validated payload only after its HMAC has been verified."""
+    _refuse_v1(bundle)
     _check_schema(bundle, REFERENCE_SCHEMA, REFERENCE_SCHEMA)
     authentication = bundle["authentication"]
     if expected_key_id is not None and authentication["key_id"] != expected_key_id:
@@ -183,7 +243,11 @@ def make_lab_payload():
                 "edx": 0x44000000 + index,
             },
         })
-    return {"model": model, "capture": capture, "interface_responses": responses}
+    # Four LPs; Fn8000_0008_ECX is reserved on this vendor and not
+    # interpreted for VMX.
+    topology = {"logical_processor_count": 4, "address_leaf_ecx": 0}
+    return {"model": model, "capture": capture, "interface_responses": responses,
+            "topology": topology}
 
 
 def _write_new_json(path, payload, force):
@@ -222,7 +286,8 @@ def main(argv=None):
     except (ReferenceProfileError, ProfileError, OSError) as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         return 2
-    print("[PASS] authenticated CPU reference: 256 interface leaves, model binding and native-capture gate")
+    print("[PASS] authenticated CPU reference v2: 256 interface leaves, LP topology, "
+          "model binding and native-capture gate")
     return 0
 
 
