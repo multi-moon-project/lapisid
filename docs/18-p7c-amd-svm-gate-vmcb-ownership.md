@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, serta keputusan pemilik E1–E4 (IOIO_PROT di baseline)
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), serta pengklasifikasi memory map UEFI
 
-Status 2026-12-16, ditambah §9 sampai §18 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §19 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -1475,7 +1475,7 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
   - **Peta memori UEFI:** snapshot `GetMemoryMap` dan peta GCD memory space DXE.
   - **Root bridge PCI:** setiap instance `EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL`, yaitu jendela `Configuration()` dan range bus-nya.
   - **Config space PCI:** penelusuran baca-saja setiap fungsi, yaitu BAR, BAR ROM ekspansi, BAR VF SR-IOV, jendela bridge, VGA Enable, serta Hot-Plug Capable di Slot Capabilities PCIe.
-  - **ACPI:** daftar signature XSDT, dan MADT, MCFG, HPET, TPM2 (control area CRB dan buffer-nya), IVRS serta FADT yang sudah di-parse. Juga setiap GAS SystemMemory atau alamat basis di tabel yang di-parse.
+  - **ACPI:** daftar signature XSDT, dan MADT, MCFG, HPET, TPM2, IVRS serta FADT yang sudah di-parse. Juga setiap GAS SystemMemory atau alamat basis di tabel yang di-parse. TPM2 hanya memberi alamat control area CRB. Buffer command/response diambil dari register control area dan _CRS perangkat TPM, dan IVHD hanya memberi basis IOMMU (§19.2).
   - **Catatan platform** bertanda tangan pemilik untuk revisi firmware ini. Isinya:
     - jendela memori _CRS root bridge dan resource PNP0C02 seperti yang dievaluasi Windows (kolektor sisi Windows wajib);
     - daftar sumber non-RAM;
@@ -1500,7 +1500,7 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
   - Routing native, yaitu RdMem/WrMem fixed range dan decode VGA, diserahkan ke hardware.
 - **R7 Kelas LOW_MMIO.**
   - Cakupannya seluruh [TOP_MEM, 4 GiB) yang tidak diambil R9, R10 atau R11.
-  - Izinnya present R|W, NX.
+  - Izinnya present R|W, NX. Sampai R9 dan R10 memotong jendela ECAM dan halaman FCH, izinnya hanya READ (§19.3 K7).
   - Isinya jendela PCI 32-bit, register FCH/SoC, IOAPIC, HPET, SPI/flash dan region yang hanya dicapai AML.
 - **R8 Kelas HIGH_MMIO.**
   - Di atas 4 GiB, cakupannya persis jendela memori _CRS root bridge dari catatan, ditambah MMIO platform yang disebut catatan. Izinnya present R|W, NX.
@@ -1508,9 +1508,9 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
     - setiap aperture GCD MemoryMappedIo;
     - setiap jendela `Configuration()`;
     - setiap BAR, BAR ROM, BAR VF dan jendela bridge di atas 4 GiB;
-    - setiap deskriptor Reserved atau MMIO di atas TOP_MEM2;
+    - setiap deskriptor Reserved atau MMIO di atas TOP_MEM2, kecuali yang seluruhnya di lubang HyperTransport;
     - setiap alamat MMIO bernama ACPI di atas TOP_MEM2.
-  - FD_0000_0000h–FF_FFFF_FFFFh tidak dikecualikan di sisi CPU, karena PPR 56569 hanya mereservasi FFFD_0000_0000h ke atas. Range itu urusan tahap IOMMU.
+  - **Lubang HyperTransport** FD_0000_0000h–FF_FFFF_FFFFh (IOMMU 48882 §2.1.2) tidak pernah dipetakan, juga tidak lewat catatan. Deskriptor Reserved atau MMIO yang seluruhnya di sana tidak present (§19.3 K3). PPR hanya mereservasi FFFD_0000_0000h ke atas, dan sisi DMA range itu urusan tahap IOMMU.
 - **R9 Kelas CONFIG.**
   - **Jendela ECAM.**
     - Jendela ECAM adalah [MmioCfgBaseAddr, MmioCfgBaseAddr + BusRange × 1 MiB) dengan Enable = 1, digabung dengan [base + start_bus × 1 MiB, base + (end_bus + 1) × 1 MiB) setiap entri MCFG.
@@ -1534,8 +1534,8 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
 - **R11 Tidak present.** Aturan ini diterapkan terakhir dan mengalahkan kelas mana pun:
   - range ledger;
   - seluruh range alamat interrupt FEE00000h–FEEFFFFFh, dan halaman APIC_BASE di mana pun ia menunjuk, karena x2APIC ditegakkan saat launch;
-  - halaman antarmuka TPM: TIS FED40000h–FED44FFFh, serta control area CRB dan buffer command/response dari TPM2;
-  - ruang register IOMMU (basis IVHD, 512 KiB);
+  - halaman antarmuka TPM: TIS FED40000h–FED44FFFh, control area CRB dari TPM2, buffer command/response dari register control area, dan memori _CRS perangkat TPM (§19.2);
+  - ruang register IOMMU: basis IVHD, 512 KiB, yang mencakup ukuran dengan maupun tanpa performance counter;
   - EfiUnusableMemory;
   - setelah tahap identitas ada: entry point dan tabel SMBIOS, jendela flash memory-mapped, dan halaman pengendali SPI;
   - setiap byte yang tidak tercakup R4–R10.
@@ -1543,7 +1543,7 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
   - **Bentuk range.** Range dibentuk selaras halaman. Potongan dan pemeriksaan cakupan membulatkan alamat MMIO keluar ke 4 KiB.
   - **Prioritas tumpang tindih**, dari yang tertinggi: potongan, CONFIG/PORT_ALIAS, RAM/FIRMWARE_DATA, LEGACY, lalu LOW_MMIO/HIGH_MMIO. Deskriptor bertipe RAM atau NVS di zona MMIO ditolak, tidak diselesaikan.
   - **Keluaran.** Hasilnya entri `lapisid_npt_source_range` yang naik dan disjoint, paling banyak 1024. Entri itu lalu melewati `lapisid_npt_regions_build`, `lapisid_npt_space_required_tables` (paling banyak 65.536), build dan audit.
-  - **Launch.** `check_launch` sudah menjalankan ulang `lapisid_npt_regions_check` dan mewajibkan x2APIC. Pencocokan catatan dan pemeriksaan izin CONFIG/PORT_ALIAS ditambahkan kelak.
+  - **Launch.** `check_launch` sudah menjalankan ulang `lapisid_npt_regions_check` dan mewajibkan x2APIC. Pemeriksaan range sumber (`lapisid_npt_sources_check`) ditambahkan pada potongan pengikatan (§19.7). Pencocokan catatan dan pemeriksaan izin CONFIG/PORT_ALIAS ditambahkan kelak.
 - **R13 Penolakan.** Statusnya `AUDIT_REQUIRED`, kecuali disebut lain.
   - **Register zona:** MtrrVarDramEn = 0; register zona atau ECAM yang tidak seragam; IORR dengan V = 1; MCFG di luar jendela MmioCfgBaseAddr yang menyala.
   - **Memory map:**
@@ -1552,9 +1552,10 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
     - deskriptor yang tumpang tindih (`INVALID_ARGUMENT`);
     - deskriptor bertipe RAM atau NVS di luar zona DRAM;
     - EfiMemoryMappedIO di zona DRAM di atas 1 MiB;
-    - halaman ledger di dalam deskriptor kelas R4. Windows akan memakai halaman itu sebagai memori bebas, lalu NPF di ledger menghentikan guest. Karena itu LapisID harus mengalokasikan halamannya dengan tipe yang menurut spesifikasi UEFI tidak dipakai OS;
-    - range yang dideskripsikan dan memotong [2^lebar efektif − 12 GiB, 2^lebar efektif). Region ini berasal dari PPR 56569, dan pergeserannya oleh SME bersumber dari pihak kedua;
-    - MMIO yang dideskripsikan firmware di luar setiap kelas present dan potongan.
+    - halaman ledger di luar deskriptor ReservedMemoryType atau di luar zona DRAM (§19.3 K5, K8). Windows memakai tipe RAM sebagai memori bebas, lalu NPF di ledger menghentikan guest. Karena itu LapisID harus mengalokasikan halamannya dengan tipe yang menurut spesifikasi UEFI tidak dipakai OS;
+    - potongan di atas RAM selain RuntimeServicesData (§19.3 K4);
+    - range yang dideskripsikan dan memotong [2^lebar efektif − 12 GiB, 2^lebar efektif). Region ini berasal dari PPR 56214 §2.1.6.3 (juga 56569), dan pergeserannya oleh SME bersumber dari pihak kedua (§19.9);
+    - MMIO yang dideskripsikan firmware di luar setiap kelas present dan potongan, kecuali di lubang HyperTransport (R8).
   - **Catatan platform:**
     - tidak ada, tidak bertanda tangan, atau tanpa jendela _CRS;
     - signature XSDT, identitas firmware, daftar sumber non-RAM atau inventaris PCI yang berbeda dari catatan;
@@ -1835,7 +1836,7 @@ Langkah 1 sampai 3 tidak menunggu pemilik.
 
 1. **Capture register zona.** Tambahkan TOP_MEM dan IORR, lalu periksa MtrrVarDramEn, keseragaman dan IORR V = 0, dan tetapkan batas zona DRAM/MMIO (R2 per LP, R3). C001_0058h menunggu PPR 56214. Selesai host-side di §17.
 2. **Lantai MSRPM untuk baca MTRR** (D3 R5). Selesai di §17.7.
-3. **Pengklasifikasi memory map.** Memory map dipetakan menjadi range sumber untuk RAM, FIRMWARE_DATA, LEGACY dan LOW_MMIO, ditambah potongan yang tidak bergantung pada catatan platform. Penolakan memory map R13 termasuk di sini.
+3. **Pengklasifikasi memory map.** Memory map dipetakan menjadi range sumber untuk RAM, FIRMWARE_DATA, LEGACY dan LOW_MMIO, ditambah potongan yang tidak bergantung pada catatan platform. Penolakan memory map R13 termasuk di sini. Selesai host-side di §19; pengikatannya ke launch di §19.7.
 4. **Format catatan platform dan pencocokannya.** Data nyatanya butuh tindakan pemilik 2–4, tetapi formatnya dapat diuji dengan data sintetis.
 5. **CONFIG dan PORT_ALIAS**, setelah PPR 56214 diperiksa. §8.8 sudah diputuskan (A, §18), jadi keduanya hanya READ.
 6. **Handler bayangan MTRR (D3).** Butuh EVENTINJ #GP(0) di `check_control` dan jalur fatal runtime.
@@ -1843,11 +1844,10 @@ Langkah 1 sampai 3 tidak menunggu pemilik.
 
 ### 16.8 Yang belum diverifikasi
 
-- **PPR 56214 (Model 21h):**
+- **PPR 56214 (Model 21h).** Dokumennya kini tersedia (Rev 3.05, §19.9), dan region reservasi teratas sudah dikonfirmasi di §2.1.6.3. Yang belum diperiksa:
   - cakupan instance MSR, per core atau per thread;
   - layout C001_0058h;
   - bit error-on-write;
-  - region reservasi teratas;
   - peta bank FCH.
 - **Perilaku Windows:**
   - apakah Windows menulis MTRR;
@@ -2128,3 +2128,141 @@ Pemilik menjalankan `python tools/lapisid_lab_reference.py` dari root repo live 
 - Kesamaan revisi microcode di registry dengan PATCH_LEVEL pada waktu UEFI tetap belum terbukti di hardware (`docs/16` §3 langkah 2). Gate launch akan membandingkan keduanya dan gagal tertutup bila berbeda.
 
 **Pemeliharaan.** Bundle dibuat ulang setelah update BIOS atau microcode firmware dan setelah perubahan jumlah LP aktif. Bundle lama dipindahkan lebih dulu, karena tool tidak menimpanya; key yang ada dipakai ulang (`docs/16` §3).
+
+## 19. Langkah 4 (desain B) — pengklasifikasi memory map UEFI (`src/vmm/svm/npt_sources.{h,c}`)
+
+Status 2026-12-17: **host-side saja.** Bagian ini mengerjakan langkah 3 §16.7. Tidak ada `GetMemoryMap`, pembacaan tabel ACPI, RDMSR atau NPT yang dipublikasikan, dan pengklasifikasi belum diikat ke `check_launch` (§19.7). Keputusan desainnya didelegasikan pemilik (§14.1) dan dicatat dengan analisisnya di §19.3. Tidak ada yang memerlukan tindakan pemilik.
+
+### 19.1 Celah yang ditutup
+
+- **Range sumber NPT.** `lapisid_npt_regions_build` memotong range sumber di setiap perubahan tipe MTRR, tetapi belum ada yang menurunkan range sumber dari memory map. Tanpa itu tidak ada yang menjamin bahwa RAM Windows present, halaman ledger dan perangkat tidak present, dan MMIO tidak pernah X.
+- **Penolakan memory map R13** belum ada di kode.
+- **Pemeriksaan sebelum launch.** Belum ada yang memastikan bahwa daftar region yang akan dipublikasikan memetakan persis byte hasil klasifikasi.
+
+### 19.2 Input dan kelas
+
+| Input | Isi |
+|---|---|
+| Capability gate | Ruang nested [0, 2^A), dengan A = `lapisid_npt_space_address_bits`, paling rendah 34 (K6) |
+| Zona dan peta MTRR | Zona DRAM/MMIO (§17) dan peta MTRR (§13), keduanya dibangun untuk capability yang sama. Halaman APIC diambil dari peta |
+| Ledger | Setiap range terlindung dipotong |
+| Memory map UEFI | Deskriptor `GetMemoryMap` yang disalin platform layer ke `lapisid_memory_descriptor` (24 byte), paling banyak 4096. Platform layer melangkah sebesar DescriptorSize, yaitu 48 byte di EDK2 X64, bukan `sizeof(EFI_MEMORY_DESCRIPTOR)`, lalu mengurutkan menurut alamat. EDK2 tidak mengurutkan, dan menaruh deskriptor MMIO di akhir |
+| Potongan perangkat | Range byte dari platform layer, paling banyak 16, dibulatkan keluar ke 4 KiB (K1) |
+
+| Kelas | Cakupan | Izin |
+|---|---|---|
+| RAM (R4) | LoaderCode/Data, BootServicesCode/Data, RuntimeServicesCode/Data, ConventionalMemory dan ACPIReclaimMemory di zona DRAM | R\|W\|X, `writable_executable_audited` 1 |
+| FIRMWARE_DATA (R5) | ReservedMemoryType di zona DRAM, dan ACPIMemoryNVS, yang hanya boleh ada di sana | R\|W |
+| LEGACY (R6) | Byte lain di bawah 1 MiB, dideskripsikan atau tidak | R\|W |
+| LOW_MMIO (R7) | Byte lain di zona MMIO di bawah 4 GiB, yaitu [TOP_MEM, 4 GiB), dideskripsikan atau tidak | READ saja (K7) |
+
+Deskriptor yang melintasi batas zona dinilai per sisi (R3). Potongan (R11) diterapkan terakhir dan mengalahkan setiap kelas. Yang tidak present:
+
+- setiap range ledger;
+- range interrupt FEE00000h–FEEFFFFFh, dan halaman APIC di basis peta MTRR, di mana pun ia menunjuk;
+- halaman TIS FED40000h–FED44FFFh;
+- setiap potongan perangkat dan setiap deskriptor UnusableMemory;
+- byte yang tidak diambil kelas mana pun: byte zona DRAM yang tidak dideskripsikan mulai 1 MiB, zona MMIO mulai 4 GiB, dan ruang mulai 2^A.
+
+**Sumber potongan perangkat.** Tidak ada tabel ACPI yang memberikannya utuh, jadi platform layer menurunkannya:
+
+- **TPM CRB.** Tabel TPM2 hanya memberi alamat control area, dan layout register CRB memberi ukurannya. Buffer command dan response berada di alamat yang disebut register CMD_LADDR, CMD_HADDR, CMD_SIZE, RSP_ADDR dan RSP_SIZE di control area (TCG PC Client PTP 1.05), yang dibaca dalam snapshot. _CRS perangkat TPM juga menyebut memori. Linux mencatat firmware fTPM AMD yang menaruh buffer di region reserved terpisah dari control area (commit 3ef193822b25), dan memotong buffer ke region _CRS. Karena itu setiap sumber tersebut menjadi potongan.
+- **IOMMU.** IVHD hanya memberi basis. Ruang registernya 512 KiB bila IOMMU memiliki performance counter, dan 16 KiB bila tidak (AMD IOMMU 48882; driver Linux memakai 80000h dan 4000h). Potongan 512 KiB mencakup keduanya.
+
+### 19.3 Keputusan delegasi (K1–K9)
+
+| # | Keputusan | Alasan |
+|---|---|---|
+| K1 | Potongan perangkat adalah range byte dari pemanggil, paling banyak 16, dibulatkan keluar ke 4 KiB, dan mengalahkan setiap kelas | Tidak ada tabel yang memberi range utuh (§19.2). Jumlah tetap menjaga stack terbatas, dan pembulatan keluar mengikuti R12 |
+| K2 | Zona DRAM di bawah 4 GiB harus berakhir di atau di bawah FEC00000h (`PLATFORM_MMIO_IN_DRAM`) | Platform AMD menaruh IOAPIC, HPET, TIS TPM, ACPI MMIO FCH, range interrupt dan flash boot di [FEC00000h, 4 GiB). Hanya zona MMIO yang menjaga byte itu di luar kelas RAM dan FIRMWARE_DATA. Batas ini juga menjamin halaman FCH FED80000h berada di LOW_MMIO, seperti yang diasumsikan E1. Pada sampel AM4 publik, TOP_MEM paling tinggi E0000000h |
+| K3 | Deskriptor Reserved atau MemoryMappedIO yang seluruhnya di lubang HyperTransport [FD_0000_0000h, 100_0000_0000h) tidak present, dan R8 tidak akan pernah memetakannya. Di tempat lain di zona MMIO mulai 4 GiB, deskriptor itu ditolak (`MMIO_UNCLASSIFIED`) sampai R8 ada | AMD mereservasi range itu (IOMMU 48882 §2.1.2 Table 3), dan firmware AM5 melaporkannya sebagai reserved. Menolaknya tidak menambah perlindungan, karena tanpa deskriptor pun byte itu tidak present. Keputusan ini mengubah R8 (§16.2) |
+| K4 | `RAM_CUT` berlaku untuk setiap tipe RAM kecuali RuntimeServicesData | Windows memakai LoaderCode/Data, BootServicesCode/Data, ConventionalMemory dan ACPIReclaimMemory sebagai memori bebas, dan panggilan runtime service mengeksekusi RuntimeServicesCode. Potongan di sana menghentikan guest pada sentuhan pertama. RuntimeServicesData ditinggalkan OS untuk firmware: sentuhan di potongan di sana diteruskan ke handler potongan (R14), atau menghentikan guest bila handler-nya tidak ada. Keputusan ini mengubah kata-kata R13 |
+| K5 | Halaman ledger dialokasikan hanya sebagai EfiReservedMemoryType. Image residen LapisID disalin ke halaman seperti itu | Menurut UEFI, OS tidak memakai ReservedMemoryType. Tipe lain diambil Windows sebagai memori bebas (Loader, BootServices, Conventional) atau dipetakan untuk firmware (RuntimeServices), sehingga sentuhan pertama menghentikan guest. Image yang dimuat firmware berada di LoaderCode/Data atau BootServicesCode/Data, jadi tidak dapat tinggal di tempatnya |
+| K6 | A paling rendah 34 (`SPACE_TOO_NARROW`) | Ruang nested lalu melewati 4 GiB, tempat kelas di atas berakhir. Pita 12 GiB di bawah 2^E, dengan E ≥ A, juga berada di atas 4 GiB. Prosesor lab memiliki lebar 48 |
+| K7 | LOW_MMIO hanya READ, bukan R\|W seperti tertulis di R7 | E1 menjaga jendela ECAM (R9) dan halaman ACPI MMIO FCH (R10) hanya READ, dan keduanya belum dipotong. Sampai R9 dan R10 ada, tulisan guest di zona ini menjadi NPF yang menghentikan guest (R14) |
+| K8 | Setiap byte range ledger berada di zona DRAM dan di dalam deskriptor ReservedMemoryType (`LEDGER_NOT_RESERVED`) | Pemeriksaan K5 di launch. Lebih ketat dari R13, yang hanya menolak halaman ledger di deskriptor RAM. Range ledger di zona MMIO berarti memori perangkat, bukan memori LapisID |
+| K9 | Potongan perangkat tidak boleh menyentuh range ledger (`DEVICE_IN_LEDGER`) | Handler LapisID kelak menjangkau range perangkat atas nama guest, jadi tidak satu pun boleh berada di memori LapisID |
+
+### 19.4 Urutan
+
+Build memeriksa dalam urutan ini, dan kegagalan pertama menentukan status dan laporan:
+
+1. Pointer NULL, atau `device_cuts` NULL dengan jumlah bukan nol: `INVALID_ARGUMENT`.
+2. Capability lolos `lapisid_svm_capability_check` (`UNSUPPORTED`, `CAPABILITY_INVALID`), dan A paling rendah 34 (`UNSUPPORTED`, `SPACE_TOO_NARROW`).
+3. Zona lolos `lapisid_memory_zones_check` dan peta lolos `lapisid_mtrr_map_check` (`INVALID_ARGUMENT`). Ledger lolos `lapisid_page_ledger_audit` (statusnya, `LEDGER_INVALID`).
+4. Zona dan peta memakai lebar fisik dan jumlah LP capability, dan ledger adalah ledger SVM dengan lebar efektif dan jumlah LP capability (`NOT_BOUND`). Zona DRAM di bawah 4 GiB berakhir di atau di bawah FEC00000h (`PLATFORM_MMIO_IN_DRAM`). Keduanya `AUDIT_REQUIRED`.
+5. Jumlah deskriptor 1–4096 dan jumlah potongan 0–16. Array output dan `*source_count` tidak tumpang tindih dengan input mana pun atau satu sama lain (`INVALID_ARGUMENT`).
+6. Bentuk setiap deskriptor: selaras 4 KiB, minimal satu halaman, field reserved nol dan berakhir paling tinggi di 2^52 (`DESCRIPTOR_MALFORMED`), serta tidak dimulai sebelum akhir deskriptor sebelumnya (`DESCRIPTOR_OVERLAP`). Lalu bentuk setiap potongan (`DEVICE_CUT_MALFORMED`). Semuanya `INVALID_ARGUMENT`.
+7. Kebijakan setiap deskriptor, semuanya `AUDIT_REQUIRED`:
+   - tipe (`TYPE_REFUSED`);
+   - byte di atau di atas 2^A (`BEYOND_SPACE`), lalu byte di pita teratas (`TOP_RESERVED`);
+   - RAM atau NVS di zona MMIO (`RAM_OUTSIDE_DRAM`), MemoryMappedIO di zona DRAM mulai 1 MiB (`MMIO_IN_DRAM`), serta MemoryMappedIO atau Reserved di zona MMIO mulai 4 GiB di luar lubang HyperTransport (`MMIO_UNCLASSIFIED`);
+   - potongan di atas RAM selain RuntimeServicesData (`RAM_CUT`).
+8. Setiap range ledger di zona DRAM dan di deskriptor Reserved (`LEDGER_NOT_RESERVED`), lalu setiap potongan perangkat di luar ledger (`DEVICE_IN_LEDGER`). Keduanya `AUDIT_REQUIRED`.
+9. Minimal satu range present (`AUDIT_REQUIRED`, `NO_RANGE`), dan paling banyak kapasitas output dan 1024 range (`UNSUPPORTED`, `TOO_MANY_RANGES`).
+
+Output hanya ditulis pada `OK`, dan entri sesudah `*source_count` tidak berubah. `report` boleh NULL. Bila `report` tumpang tindih dengan input atau output, hasilnya `INVALID_ARGUMENT` sebelum pemeriksaan lain, dan tidak ada yang ditulis. Record ledger dan potongan perangkat termasuk input.
+
+`lapisid_npt_sources_check` menjalankan langkah 1–4 build. Setelah itu ia memeriksa kedua jumlah seperti langkah 5, bentuk daftar region (`REGIONS_INVALID`: 1–1024 region, selaras 4 KiB, tidak kosong, berakhir paling tinggi 2^A dan naik), lalu langkah 6–8. Terakhir, setiap byte di bawah 2^A harus berada di sebuah region tepat bila build mengklasifikasikannya present, dengan izin dan flag audit kelasnya (`REGIONS_MISMATCH`). Indeksnya adalah region yang memuat byte berbeda pertama, atau jumlah region di bawah byte itu. Indeks PAT, potongan di perubahan tipe MTRR dan byte reserved tidak dibandingkan, karena itu tugas `lapisid_npt_regions_check` dan `lapisid_npt_space_build`.
+
+### 19.5 Yang dibuktikan dan yang tidak
+
+`OK` dari build berarti:
+
+- setiap deskriptor berbentuk benar, terurut, tidak tumpang tindih, bertipe yang diterima, berakhir di bawah 2^A dan di luar pita teratas;
+- RAM dan NVS hanya di zona DRAM, sedangkan MemoryMappedIO dan Reserved hanya di tempat yang diizinkan langkah 7;
+- tidak ada potongan yang mengambil RAM selain RuntimeServicesData;
+- setiap range ledger berada di zona DRAM dan di deskriptor Reserved, dan tidak ada potongan perangkat yang menyentuh ledger;
+- range sumber naik, disjoint dan digabung bila izinnya sama, dan setiap byte present mendapat izin kelasnya.
+
+`OK` dari check berarti daftar region memetakan persis byte itu dengan izin dan flag audit kelasnya.
+
+Yang tidak dibuktikan:
+
+- **Deskriptor sama dengan firmware.** Belum ada `GetMemoryMap` maupun platform layer.
+- **Peta GCD (R2).** Aperture PCI 64-bit ada di peta GCD, bukan di `GetMemoryMap`, jadi lolos langkah ini. Guest berhenti pada akses pertamanya di sana (R14), alih-alih launch menolaknya (R8). Pada sampel AM4 publik dengan 5700X, jendela root 64-bit [10_2000_0000h, 80_0000_0000h) dan BAR 0 GPU di 7C_0000_0000h tidak ada di memory map.
+- **Memori yang belum diuji.** Di snapshot, memori itu ReservedMemoryType, jadi FIRMWARE_DATA. Bila alokasi sesudah snapshot tidak menemukan memori bebas di bawah batasnya, atau mengalokasikan alamat di dalamnya, DXE core menjadikannya ConventionalMemory. Kode yang dimuat Windows di sana menghentikan guest pada fetch pertama. Ini masalah liveness, bukan keamanan.
+- **Reserved milik LapisID dan milik firmware.** Langkah 8 tidak dapat membedakan keduanya. Platform layer hanya menyerahkan range miliknya sendiri.
+- **Pembaca TPM2, _CRS dan IVRS** belum ada, begitu pula penolakan perangkat R13. Sampai handler TPM dan tahap IOMMU ada, launch wajib menolak platform dengan tabel TPM2 (E4) atau dengan IVRS yang mendeskripsikan IOMMU, apa pun potongan yang diberikan.
+- **HIGH_MMIO (R8), CONFIG (R9) dan PORT_ALIAS (R10)** belum dibangun. R9 kelak wajib menolak jendela ECAM yang menyentuh zona DRAM.
+- **Launch.** `check_launch` belum memanggil `lapisid_npt_sources_check` (§19.7).
+
+### 19.6 Kewajiban platform layer
+
+- Salin deskriptor `GetMemoryMap` dengan langkah DescriptorSize, lalu urutkan menurut alamat.
+- Ambil snapshot setelah alokasi terakhir LapisID (R1), dan serahkan hanya range Reserved milik LapisID sebagai ledger.
+- Alokasikan halaman ledger, termasuk salinan image residen, sebagai EfiReservedMemoryType di zona DRAM (K5, K8).
+- Turunkan potongan perangkat dari control area CRB, register CMD/RSP-nya, setiap memori _CRS perangkat TPM, dan setiap basis IVHD dengan ukuran 512 KiB (K1).
+- Tolak TPM2, dan IVRS yang mendeskripsikan IOMMU, sampai handler-nya ada (§16.5, E4).
+
+### 19.7 Rencana pengikatan `check_launch`
+
+- `lapisid_svm_launch_evidence` (`vmcb.h`, 48 byte) mendapat pointer dan jumlah deskriptor, serta pointer dan jumlah potongan perangkat.
+- `check_launch` membangun zona dengan `lapisid_memory_zones_build` dari capture gate SVM dan capture MTRR. Setelah langkah 10 (`lapisid_npt_regions_check`), ia menjalankan `lapisid_npt_sources_check` atas `space->regions`.
+- Frame stack yang diukur, GCC 13.2.0 lalu Clang 16.0.6: build 800 dan 792 byte, check 832 dan 776 byte, `check_launch` 2336 dan 2296 byte. Setelah pengikatan, frame dan rantai terdalam diukur ulang terhadap batas 4 KiB per frame (`__chkstk`) di target MSVC.
+
+### 19.8 Bukti
+
+- **Test.** Delapan fungsi test baru: `test_npt_sources` dan tujuh sub-test-nya (`_build`, `_arguments`, `_refusals`, `_limits`, `_check`, `_device_cuts` dan `_borders`). Fungsi test naik dari 57 ke 65, dan `REQUIRE` dari 2854 ke 3194. Yang diuji:
+  - fixture 24 deskriptor (TOP_MEM 3,25 GiB, TOP_MEM2 17 GiB, dua range ledger di deskriptor Reserved, EBDA, BIOS, ECAM, IOAPIC, TIS, FCH, APIC, flash dan UnusableMemory). Hasilnya 12 range sumber, dan 17 region setelah `lapisid_npt_regions_build`: LEGACY dipecah di lima run MTRR fixed range, dan LOW_MMIO di D8000000h (WC lalu UC);
+  - setiap alasan penolakan di deskriptor, potongan atau range yang memilikinya, serta urutan antarlangkah;
+  - argumen: setiap NULL, jumlah di luar batas, serta output dan report di atas setiap input, termasuk record ledger dan potongan perangkat, maupun bersebelahan dengannya;
+  - batas: 16 potongan, 4096 deskriptor dan 1024 region, di build maupun check;
+  - check: setiap field region dan indeks `REGIONS_MISMATCH`;
+  - potongan perangkat: pembulatan keluar, potongan di atas setiap kelas, dan potongan di RuntimeServicesData;
+  - tepi (`_borders`): array kosong dengan pointer bukan NULL, yang tidak dianggap tumpang tindih; deskriptor yang tumpang tindih satu halaman; Reserved yang melintasi 4 GiB; Reserved yang melintasi TOP_MEM2 tepat di tepi bawah lubang HyperTransport; potongan perangkat di RuntimeServicesData; dan region tambahan di akhir.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_sources.py`, di luar repo, dengan 181 mutan atas `npt_sources.c`. Prediksi ditulis sebelum run (`run23-sources-predictions.txt`). Di Clang 16.0.6 dan GCC 13.2.0, verdict setiap mutan identik, termasuk cara matinya: 172 mati (`run23-sources.txt`, `run23-sources-gcc.txt`).
+  - **Yang bertahan** tepat sembilan mutan yang diprediksi ekuivalen. Contohnya: pembanding flag audit saat penggabungan (hanya RAM yang berizin 7, dan hanya RAM yang memiliki flag itu), `>` menjadi `>=` di batas FEC00000h (zona selaras 8 MiB, sedangkan FEC00000h tidak), dan fallback zona yang tidak terjangkau. Alasan kesembilannya ada di berkas prediksi.
+  - **Cara mati.** 159 mutan mati oleh `REQUIRE`, 8 oleh crash (akses NULL) dan 5 oleh timeout (walk yang tidak maju). Empat prediksi cara mati meleset, tetapi mutannya tetap mati. U102 dan U138 diperkirakan berputar tanpa akhir, ternyata menolak lebih dulu. U114 diperkirakan gagal `REQUIRE`, ternyata berputar tanpa akhir. U170 diperkirakan gagal `REQUIRE`, ternyata crash (`run23-sources-analysis.txt`).
+  - **Celah test direproduksi.** Sepuluh mutan diprediksi hanya mati oleh `_borders`. Kesepuluhnya dijalankan pada salinan tanpa `_borders`, dengan kode yang sama, dan semuanya bertahan di Clang maupun GCC (`run23-sources-oldtests*.txt`). Dengan test baru, kesepuluhnya mati di kedua compiler.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 19.9 Risiko terbuka
+
+- **Pita teratas di bawah SME.** PPR 56214 Rev 3.05 §2.1.6.3 (Model 21h), seperti 56569 dan 55898, mereservasi FFFD_0000_0000h–FFFF_FFFF_FFFFh, yaitu pita ini bila E = 48. Pergeserannya ke bawah 2^E saat SME aktif hanya bersumber dari pihak kedua, commit Linux c8cc43c1eae2 (selftest KVM). Dengan E < 48, region PPR berada di atau di atas 2^A dan ditolak sebagai `BEYOND_SPACE`. Jadi kode selalu menolak seluruh region PPR.
+- **PPR 56214 kini tersedia** di amd.com (`56214-B0-PUB.zip`, Rev 3.05, 22 April 2021). Butir §16.8 yang bergantung padanya, yaitu layout C001_0058h, cakupan instance MSR, bit error-on-write dan peta bank FCH, belum diperiksa.
+- **Platform AM5.** Sampel AM5 publik ditolak `MMIO_UNCLASSIFIED` di deskriptor EfiMemoryMappedIO 10_8000_0000h di atas TOP_MEM2, sampai R8 ada. Lab memakai AM4. Sampel AM4 publik tidak ditolak dan tidak mendeskripsikan apa pun di atas TOP_MEM2.
+- **Log publik berbentuk e820.** Proyeksi itu membuang tipe OEM/OS dan menggabungkan Reserved dengan RuntimeServices, jadi `TYPE_REFUSED` di lab belum dapat dikesampingkan. Run koleksi (§16.6 butir 2) akan menjawabnya.
+- **Deskriptor nol halaman.** Linux memangkasnya sebagai FW_BUG dan memakai sisa peta, sedangkan LapisID menolak seluruh peta (`DESCRIPTOR_MALFORMED`). Lebih ketat, tetapi sesuai spesifikasi.
+- **LOW_MMIO hanya READ.** Windows menulis MMIO di bawah 4 GiB, misalnya IOAPIC dan BAR PCI 32-bit. Jadi boot lab pertama membutuhkan R9 dan R10 agar sisa zona dapat R\|W, serta R8 untuk BAR 64-bit.
+- **Test memakai dua LP**, seperti §13.9 dan §17.11.

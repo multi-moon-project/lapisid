@@ -18,6 +18,7 @@ CC=${CC:-clang}
     "$ROOT/src/vmm/svm/mtrr_map.c" \
     "$ROOT/src/vmm/svm/npt_regions.c" \
     "$ROOT/src/vmm/svm/memory_zones.c" \
+    "$ROOT/src/vmm/svm/npt_sources.c" \
     "$ROOT/src/vmm/svm/firmware_lp_match.c" \
     "$ROOT/src/vmm/ept_npt/memory_isolation.c" \
     "$ROOT/src/vmm/ept_npt/translation_builder.c" \

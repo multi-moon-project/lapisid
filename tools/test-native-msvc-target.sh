@@ -29,6 +29,7 @@ for src in \
     vmm/svm/mtrr_map.c \
     vmm/svm/npt_regions.c \
     vmm/svm/memory_zones.c \
+    vmm/svm/npt_sources.c \
     vmm/svm/firmware_lp_match.c \
     vmm/ept_npt/memory_isolation.c \
     vmm/ept_npt/translation_builder.c \

@@ -66,8 +66,10 @@
  * - The local APIC page is not in any region unless the INIT obligation of
  *   vmcb.h is met another way (docs/18 section 6).
  * - Every LapisID page, these tables and the region list included, lies in
- *   a ledger range (page_ownership.h); the protected ranges are absent from
- *   the memory map handed to Windows, or its first touch raises NPF.
+ *   a ledger range (page_ownership.h). The memory map Windows gets lists the
+ *   protected ranges only as ReservedMemoryType, which the OS does not use
+ *   (npt_sources.h, docs/18 section 19); under a type Windows may use, its
+ *   first touch would raise NPF.
  * - Pool tables are written and read through a WB mapping with the C-bit
  *   clear whose virtual address names the physical page given with it
  *   (VA = PA under the UEFI identity map). No device writes them by DMA.

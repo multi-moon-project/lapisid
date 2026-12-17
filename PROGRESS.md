@@ -1830,3 +1830,82 @@ Dokumentasi saja: `docs/16` §3, `docs/18` §18.1, §18.5, §18.6 dan §18.7 yan
 - Decoder runtime yang mengisi struct profil dari bundle v2 (`docs/18` §12.7), dan pembanding `firmware_sha256` di sisi UEFI. Sampai keduanya ada, gate SVM C belum pernah dijalankan dengan profil ini.
 - Kesamaan revisi microcode di registry dengan PATCH_LEVEL pada waktu UEFI belum terbukti di hardware (`docs/16` §3 langkah 2). Gate launch akan membandingkan keduanya.
 - Langkah berikutnya mengikuti `docs/18` §16.7: pengklasifikasi memory map UEFI dan pengikatan zona ke `check_launch`.
+
+## Langkah 4 (desain B) — pengklasifikasi memory map UEFI (2026-12-17)
+
+Potongan ini mengerjakan langkah 3 urutan host-side `docs/18` §16.7: memory map UEFI dipetakan menjadi range sumber NPT, dengan penolakan R13. Tidak ada yang menunggu pemilik. Keputusan desainnya didelegasikan pemilik dan dicatat dengan analisisnya di `docs/18` §19.3 (K1–K9). Rincian di `docs/18` §19.
+
+### Pemeriksaan sebelum perubahan
+
+- **Kode yang dibaca:** `npt_regions.{h,c}` (aturan range sumber dan potongan halaman APIC), `npt_space.{h,c}` (lebar A, range ledger yang tidak present), `memory_zones.{h,c}` (`lapisid_memory_zone_at`), `mtrr_map.h` (basis APIC), `page_ownership.h` (range ledger) dan fixture MTRR, zona serta NPT di `test_native.c`.
+- **Sumber:** UEFI 2.10 §7.2 (tipe memori dan penggunaannya setelah ExitBootServices), EDK2 `edk2-stable202611` (`CoreGetMemoryMap`, DescriptorSize), APM Vol. 2 rev. 3.46, PPR 56214 Rev 3.05 §2.1.6.2–§2.1.6.3, AMD IOMMU 48882 dan TCG PC Client PTP 1.05. Sumber Linux dipakai sebagai pembanding perilaku firmware nyata.
+
+### Yang diimplementasikan
+
+- **`src/vmm/svm/npt_sources.{h,c}` (baru).** `lapisid_npt_sources_build` dan `lapisid_npt_sources_check`, dengan 25 kode alasan. Urutan dan alasannya ada di `docs/18` §19.4.
+- **`src/vmm/svm/npt_space.h`.** Komentar: range terlindung hanya muncul di memory map sebagai ReservedMemoryType.
+- **`tools/test-native.sh`, `tools/test-native-msvc-target.sh`, `tools/compile-check.sh`.** `npt_sources.c` ditambahkan.
+- **`tests/unit/test_native.c`.** Fungsi `test_npt_sources` dan tujuh sub-test-nya.
+- **Dokumen.** `docs/18`: judul, status, §19 baru, serta amandemen R2, R7, R8, R11, R12, R13, §16.7 langkah 3 dan §16.8 (PPR 56214). `CHECKPOINT.md`: butir selesai dan butir berikutnya.
+
+### Review desain
+
+Review dijalankan dengan tiga sudut pandang: kesesuaian dengan `docs/18` §16.2, keamanan NPT, dan fakta eksternal. Setiap sudut pandang memiliki verifikator adversarial. Hasilnya 14 temuan: 13 terkonfirmasi dan 1 dibantah, yaitu bahwa record ledger belum dihitung sebagai input, padahal sudah. Dua pasang temuan membahas masalah yang sama, jadi ada 11 masalah berbeda, dan semuanya ditindaklanjuti.
+
+- **Kode:**
+  - potongan TPM CRB dan ruang register IOMMU dari R11 tidak ada. Pada board fTPM AMD, buffer CRB akan menjadi FIRMWARE_DATA yang dapat ditulis guest. Kini ada input potongan perangkat (K1) dan larangan potongan di ledger (K9);
+  - asumsi E1 bahwa ECAM dan halaman FCH berada di LOW_MMIO tidak diperiksa. Kini zona DRAM di bawah 4 GiB wajib berakhir di atau di bawah FEC00000h (K2), dan R9 kelak wajib menolak ECAM yang menyentuh zona DRAM;
+  - Reserved di lubang HyperTransport ditolak, padahal byte itu memang tidak present (K3);
+  - `RAM_CUT` juga menolak RuntimeServicesData, sehingga potongan SMBIOS atau CRB kelak akan menolak peta gaya EDK2 (K4).
+- **Teks:** pengikatan ke launch yang belum ada, peta GCD yang bukan input, memori yang belum diuji, komentar alasan dan indeks, kata-kata `npt_space.h` tentang range terlindung, pita teratas yang dikaitkan ke PPR padahal pergeseran SME bersumber dari pihak kedua, dan sumber potongan perangkat (TPM2 tidak memberi alamat buffer, dan tidak ada tabel yang memberi ukuran).
+
+### Bukti
+
+- **Test.** Jumlah `REQUIRE` naik dari 2854 ke 3194, dan fungsi test dari 57 ke 65. Test Python tetap 188. Kasus ada di `docs/18` §19.8.
+- **Celah sebelum mutasi.** Analisis mutan sebelum run menemukan sepuluh celah test, misalnya array kosong di dalam input, deskriptor kedua yang tumpang tindih dengan yang pertama, deskriptor yang melintasi 4 GiB atau TOP_MEM2 di lubang HyperTransport, dan batas terbesar di check. Semuanya ditutup dengan `test_npt_sources_borders` sebelum prediksi ditulis.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_sources.py`, di luar repo, dengan 181 mutan atas `npt_sources.c`. Prediksi ditulis sebelum run (`run23-sources-predictions.txt`). Di Clang 16.0.6 dan GCC 13.2.0, verdict setiap mutan identik: 172 mati (`run23-sources.txt`, `run23-sources-gcc.txt`).
+  - Kesembilan yang bertahan tepat mutan yang diprediksi ekuivalen: U005, U006, U007, U027, U046, U062, U088, U135 dan U147.
+  - 159 mati oleh `REQUIRE`, 8 oleh crash dan 5 oleh timeout. Empat prediksi cara mati meleset tanpa mengubah hasil: U102 dan U138 menolak sebelum berputar, U114 berputar tanpa akhir, dan U170 crash (`run23-sources-analysis.txt`).
+  - **Reproduksi celah.** Kesepuluh mutan celah dijalankan pada salinan tanpa `test_npt_sources_borders`, dengan kode yang sama. Semuanya bertahan di Clang dan GCC (`run23-sources-oldtests.txt`, `run23-sources-oldtests-gcc.txt`), dan semuanya mati dengan test baru.
+- **Stack.** Frame `lapisid_npt_sources_build` 800 byte (GCC) dan 792 byte (Clang), `lapisid_npt_sources_check` 832 dan 776 byte, diukur pada -O1. Gate msvc-target lulus.
+- **Privasi.** Semua nilai di test sintetis. Untuk potongan ini tidak ada evidence lab yang dibaca. Sampel memory map yang dipakai review berasal dari log publik, dan tidak ada nilainya yang masuk ke repo.
+
+### Risiko dan belum diimplementasikan
+
+- `check_launch` belum memanggil `lapisid_npt_sources_check`. Rencananya ada di `docs/18` §19.7, dan pengikatan itu adalah potongan berikutnya.
+- Platform layer belum ada: `GetMemoryMap`, pengurutan, alokasi ledger sebagai ReservedMemoryType, dan potongan perangkat dari TPM2, register CRB, _CRS dan IVHD.
+- Peta GCD bukan input, jadi aperture PCI 64-bit lolos langkah ini dan baru menghentikan guest saat runtime. HIGH_MMIO (R8), CONFIG (R9) dan PORT_ALIAS (R10) belum dibangun.
+- LOW_MMIO hanya READ sampai R9 dan R10 ada, jadi tulisan MMIO Windows di bawah 4 GiB menghentikan guest. Boot lab pertama membutuhkan R9, R10 dan R8.
+- PPR 56214 kini tersedia, tetapi butir §16.8 yang bergantung padanya belum diperiksa. `TYPE_REFUSED` di lab baru dapat dikesampingkan setelah run koleksi §16.6 butir 2.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Kedelapan file live lama yang berubah dicadangkan ke `lapisid-work/live_backup_35` beserta SHA-256-nya. Checksum itu diperiksa terhadap cadangan dan terhadap live sebelum penyalinan, dan hasilnya OK untuk 8 file.
+- Kesepuluh file potongan ini disalin: delapan berubah dan dua baru (`src/vmm/svm/npt_sources.{h,c}`). `diff -rq` (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |

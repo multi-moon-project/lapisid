@@ -14,6 +14,7 @@
 #include "../../src/vmm/svm/npt_space.h"
 #include "../../src/vmm/svm/npt_regions.h"
 #include "../../src/vmm/svm/memory_zones.h"
+#include "../../src/vmm/svm/npt_sources.h"
 #include "../../src/vmm/svm/permission_maps.h"
 #include "../../src/vmm/vmexit/dispatch_policy.h"
 #include "../../src/vmm/vmexit/latency_policy.h"
@@ -12160,6 +12161,2139 @@ static int test_uefi_exit_status(void)
     return 0;
 }
 
+/* UEFI memory map classification (docs/18 section 19). The memory map is
+ * synthetic, in the shape AMD desktop firmware reports, on the MTRR
+ * fixture's zones (DRAM below 3.25 GBytes and from 4 to 17 GBytes, local
+ * APIC at FEE00000h), with the NPT ledger's range A at 128 MBytes and its
+ * range B at 8 GBytes, each inside a ReservedMemoryType descriptor, and no
+ * device cut unless a test adds some. */
+#define SOURCES_TEST_DESCRIPTORS 24u
+#define SOURCES_TEST_RANGES 12u
+#define SOURCES_TEST_REGIONS 17u
+#define SOURCES_MAP_CAPACITY (LAPISID_NPT_SOURCES_MAX_DESCRIPTORS + 1u)
+#define SOURCES_OUT_CAPACITY (LAPISID_NPT_MAX_REGIONS + 8u)
+#define SOURCES_LEDGER_A UINT64_C(0x08000000)
+#define SOURCES_LEDGER_A_SIZE UINT64_C(0x00100000)
+#define SOURCES_LEDGER_B UINT64_C(0x200000000)
+#define SOURCES_LEDGER_B_SIZE UINT64_C(0x10000)
+#define SOURCES_TOP_48 (UINT64_C(0x1000000000000) - UINT64_C(0x300000000))
+#define SOURCES_TOP_43 (UINT64_C(0x80000000000) - UINT64_C(0x300000000))
+#define SRC_RES LAPISID_EFI_RESERVED_MEMORY_TYPE
+#define SRC_CONV LAPISID_EFI_CONVENTIONAL_MEMORY
+#define SRC_NVS LAPISID_EFI_ACPI_MEMORY_NVS
+#define SRC_UNUSABLE LAPISID_EFI_UNUSABLE_MEMORY
+#define SRC_MMIO LAPISID_EFI_MEMORY_MAPPED_IO
+#define SRC_D(start, end, type) \
+    {UINT64_C(start), (UINT64_C(end) - UINT64_C(start)) / UINT64_C(0x1000), \
+     type, 0}
+
+static const lapisid_memory_descriptor sources_map_fixture[SOURCES_TEST_DESCRIPTORS] = {
+    SRC_D(0x000000000, 0x00009f000, SRC_CONV),
+    SRC_D(0x00009f000, 0x0000a0000, SRC_RES),          /* EBDA */
+    SRC_D(0x0000e0000, 0x000100000, SRC_RES),          /* BIOS */
+    SRC_D(0x000100000, 0x008000000, SRC_CONV),
+    SRC_D(0x008000000, 0x008100000, SRC_RES),          /* ledger range A */
+    SRC_D(0x008100000, 0x009000000, LAPISID_EFI_BOOT_SERVICES_DATA),
+    SRC_D(0x009000000, 0x009100000, LAPISID_EFI_LOADER_CODE),
+    SRC_D(0x009100000, 0x0b0000000, SRC_CONV),
+    SRC_D(0x0b0000000, 0x0b0100000, LAPISID_EFI_RUNTIME_SERVICES_CODE),
+    SRC_D(0x0b0100000, 0x0b0200000, LAPISID_EFI_RUNTIME_SERVICES_DATA),
+    SRC_D(0x0b0200000, 0x0b0300000, LAPISID_EFI_ACPI_RECLAIM_MEMORY),
+    SRC_D(0x0b0300000, 0x0b0400000, SRC_NVS),
+    SRC_D(0x0b0400000, 0x0b0500000, SRC_UNUSABLE),
+    SRC_D(0x0b0500000, 0x0c8000000, SRC_CONV),
+    SRC_D(0x0c8000000, 0x0d0000000, SRC_RES),          /* below TOP_MEM */
+    SRC_D(0x0e0000000, 0x0f0000000, SRC_RES),          /* ECAM */
+    SRC_D(0x0fec00000, 0x0fec01000, SRC_MMIO),         /* I/O APIC */
+    SRC_D(0x0fed40000, 0x0fed45000, SRC_RES),          /* TPM TIS */
+    SRC_D(0x0fed80000, 0x0fed81000, SRC_RES),          /* FCH ACPI MMIO */
+    SRC_D(0x0fee00000, 0x0fee01000, SRC_MMIO),         /* local APIC */
+    SRC_D(0x0ff000000, 0x100000000, SRC_MMIO),         /* flash */
+    SRC_D(0x100000000, 0x200000000, SRC_CONV),
+    SRC_D(0x200000000, 0x200010000, SRC_RES),          /* ledger range B */
+    SRC_D(0x200010000, 0x440000000, SRC_CONV)
+};
+
+/* RAM R|W|X (audited), firmware data and legacy R|W, low MMIO READ only;
+ * the ledger ranges, the UnusableMemory descriptor, the TIS pages and the
+ * interrupt range (with the local APIC page) cut out; nothing from 17
+ * GBytes up. */
+static const lapisid_npt_source_range sources_expected[SOURCES_TEST_RANGES] = {
+    {UINT64_C(0x000000000), UINT64_C(0x00009f000), 7, 1, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x00009f000), UINT64_C(0x000061000), 3, 0, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x000100000), UINT64_C(0x007f00000), 7, 1, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x008100000), UINT64_C(0x0a8200000), 7, 1, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x0b0300000), UINT64_C(0x000100000), 3, 0, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x0b0500000), UINT64_C(0x017b00000), 7, 1, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x0c8000000), UINT64_C(0x008000000), 3, 0, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x0d0000000), UINT64_C(0x02ed40000), 1, 0, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x0fed45000), UINT64_C(0x0000bb000), 1, 0, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x0fef00000), UINT64_C(0x001100000), 1, 0, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x100000000), UINT64_C(0x100000000), 7, 1, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x200010000), UINT64_C(0x23fff0000), 7, 1, {0, 0, 0, 0, 0, 0}}
+};
+
+/* lapisid_npt_regions_build's output for them with the example host PAT:
+ * the legacy range cut at its five fixed-range MTRR runs, the low MMIO
+ * range at D8000000h (WC with PAT index 1, then UC). */
+static const lapisid_npt_region sources_expected_regions[SOURCES_TEST_REGIONS] = {
+    {UINT64_C(0x000000000), UINT64_C(0x00009f000), 7, 0, 1, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x00009f000), UINT64_C(0x000001000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0000a0000), UINT64_C(0x000020000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0000c0000), UINT64_C(0x00000c000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0000cc000), UINT64_C(0x000024000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0000f0000), UINT64_C(0x000010000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000100000), UINT64_C(0x007f00000), 7, 0, 1, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x008100000), UINT64_C(0x0a8200000), 7, 0, 1, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0b0300000), UINT64_C(0x000100000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0b0500000), UINT64_C(0x017b00000), 7, 0, 1, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0c8000000), UINT64_C(0x008000000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0d0000000), UINT64_C(0x008000000), 1, 1, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0d8000000), UINT64_C(0x026d40000), 1, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0fed45000), UINT64_C(0x0000bb000), 1, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0fef00000), UINT64_C(0x001100000), 1, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x100000000), UINT64_C(0x100000000), 7, 0, 1, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x200010000), UINT64_C(0x23fff0000), 7, 0, 1, {0, 0, 0, 0, 0}}
+};
+
+static lapisid_svm_capability sources_capability;
+static lapisid_memory_zones sources_zones;
+static lapisid_mtrr_map sources_mtrr;
+static lapisid_mtrr_map sources_apic_mtrr;
+static lapisid_page_ledger sources_ledger;
+static lapisid_page_record sources_records[NPT_TEST_RECORDS];
+static lapisid_page_ledger sources_other_ledger;
+static lapisid_page_record sources_other_records[NPT_TEST_RECORDS];
+static lapisid_memory_descriptor sources_map[SOURCES_MAP_CAPACITY];
+static uint32_t sources_map_count;
+static lapisid_npt_device_cut sources_cuts[LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS + 1u];
+static uint32_t sources_cut_count;
+static lapisid_npt_source_range sources_out[SOURCES_OUT_CAPACITY];
+static lapisid_npt_region sources_regions[SOURCES_OUT_CAPACITY];
+static uint32_t sources_region_count;
+
+/* One storage, so that an output or the report can be placed over an
+ * input or right after it. */
+static union {
+    lapisid_memory_descriptor descriptors[4];
+    lapisid_npt_device_cut cuts[4];
+    lapisid_npt_source_range sources[4];
+    lapisid_npt_region regions[4];
+    lapisid_npt_sources_report report;
+    uint32_t words[8];
+} sources_alias;
+
+/* Device cut i becomes size bytes at base. */
+static void sources_cut(uint32_t i, uint64_t base, uint64_t size)
+{
+    sources_cuts[i].base = base;
+    sources_cuts[i].size = size;
+}
+
+static void sources_reset_map(void)
+{
+    memset(sources_map, 0, sizeof(sources_map));
+    memcpy(sources_map, sources_map_fixture, sizeof(sources_map_fixture));
+    sources_map_count = SOURCES_TEST_DESCRIPTORS;
+}
+
+static void sources_reset_regions(void)
+{
+    memset(sources_regions, 0, sizeof(sources_regions));
+    memcpy(sources_regions, sources_expected_regions,
+           sizeof(sources_expected_regions));
+    sources_region_count = SOURCES_TEST_REGIONS;
+}
+
+/* Descriptor i of the working map becomes [start, end) of type. */
+static void sources_set(uint32_t i, uint64_t start, uint64_t end, uint32_t type)
+{
+    sources_map[i].physical_start = start;
+    sources_map[i].page_count = (end - start) / UINT64_C(0x1000);
+    sources_map[i].type = type;
+    sources_map[i].reserved = 0;
+}
+
+/* Inserts [start, end) of type before descriptor i. */
+static void sources_insert(uint32_t i, uint64_t start, uint64_t end,
+                           uint32_t type)
+{
+    memmove(&sources_map[i + 1u], &sources_map[i],
+            sizeof(sources_map[0]) * (sources_map_count - i));
+    ++sources_map_count;
+    sources_set(i, start, end, type);
+}
+
+/* Fewer descriptors: the working map holds only the first count. */
+static void sources_use(uint32_t count)
+{
+    memset(&sources_map[count], 0,
+           sizeof(sources_map[0]) * (SOURCES_MAP_CAPACITY - count));
+    sources_map_count = count;
+}
+
+/* The ledger with range A at 128 MBytes and range B of b_size bytes at
+ * b_base, at width bits, for two LPs, with the SVM claims of the NPT
+ * fixture for an SVM ledger. */
+static int sources_ledger_at(lapisid_page_ledger *ledger,
+                             lapisid_page_record *records,
+                             lapisid_backend backend, uint32_t bits,
+                             uint64_t b_base, uint64_t b_size)
+{
+    REQUIRE(npt_ledger_setup_ranges(ledger, records, backend, bits, 0, b_base,
+            b_size) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_page_ledger_audit(ledger) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+/* The fixture: the MTRR fixture's capability and map, its zones, the ledger
+ * and the memory map; and the map with the local APIC page at C0000000h,
+ * made UC by a 4-KByte variable range. */
+static int sources_setup(void)
+{
+    REQUIRE(mtrr_fixture(MTRR_TEST_SYSCFG, &sources_capability) == 0);
+    mtrr_pair4(UINT64_C(0xc0000000), UINT64_C(0x0000fffffffff800));
+    mtrr_captures[0].apic_base = UINT64_C(0xc0000900);
+    mtrr_captures[1].apic_base = UINT64_C(0xc0000800);
+    REQUIRE(mtrr_build_is(&sources_capability, mtrr_runs_apic_range,
+            MTRR_PAIRS(mtrr_runs_apic_range), UINT64_C(0xc0000000), 0) == 0);
+    memcpy(&sources_apic_mtrr, &mtrr_test_map, sizeof(sources_apic_mtrr));
+    mtrr_reset();
+    REQUIRE(mtrr_build_is(&sources_capability, mtrr_runs_fixture,
+            MTRR_TEST_RUNS, MTRR_TEST_APIC, 0) == 0);
+    memcpy(&sources_mtrr, &mtrr_test_map, sizeof(sources_mtrr));
+    zones_set(&sources_zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 48);
+    REQUIRE(sources_ledger_at(&sources_ledger, sources_records,
+            LAPISID_BACKEND_SVM, 48, SOURCES_LEDGER_B,
+            SOURCES_LEDGER_B_SIZE) == 0);
+    sources_reset_map();
+    sources_reset_regions();
+    memset(sources_cuts, 0, sizeof(sources_cuts));
+    sources_cut_count = 0;
+    return 0;
+}
+
+static int sources_bytes_are(const void *data, size_t size, unsigned char value)
+{
+    const unsigned char *bytes = (const unsigned char *)data;
+    size_t i;
+    for (i = 0; i < size; ++i) {
+        if (bytes[i] != value)
+            return 0;
+    }
+    return 1;
+}
+
+/* Build succeeds with the OK report and writes exactly expected_count
+ * ranges (equal to expected unless it is NULL) and nothing after them, with
+ * capacity entries offered; and again without a report. */
+static int sources_build_is_at(const lapisid_svm_capability *capability,
+    const lapisid_memory_zones *zones, const lapisid_mtrr_map *map,
+    const lapisid_page_ledger *ledger, uint32_t capacity,
+    const lapisid_npt_source_range *expected, uint32_t expected_count)
+{
+    lapisid_npt_sources_report report;
+    uint32_t count = UINT32_C(0x5a5a);
+    memset(sources_out, 0xa5, sizeof(sources_out));
+    report.reason = (lapisid_npt_sources_reason)99;
+    report.index = 0;
+    REQUIRE(lapisid_npt_sources_build(capability, zones, map, ledger,
+            sources_map, sources_map_count, sources_cuts, sources_cut_count,
+            sources_out, capacity, &count,
+            &report) == LAPISID_STATUS_OK);
+    REQUIRE(report.reason == LAPISID_NPT_SOURCES_OK &&
+            report.index == LAPISID_NPT_SOURCES_INDEX_NONE);
+    REQUIRE(count == expected_count);
+    REQUIRE(expected == (const lapisid_npt_source_range *)0 ||
+            memcmp(sources_out, expected, sizeof(*expected) * count) == 0);
+    REQUIRE(sources_bytes_are(&sources_out[count],
+            sizeof(sources_out) - sizeof(sources_out[0]) * count, 0xa5));
+    count = UINT32_C(0x5a5a);
+    REQUIRE(lapisid_npt_sources_build(capability, zones, map, ledger,
+            sources_map, sources_map_count, sources_cuts, sources_cut_count,
+            sources_out, capacity, &count,
+            (lapisid_npt_sources_report *)0) == LAPISID_STATUS_OK);
+    REQUIRE(count == expected_count);
+    return 0;
+}
+
+static int sources_build_is(const lapisid_npt_source_range *expected,
+                            uint32_t expected_count)
+{
+    return sources_build_is_at(&sources_capability, &sources_zones,
+        &sources_mtrr, &sources_ledger, LAPISID_NPT_MAX_REGIONS, expected,
+        expected_count);
+}
+
+/* Build fails with status, reason and index, with and without a report,
+ * and writes neither the sources nor the count. */
+static int sources_build_fails_at(const lapisid_svm_capability *capability,
+    const lapisid_memory_zones *zones, const lapisid_mtrr_map *map,
+    const lapisid_page_ledger *ledger, uint32_t capacity,
+    lapisid_status status, lapisid_npt_sources_reason reason, uint32_t index)
+{
+    lapisid_npt_sources_report report;
+    uint32_t count = UINT32_C(0x5a5a);
+    memset(sources_out, 0x5a, sizeof(sources_out));
+    report.reason = (lapisid_npt_sources_reason)99;
+    report.index = UINT32_C(0x1234);
+    REQUIRE(lapisid_npt_sources_build(capability, zones, map, ledger,
+            sources_map, sources_map_count, sources_cuts, sources_cut_count,
+            sources_out, capacity, &count,
+            &report) == status);
+    REQUIRE(report.reason == reason && report.index == index);
+    REQUIRE(count == UINT32_C(0x5a5a));
+    REQUIRE(sources_bytes_are(sources_out, sizeof(sources_out), 0x5a));
+    REQUIRE(lapisid_npt_sources_build(capability, zones, map, ledger,
+            sources_map, sources_map_count, sources_cuts, sources_cut_count,
+            sources_out, capacity, &count,
+            (lapisid_npt_sources_report *)0) == status);
+    REQUIRE(count == UINT32_C(0x5a5a));
+    REQUIRE(sources_bytes_are(sources_out, sizeof(sources_out), 0x5a));
+    return 0;
+}
+
+/* Check returns status, reason and index, with and without a report. */
+static int sources_check_is_at(const lapisid_svm_capability *capability,
+    const lapisid_memory_zones *zones, const lapisid_mtrr_map *map,
+    const lapisid_page_ledger *ledger, const lapisid_npt_region *regions,
+    uint32_t region_count, lapisid_status status,
+    lapisid_npt_sources_reason reason, uint32_t index)
+{
+    lapisid_npt_sources_report report;
+    report.reason = (lapisid_npt_sources_reason)99;
+    report.index = UINT32_C(0x1234);
+    REQUIRE(lapisid_npt_sources_check(capability, zones, map, ledger,
+            sources_map, sources_map_count, sources_cuts, sources_cut_count,
+            regions, region_count, &report) == status);
+    REQUIRE(report.reason == reason && report.index == index);
+    REQUIRE(lapisid_npt_sources_check(capability, zones, map, ledger,
+            sources_map, sources_map_count, sources_cuts, sources_cut_count,
+            regions, region_count, (lapisid_npt_sources_report *)0) ==
+            status);
+    return 0;
+}
+
+static int sources_check_is(lapisid_status status,
+                            lapisid_npt_sources_reason reason, uint32_t index)
+{
+    return sources_check_is_at(&sources_capability, &sources_zones,
+        &sources_mtrr, &sources_ledger, sources_regions, sources_region_count,
+        status, reason, index);
+}
+
+/* Build and check both refuse the working map with the fixture's other
+ * inputs; check gets the fixture's regions. */
+static int sources_both_refuse(lapisid_status status,
+                               lapisid_npt_sources_reason reason,
+                               uint32_t index)
+{
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, LAPISID_NPT_MAX_REGIONS, status,
+            reason, index) == 0);
+    sources_reset_regions();
+    REQUIRE(sources_check_is(status, reason, index) == 0);
+    return 0;
+}
+
+/* The fixture's map with one change is refused as AUDIT_REQUIRED. */
+#define SOURCES_AUDIT(change, reason, index) do { \
+    sources_reset_map(); \
+    change; \
+    REQUIRE(sources_both_refuse(LAPISID_STATUS_AUDIT_REQUIRED, reason, \
+            index) == 0); \
+} while (0)
+
+/* The fixture's map with one change is malformed (INVALID_ARGUMENT). */
+#define SOURCES_INVALID(change, reason, index) do { \
+    sources_reset_map(); \
+    change; \
+    REQUIRE(sources_both_refuse(LAPISID_STATUS_INVALID_ARGUMENT, reason, \
+            index) == 0); \
+} while (0)
+
+/* The fixture's map with one change still builds, to count ranges. */
+#define SOURCES_ACCEPTS(change, count) do { \
+    sources_reset_map(); \
+    change; \
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0, count) == 0); \
+} while (0)
+
+static int sources_range_is(uint32_t i, uint64_t base, uint64_t size,
+                            uint8_t permissions, uint8_t audited)
+{
+    REQUIRE(sources_out[i].base == base && sources_out[i].size == size &&
+            sources_out[i].permissions == permissions &&
+            sources_out[i].writable_executable_audited == audited &&
+            sources_bytes_are(sources_out[i].reserved,
+                              sizeof(sources_out[i].reserved), 0));
+    return 0;
+}
+
+static int test_npt_sources_build(void)
+{
+    static lapisid_svm_capability capability_before;
+    static lapisid_memory_zones zones_before;
+    static lapisid_mtrr_map map_before;
+    static lapisid_page_ledger ledger_before;
+    static lapisid_page_record records_before[NPT_TEST_RECORDS];
+    static lapisid_memory_descriptor map_copy[SOURCES_TEST_DESCRIPTORS + 1u];
+    static lapisid_npt_source_range expected[SOURCES_TEST_RANGES];
+    static const uint32_t ram_types[] = {
+        LAPISID_EFI_LOADER_CODE, LAPISID_EFI_LOADER_DATA,
+        LAPISID_EFI_BOOT_SERVICES_CODE, LAPISID_EFI_BOOT_SERVICES_DATA,
+        LAPISID_EFI_RUNTIME_SERVICES_CODE, LAPISID_EFI_RUNTIME_SERVICES_DATA,
+        LAPISID_EFI_CONVENTIONAL_MEMORY, LAPISID_EFI_ACPI_RECLAIM_MEMORY
+    };
+    lapisid_protected_range ranges[LAPISID_MAX_PROTECTED_RANGES];
+    uint32_t count = 0;
+    uint32_t i;
+    REQUIRE(sizeof(lapisid_memory_descriptor) == 24 &&
+            sizeof(lapisid_npt_sources_report) == 8);
+    REQUIRE(LAPISID_EFI_UNACCEPTED_MEMORY_TYPE == 15u &&
+            LAPISID_EFI_MEMORY_MAPPED_IO == 11u &&
+            LAPISID_EFI_ACPI_MEMORY_NVS == 10u &&
+            LAPISID_EFI_UNUSABLE_MEMORY == 8u &&
+            LAPISID_EFI_RESERVED_MEMORY_TYPE == 0u);
+    REQUIRE(sources_setup() == 0);
+
+    /* The fixture, inputs unchanged. */
+    memcpy(&capability_before, &sources_capability, sizeof(capability_before));
+    memcpy(&zones_before, &sources_zones, sizeof(zones_before));
+    memcpy(&map_before, &sources_mtrr, sizeof(map_before));
+    memcpy(&ledger_before, &sources_ledger, sizeof(ledger_before));
+    memcpy(records_before, sources_records, sizeof(records_before));
+    memcpy(map_copy, sources_map, sizeof(map_copy));
+    REQUIRE(sources_build_is(sources_expected, SOURCES_TEST_RANGES) == 0);
+    REQUIRE(memcmp(&capability_before, &sources_capability,
+                   sizeof(capability_before)) == 0);
+    REQUIRE(memcmp(&zones_before, &sources_zones, sizeof(zones_before)) == 0);
+    REQUIRE(memcmp(&map_before, &sources_mtrr, sizeof(map_before)) == 0);
+    REQUIRE(memcmp(&ledger_before, &sources_ledger, sizeof(ledger_before)) == 0);
+    REQUIRE(memcmp(records_before, sources_records, sizeof(records_before)) == 0);
+    REQUIRE(memcmp(map_copy, sources_map, sizeof(map_copy)) == 0);
+
+    /* lapisid_npt_regions_build takes them and makes the regions. */
+    memset(sources_regions, 0x5a, sizeof(sources_regions));
+    REQUIRE(lapisid_npt_regions_build(&sources_capability, &sources_mtrr,
+            LAPISID_NPT_HOST_PAT_EXAMPLE, sources_out, SOURCES_TEST_RANGES,
+            sources_regions, SOURCES_OUT_CAPACITY, &count) == LAPISID_STATUS_OK);
+    REQUIRE(count == SOURCES_TEST_REGIONS &&
+            memcmp(sources_regions, sources_expected_regions,
+                   sizeof(sources_expected_regions)) == 0);
+
+    /* Capacity: exactly the count, one less, none. */
+    REQUIRE(sources_build_is_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, SOURCES_TEST_RANGES,
+            sources_expected, SOURCES_TEST_RANGES) == 0);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, SOURCES_TEST_RANGES - 1u,
+            LAPISID_STATUS_UNSUPPORTED, LAPISID_NPT_SOURCES_TOO_MANY_RANGES,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, 0, LAPISID_STATUS_UNSUPPORTED,
+            LAPISID_NPT_SOURCES_TOO_MANY_RANGES,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+
+    /* Every RAM type is RAM; ReservedMemoryType in the DRAM zone is
+     * firmware data like ACPIMemoryNVS; MemoryMappedIO below 1 MByte is
+     * legacy like ReservedMemoryType there. */
+    for (i = 0; i < sizeof(ram_types) / sizeof(ram_types[0]); ++i) {
+        sources_reset_map();
+        sources_map[7].type = ram_types[i];
+        sources_map[13].type = ram_types[i];
+        sources_map[21].type = ram_types[i];
+        REQUIRE(sources_build_is(sources_expected, SOURCES_TEST_RANGES) == 0);
+    }
+    sources_reset_map();
+    sources_map[11].type = SRC_RES;
+    sources_map[14].type = SRC_NVS;
+    REQUIRE(sources_build_is(sources_expected, SOURCES_TEST_RANGES) == 0);
+    sources_reset_map();
+    sources_map[1].type = SRC_MMIO;
+    sources_map[2].type = SRC_MMIO;
+    REQUIRE(sources_build_is(sources_expected, SOURCES_TEST_RANGES) == 0);
+    /* MemoryMappedIO and ReservedMemoryType in the MMIO zone below 4
+     * GBytes, and undescribed bytes there, are all low MMIO. */
+    sources_reset_map();
+    sources_map[15].type = SRC_MMIO;
+    sources_map[16].type = SRC_RES;
+    sources_map[18].type = SRC_MMIO;
+    sources_map[20].type = SRC_RES;
+    REQUIRE(sources_build_is(sources_expected, SOURCES_TEST_RANGES) == 0);
+    sources_reset_map();
+    memmove(&sources_map[15], &sources_map[21], sizeof(sources_map[0]) * 3u);
+    sources_use(18);
+    REQUIRE(sources_build_is(sources_expected, SOURCES_TEST_RANGES) == 0);
+
+    /* UnusableMemory is cut out wherever it lies: below 1 MByte, in the
+     * MMIO zone below and above 4 GBytes, and in the DRAM zone above 4
+     * GBytes. */
+    memcpy(expected, sources_expected, sizeof(expected));
+    expected[1].base = UINT64_C(0xa0000);
+    expected[1].size = UINT64_C(0x60000);
+    SOURCES_ACCEPTS(sources_map[1].type = SRC_UNUSABLE, SOURCES_TEST_RANGES);
+    REQUIRE(memcmp(sources_out, expected, sizeof(expected)) == 0);
+    SOURCES_ACCEPTS(sources_set(15, UINT64_C(0xe0000000),
+            UINT64_C(0xf0000000), SRC_UNUSABLE), SOURCES_TEST_RANGES + 1u);
+    REQUIRE(memcmp(sources_out, sources_expected,
+                   sizeof(sources_expected[0]) * 7u) == 0);
+    REQUIRE(sources_range_is(7, UINT64_C(0xd0000000), UINT64_C(0x10000000),
+            1, 0) == 0);
+    REQUIRE(sources_range_is(8, UINT64_C(0xf0000000), UINT64_C(0x0ed40000),
+            1, 0) == 0);
+    REQUIRE(memcmp(&sources_out[9], &sources_expected[8],
+                   sizeof(sources_expected[0]) * 4u) == 0);
+    SOURCES_ACCEPTS((sources_set(SOURCES_TEST_DESCRIPTORS,
+            UINT64_C(0x440000000), UINT64_C(0x440001000), SRC_UNUSABLE),
+            sources_map_count = SOURCES_TEST_DESCRIPTORS + 1u),
+            SOURCES_TEST_RANGES);
+    REQUIRE(memcmp(sources_out, sources_expected, sizeof(sources_expected)) == 0);
+    sources_reset_map();
+    sources_set(21, UINT64_C(0x100000000), UINT64_C(0x1ffff0000), SRC_CONV);
+    sources_insert(22, UINT64_C(0x1ffff0000), UINT64_C(0x200000000),
+                   SRC_UNUSABLE);
+    memcpy(expected, sources_expected, sizeof(expected));
+    expected[10].size = UINT64_C(0xffff0000);
+    REQUIRE(sources_build_is(expected, SOURCES_TEST_RANGES) == 0);
+
+    /* Undescribed bytes of the DRAM zone from 1 MByte up are not present;
+     * a gap below the first descriptor is legacy. */
+    sources_reset_map();
+    sources_set(13, UINT64_C(0xb0500000), UINT64_C(0xc7fff000), SRC_CONV);
+    memcpy(expected, sources_expected, sizeof(expected));
+    expected[5].size = UINT64_C(0x17aff000);
+    REQUIRE(sources_build_is(expected, SOURCES_TEST_RANGES) == 0);
+    sources_reset_map();
+    sources_set(0, UINT64_C(0x1000), UINT64_C(0x9f000), SRC_CONV);
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES + 1u) == 0);
+    REQUIRE(sources_range_is(0, 0, UINT64_C(0x1000), 3, 0) == 0);
+    REQUIRE(sources_range_is(1, UINT64_C(0x1000), UINT64_C(0x9e000), 7, 1) == 0);
+    REQUIRE(memcmp(&sources_out[2], &sources_expected[1],
+                   sizeof(sources_expected[0]) * 11u) == 0);
+    /* An undescribed gap across 1 MByte: legacy below, not present above. */
+    sources_reset_map();
+    sources_set(2, UINT64_C(0xe0000), UINT64_C(0xf0000), SRC_RES);
+    sources_set(3, UINT64_C(0x101000), UINT64_C(0x8000000), SRC_CONV);
+    memcpy(expected, sources_expected, sizeof(expected));
+    expected[2].base = UINT64_C(0x101000);
+    expected[2].size = UINT64_C(0x7eff000);
+    REQUIRE(sources_build_is(expected, SOURCES_TEST_RANGES) == 0);
+
+    /* A descriptor across a zone boundary is classified on both sides:
+     * ReservedMemoryType across TOP_MEM is firmware data, then low MMIO. */
+    sources_reset_map();
+    sources_set(14, UINT64_C(0xc8000000), UINT64_C(0xd8000000), SRC_RES);
+    REQUIRE(sources_build_is(sources_expected, SOURCES_TEST_RANGES) == 0);
+
+    /* Ledger range B covered by two adjacent ReservedMemoryType
+     * descriptors. */
+    sources_reset_map();
+    sources_set(22, UINT64_C(0x200000000), UINT64_C(0x200008000), SRC_RES);
+    sources_insert(23, UINT64_C(0x200008000), UINT64_C(0x200010000), SRC_RES);
+    REQUIRE(sources_build_is(sources_expected, SOURCES_TEST_RANGES) == 0);
+
+    /* The local APIC page wherever the map has it: at C0000000h inside a
+     * ReservedMemoryType descriptor, it is cut out there, and FEE00000h is
+     * still cut as the interrupt range. */
+    sources_reset_map();
+    sources_set(13, UINT64_C(0xb0500000), UINT64_C(0xc0000000), SRC_CONV);
+    sources_insert(14, UINT64_C(0xc0000000), UINT64_C(0xc8000000), SRC_RES);
+    REQUIRE(sources_build_is_at(&sources_capability, &sources_zones,
+            &sources_apic_mtrr, &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            (const lapisid_npt_source_range *)0, SOURCES_TEST_RANGES) == 0);
+    REQUIRE(memcmp(sources_out, sources_expected,
+                   sizeof(sources_expected[0]) * 5u) == 0);
+    REQUIRE(sources_range_is(5, UINT64_C(0xb0500000), UINT64_C(0x0fb00000),
+            7, 1) == 0);
+    REQUIRE(sources_range_is(6, UINT64_C(0xc0001000), UINT64_C(0x0ffff000),
+            3, 0) == 0);
+    REQUIRE(memcmp(&sources_out[7], &sources_expected[7],
+                   sizeof(sources_expected[0]) * 5u) == 0);
+
+    /* No DRAM above 4 GBytes: the MMIO zone runs from TOP_MEM to the top,
+     * and only its part below 4 GBytes is low MMIO, whether a
+     * ReservedMemoryType descriptor ends at 4 GBytes or no descriptor
+     * reaches it. ReservedMemoryType or MemoryMappedIO may not cross it. */
+    zones_set(&sources_zones, ZONES_TEST_TOP_MEM, ZONES_4G, 48);
+    REQUIRE(sources_ledger_at(&sources_other_ledger, sources_other_records,
+            LAPISID_BACKEND_SVM, 48, UINT64_C(0x10000000),
+            SOURCES_LEDGER_B_SIZE) == 0);
+    sources_reset_map();
+    sources_set(7, UINT64_C(0x09100000), UINT64_C(0x10000000), SRC_CONV);
+    sources_insert(8, UINT64_C(0x10000000), UINT64_C(0x10010000), SRC_RES);
+    sources_insert(9, UINT64_C(0x10010000), UINT64_C(0xb0000000), SRC_CONV);
+    sources_set(20, UINT64_C(0xff000000), UINT64_C(0xfffff000), SRC_MMIO);
+    sources_set(21, UINT64_C(0xfffff000), UINT64_C(0x100000000), SRC_RES);
+    sources_use(22);
+    REQUIRE(sources_build_is_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            (const lapisid_npt_source_range *)0, 11) == 0);
+    REQUIRE(memcmp(sources_out, sources_expected,
+                   sizeof(sources_expected[0]) * 3u) == 0);
+    REQUIRE(sources_range_is(3, UINT64_C(0x08100000), UINT64_C(0x07f00000),
+            7, 1) == 0);
+    REQUIRE(sources_range_is(4, UINT64_C(0x10010000), UINT64_C(0xa02f0000),
+            7, 1) == 0);
+    REQUIRE(memcmp(&sources_out[5], &sources_expected[4],
+                   sizeof(sources_expected[0]) * 6u) == 0);
+    memcpy(expected, sources_out, sizeof(sources_out[0]) * 11u);
+    sources_use(21);
+    REQUIRE(sources_build_is_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            expected, 11) == 0);
+    for (i = 0; i < 2u; ++i) {
+        sources_set(21, UINT64_C(0xfffff000), UINT64_C(0x100001000),
+                    i == 0 ? SRC_RES : SRC_MMIO);
+        sources_map_count = 22;
+        REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+                &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+                LAPISID_STATUS_AUDIT_REQUIRED,
+                LAPISID_NPT_SOURCES_MMIO_UNCLASSIFIED, 21) == 0);
+    }
+    zones_set(&sources_zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 48);
+
+    /* A ledger of LAPISID_MAX_PROTECTED_RANGES one-page ranges, every 64
+     * KBytes in the ReservedMemoryType descriptor of range A: all of them
+     * and the three fixed ranges are cut, the rest of that descriptor and
+     * the one at 8 GBytes are firmware data. */
+    for (i = 0; i < LAPISID_MAX_PROTECTED_RANGES; ++i) {
+        ranges[i].base = SOURCES_LEDGER_A + UINT64_C(0x10000) * i;
+        ranges[i].size = UINT64_C(0x1000);
+    }
+    memset(&sources_other_ledger, 0, sizeof(sources_other_ledger));
+    REQUIRE(lapisid_page_ledger_initialize(ranges,
+            LAPISID_MAX_PROTECTED_RANGES, LAPISID_BACKEND_SVM, 48, 2,
+            sources_other_records, NPT_TEST_RECORDS,
+            &sources_other_ledger) == LAPISID_STATUS_OK);
+    sources_reset_map();
+    REQUIRE(sources_build_is_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            (const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES + LAPISID_MAX_PROTECTED_RANGES + 1u) == 0);
+    REQUIRE(memcmp(sources_out, sources_expected,
+                   sizeof(sources_expected[0]) * 3u) == 0);
+    for (i = 0; i < LAPISID_MAX_PROTECTED_RANGES; ++i)
+        REQUIRE(sources_range_is(3u + i,
+                SOURCES_LEDGER_A + UINT64_C(0x10000) * i + UINT64_C(0x1000),
+                UINT64_C(0xf000), 3, 0) == 0);
+    REQUIRE(memcmp(&sources_out[19], &sources_expected[3],
+                   sizeof(sources_expected[0]) * 7u) == 0);
+    REQUIRE(sources_range_is(26, UINT64_C(0x100000000), UINT64_C(0x100000000),
+            7, 1) == 0);
+    REQUIRE(sources_range_is(27, SOURCES_LEDGER_B, SOURCES_LEDGER_B_SIZE,
+            3, 0) == 0);
+    REQUIRE(memcmp(&sources_out[28], &sources_expected[11],
+                   sizeof(sources_expected[0])) == 0);
+
+    /* Inputs stay unchanged on failure too. */
+    sources_reset_map();
+    sources_map[12].type = 99;
+    memcpy(map_copy, sources_map, sizeof(map_copy));
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_TYPE_REFUSED,
+            12) == 0);
+    REQUIRE(memcmp(map_copy, sources_map, sizeof(map_copy)) == 0 &&
+            memcmp(&map_before, &sources_mtrr, sizeof(map_before)) == 0 &&
+            memcmp(&ledger_before, &sources_ledger, sizeof(ledger_before)) == 0 &&
+            memcmp(records_before, sources_records, sizeof(records_before)) == 0);
+    return 0;
+}
+
+/* Every argument, input and binding refusal, in order. */
+static int test_npt_sources_arguments(void)
+{
+    static lapisid_svm_capability capability;
+    static lapisid_memory_zones zones;
+    static lapisid_mtrr_map map;
+    static lapisid_page_ledger ledger;
+    lapisid_npt_sources_report report;
+    lapisid_protected_range ranges[2];
+    uint32_t count = UINT32_C(0x5a5a);
+    uint32_t i;
+    REQUIRE(sources_setup() == 0);
+
+    /* NULL pointers, one at a time, with the report; NULL device cuts count
+     * only with a nonzero count. */
+    for (i = 0; i < 8u; ++i) {
+        report.reason = (lapisid_npt_sources_reason)99;
+        report.index = 0;
+        REQUIRE(lapisid_npt_sources_build(
+            i == 0 ? (const lapisid_svm_capability *)0 : &sources_capability,
+            i == 1 ? (const lapisid_memory_zones *)0 : &sources_zones,
+            i == 2 ? (const lapisid_mtrr_map *)0 : &sources_mtrr,
+            i == 3 ? (const lapisid_page_ledger *)0 : &sources_ledger,
+            i == 4 ? (const lapisid_memory_descriptor *)0 : sources_map,
+            sources_map_count,
+            i == 7 ? (const lapisid_npt_device_cut *)0 : sources_cuts,
+            i == 7 ? 1u : 0u,
+            i == 5 ? (lapisid_npt_source_range *)0 : sources_out,
+            LAPISID_NPT_MAX_REGIONS, i == 6 ? (uint32_t *)0 : &count,
+            &report) == LAPISID_STATUS_INVALID_ARGUMENT);
+        REQUIRE(report.reason == LAPISID_NPT_SOURCES_INVALID_ARGUMENT &&
+                report.index == LAPISID_NPT_SOURCES_INDEX_NONE &&
+                count == UINT32_C(0x5a5a));
+    }
+    for (i = 0; i < 7u; ++i) {
+        report.reason = (lapisid_npt_sources_reason)99;
+        report.index = 0;
+        REQUIRE(lapisid_npt_sources_check(
+            i == 0 ? (const lapisid_svm_capability *)0 : &sources_capability,
+            i == 1 ? (const lapisid_memory_zones *)0 : &sources_zones,
+            i == 2 ? (const lapisid_mtrr_map *)0 : &sources_mtrr,
+            i == 3 ? (const lapisid_page_ledger *)0 : &sources_ledger,
+            i == 4 ? (const lapisid_memory_descriptor *)0 : sources_map,
+            sources_map_count,
+            i == 6 ? (const lapisid_npt_device_cut *)0 : sources_cuts,
+            i == 6 ? 1u : 0u,
+            i == 5 ? (const lapisid_npt_region *)0 : sources_regions,
+            sources_region_count, &report) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+        REQUIRE(report.reason == LAPISID_NPT_SOURCES_INVALID_ARGUMENT &&
+                report.index == LAPISID_NPT_SOURCES_INDEX_NONE);
+    }
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            (const lapisid_npt_device_cut *)0, 0, sources_out,
+            LAPISID_NPT_MAX_REGIONS, &count, &report) == LAPISID_STATUS_OK);
+    REQUIRE(count == SOURCES_TEST_RANGES &&
+            memcmp(sources_out, sources_expected, sizeof(sources_expected)) == 0);
+    REQUIRE(lapisid_npt_sources_check(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            (const lapisid_npt_device_cut *)0, 0, sources_regions,
+            sources_region_count, &report) == LAPISID_STATUS_OK);
+    count = UINT32_C(0x5a5a);
+    /* The report over the capability is found before a NULL input. */
+    memcpy(&capability, &sources_capability, sizeof(capability));
+    REQUIRE(lapisid_npt_sources_build(&sources_capability,
+            (const lapisid_memory_zones *)0, &sources_mtrr, &sources_ledger,
+            sources_map, sources_map_count, sources_cuts, sources_cut_count,
+            sources_out, LAPISID_NPT_MAX_REGIONS, &count,
+            (lapisid_npt_sources_report *)(void *)&sources_capability) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(memcmp(&capability, &sources_capability, sizeof(capability)) == 0);
+    REQUIRE(lapisid_npt_sources_check(&sources_capability,
+            (const lapisid_memory_zones *)0, &sources_mtrr, &sources_ledger,
+            sources_map, sources_map_count, sources_cuts, sources_cut_count,
+            sources_regions, sources_region_count,
+            (lapisid_npt_sources_report *)(void *)&sources_capability) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(memcmp(&capability, &sources_capability, sizeof(capability)) == 0);
+
+    /* The capability, then the width of the nested space: A = 33 is too
+     * narrow; at A = 34 the fixture's last descriptor lies beyond it. */
+    memcpy(&capability, &sources_capability, sizeof(capability));
+    capability.asid_count = 1;
+    REQUIRE(sources_build_fails_at(&capability, &sources_zones, &sources_mtrr,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_UNSUPPORTED, LAPISID_NPT_SOURCES_CAPABILITY_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_check_is_at(&capability, &sources_zones, &sources_mtrr,
+            &sources_ledger, sources_regions, sources_region_count,
+            LAPISID_STATUS_UNSUPPORTED, LAPISID_NPT_SOURCES_CAPABILITY_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    /* ... before the counts. */
+    sources_map_count = 0;
+    sources_cut_count = LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS + 1u;
+    REQUIRE(sources_build_fails_at(&capability, &sources_zones, &sources_mtrr,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_UNSUPPORTED, LAPISID_NPT_SOURCES_CAPABILITY_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_check_is_at(&capability, &sources_zones, &sources_mtrr,
+            &sources_ledger, sources_regions, sources_region_count,
+            LAPISID_STATUS_UNSUPPORTED, LAPISID_NPT_SOURCES_CAPABILITY_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    sources_reset_map();
+    sources_cut_count = 0;
+    memcpy(&capability, &sources_capability, sizeof(capability));
+    capability.guest_physical_address_bits = 33;
+    REQUIRE(lapisid_svm_capability_check(&capability) == LAPISID_STATUS_OK);
+    REQUIRE(sources_build_fails_at(&capability, &sources_zones, &sources_mtrr,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_UNSUPPORTED, LAPISID_NPT_SOURCES_SPACE_TOO_NARROW,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_check_is_at(&capability, &sources_zones, &sources_mtrr,
+            &sources_ledger, sources_regions, sources_region_count,
+            LAPISID_STATUS_UNSUPPORTED, LAPISID_NPT_SOURCES_SPACE_TOO_NARROW,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    capability.guest_physical_address_bits = 34;
+    REQUIRE(sources_build_fails_at(&capability, &sources_zones, &sources_mtrr,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_BEYOND_SPACE,
+            SOURCES_TEST_DESCRIPTORS - 1u) == 0);
+
+    /* Zones, map and ledger that fail their own checks, in that order. */
+    memcpy(&zones, &sources_zones, sizeof(zones));
+    zones.built = 0;
+    memcpy(&map, &sources_mtrr, sizeof(map));
+    map.built = 0;
+    memcpy(&ledger, &sources_ledger, sizeof(ledger));
+    ledger.initialized = 0;
+    REQUIRE(sources_build_fails_at(&sources_capability, &zones, &map,
+            &ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_INVALID_ARGUMENT, LAPISID_NPT_SOURCES_ZONES_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones, &map,
+            &ledger, LAPISID_NPT_MAX_REGIONS, LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_MAP_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_INVALID_ARGUMENT, LAPISID_NPT_SOURCES_LEDGER_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_check_is_at(&sources_capability, &zones, &map, &ledger,
+            sources_regions, sources_region_count,
+            LAPISID_STATUS_INVALID_ARGUMENT, LAPISID_NPT_SOURCES_ZONES_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_check_is_at(&sources_capability, &sources_zones, &map,
+            &ledger, sources_regions, sources_region_count,
+            LAPISID_STATUS_INVALID_ARGUMENT, LAPISID_NPT_SOURCES_MAP_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_check_is_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &ledger, sources_regions, sources_region_count,
+            LAPISID_STATUS_INVALID_ARGUMENT, LAPISID_NPT_SOURCES_LEDGER_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    /* A malformed record: the ledger audit's own status. */
+    memcpy(&ledger, &sources_ledger, sizeof(ledger));
+    memcpy(sources_other_records, sources_records, sizeof(sources_other_records));
+    ledger.records = sources_other_records;
+    sources_other_records[3].owner = 99;
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_LEDGER_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+
+    /* Bound to another capability: each binding field alone. */
+    zones_set(&zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 48);
+    zones.logical_processor_count = 3;
+    REQUIRE(lapisid_memory_zones_check(&zones) == LAPISID_STATUS_OK);
+    REQUIRE(sources_build_fails_at(&sources_capability, &zones, &sources_mtrr,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_NOT_BOUND,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 47);
+    REQUIRE(lapisid_memory_zones_check(&zones) == LAPISID_STATUS_OK);
+    REQUIRE(sources_build_fails_at(&sources_capability, &zones, &sources_mtrr,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_NOT_BOUND,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    memcpy(&map, &sources_mtrr, sizeof(map));
+    map.logical_processor_count = 3;
+    REQUIRE(lapisid_mtrr_map_check(&map) == LAPISID_STATUS_OK);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones, &map,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_NOT_BOUND,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    memcpy(&map, &sources_mtrr, sizeof(map));
+    map.physical_address_bits = 47;
+    REQUIRE(lapisid_mtrr_map_check(&map) == LAPISID_STATUS_OK);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones, &map,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_NOT_BOUND,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_ledger_at(&sources_other_ledger, sources_other_records,
+            LAPISID_BACKEND_VMX, 48, SOURCES_LEDGER_B,
+            SOURCES_LEDGER_B_SIZE) == 0);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_NOT_BOUND,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_ledger_at(&sources_other_ledger, sources_other_records,
+            LAPISID_BACKEND_SVM, 47, SOURCES_LEDGER_B,
+            SOURCES_LEDGER_B_SIZE) == 0);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_NOT_BOUND,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    ranges[0].base = SOURCES_LEDGER_A;
+    ranges[0].size = SOURCES_LEDGER_A_SIZE;
+    ranges[1].base = SOURCES_LEDGER_B;
+    ranges[1].size = SOURCES_LEDGER_B_SIZE;
+    memset(&sources_other_ledger, 0, sizeof(sources_other_ledger));
+    REQUIRE(lapisid_page_ledger_initialize(ranges, 2, LAPISID_BACKEND_SVM, 48,
+            3, sources_other_records, NPT_TEST_RECORDS,
+            &sources_other_ledger) == LAPISID_STATUS_OK);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_NOT_BOUND,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_check_is_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, sources_regions,
+            sources_region_count, LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_NOT_BOUND, LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    /* The same ledger for two LPs, nothing claimed, is bound. */
+    memset(&sources_other_ledger, 0, sizeof(sources_other_ledger));
+    REQUIRE(lapisid_page_ledger_initialize(ranges, 2, LAPISID_BACKEND_SVM, 48,
+            2, sources_other_records, NPT_TEST_RECORDS,
+            &sources_other_ledger) == LAPISID_STATUS_OK);
+    REQUIRE(sources_build_is_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            sources_expected, SOURCES_TEST_RANGES) == 0);
+
+    /* The DRAM zone below 4 GBytes may not reach FEC00000h: TOP_MEM at
+     * FF000000h, the first 8-MByte boundary above it, or at 4 GBytes is
+     * refused, after the binding and before the counts. */
+    zones_set(&zones, UINT64_C(0xff000000), ZONES_TEST_TOP_MEM2, 48);
+    REQUIRE(lapisid_memory_zones_check(&zones) == LAPISID_STATUS_OK);
+    REQUIRE(sources_build_fails_at(&sources_capability, &zones, &sources_mtrr,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_PLATFORM_MMIO_IN_DRAM,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_check_is_at(&sources_capability, &zones, &sources_mtrr,
+            &sources_ledger, sources_regions, sources_region_count,
+            LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_PLATFORM_MMIO_IN_DRAM,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    zones_set(&zones, ZONES_4G, ZONES_TEST_TOP_MEM2, 48);
+    sources_map_count = 0;
+    sources_cut_count = LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS + 1u;
+    REQUIRE(sources_build_fails_at(&sources_capability, &zones, &sources_mtrr,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_PLATFORM_MMIO_IN_DRAM,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_check_is_at(&sources_capability, &zones, &sources_mtrr,
+            &sources_ledger, sources_regions, sources_region_count,
+            LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_PLATFORM_MMIO_IN_DRAM,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    sources_reset_map();
+    sources_cut_count = 0;
+    zones.logical_processor_count = 3;
+    REQUIRE(sources_build_fails_at(&sources_capability, &zones, &sources_mtrr,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_NOT_BOUND,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+
+    /* The descriptor count, 0 and one too many; the region count. */
+    sources_map_count = 0;
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    sources_map_count = LAPISID_NPT_SOURCES_MAX_DESCRIPTORS + 1u;
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    sources_reset_map();
+    /* The device cut count: the most, then one too many, which is found
+     * before the cuts' shapes. */
+    for (i = 0; i < LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS; ++i)
+        sources_cut(i, UINT64_C(0xd0000000) + UINT64_C(0x1000) * i,
+                    UINT64_C(0x1000));
+    sources_cut_count = LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS;
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES) == 0);
+    REQUIRE(sources_range_is(7, UINT64_C(0xd0010000), UINT64_C(0x2ed30000),
+            1, 0) == 0);
+    sources_cut_count = LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS + 1u;
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    /* Both counts come before the region count. */
+    sources_region_count = 0;
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    sources_cut_count = 0;
+    sources_map_count = 0;
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    sources_reset_map();
+    memset(sources_cuts, 0, sizeof(sources_cuts));
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_REGIONS_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    sources_region_count = LAPISID_NPT_MAX_REGIONS + 1u;
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_REGIONS_INVALID,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    sources_reset_regions();
+
+    /* The sources or the count over an input, or over each other. */
+    count = UINT32_C(0x5a5a);
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            sources_cuts, sources_cut_count,
+            (lapisid_npt_source_range *)(void *)&sources_map[3],
+            LAPISID_NPT_MAX_REGIONS, &count, &report) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(report.reason == LAPISID_NPT_SOURCES_INVALID_ARGUMENT &&
+            count == UINT32_C(0x5a5a));
+    REQUIRE(memcmp(sources_map, sources_map_fixture,
+                   sizeof(sources_map_fixture)) == 0);
+    for (i = 0; i < 6u; ++i) {
+        void *place = i == 0 ? (void *)&sources_capability :
+            i == 1 ? (void *)&sources_zones : i == 2 ? (void *)&sources_mtrr :
+            i == 3 ? (void *)&sources_ledger :
+            i == 4 ? (void *)&sources_records[NPT_TEST_RECORDS - 1u] :
+            (void *)&sources_map[sources_map_count - 1u];
+        report.reason = (lapisid_npt_sources_reason)99;
+        REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+                &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+                sources_cuts, sources_cut_count,
+                sources_out, LAPISID_NPT_MAX_REGIONS, (uint32_t *)place,
+                &report) == LAPISID_STATUS_INVALID_ARGUMENT);
+        REQUIRE(report.reason == LAPISID_NPT_SOURCES_INVALID_ARGUMENT);
+    }
+    REQUIRE(sources_setup() == 0);
+    /* The count right after a sources array of 5 entries does not overlap
+     * it, and inside an array of 12 it does. */
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            sources_cuts, sources_cut_count,
+            sources_out, 5, (uint32_t *)(void *)&sources_out[5], &report) ==
+            LAPISID_STATUS_UNSUPPORTED);
+    REQUIRE(report.reason == LAPISID_NPT_SOURCES_TOO_MANY_RANGES);
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            sources_cuts, sources_cut_count, sources_out, SOURCES_TEST_RANGES,
+            (uint32_t *)(void *)&sources_out[5], &report) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(report.reason == LAPISID_NPT_SOURCES_INVALID_ARGUMENT);
+    /* Sources right after the descriptors do not overlap them; with one
+     * descriptor more they do. */
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            sources_cuts, sources_cut_count,
+            (lapisid_npt_source_range *)(void *)&sources_map[sources_map_count],
+            SOURCES_TEST_RANGES, &count, &report) == LAPISID_STATUS_OK);
+    REQUIRE(count == SOURCES_TEST_RANGES &&
+            memcmp(&sources_map[sources_map_count], sources_expected,
+                   sizeof(sources_expected)) == 0);
+    sources_reset_map();
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map,
+            sources_map_count + 1u, sources_cuts, sources_cut_count,
+            (lapisid_npt_source_range *)(void *)&sources_map[sources_map_count],
+            SOURCES_TEST_RANGES, &count, &report) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(report.reason == LAPISID_NPT_SOURCES_INVALID_ARGUMENT);
+    /* Sources over the descriptors in one storage. */
+    memcpy(sources_alias.descriptors, sources_map, sizeof(sources_map[0]));
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_alias.descriptors, 1,
+            sources_cuts, sources_cut_count, sources_alias.sources, 4, &count,
+            &report) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(report.reason == LAPISID_NPT_SOURCES_INVALID_ARGUMENT);
+    /* The sources, the count or the report over a device cut, which the
+     * build or check leaves unchanged; with no device cut, the array is
+     * empty and nothing overlaps it. */
+    sources_reset_map();
+    sources_alias.cuts[0].base = UINT64_C(0xfd210000);
+    sources_alias.cuts[0].size = UINT64_C(0x1000);
+    sources_alias.cuts[1].base = UINT64_C(0xfd212000);
+    sources_alias.cuts[1].size = UINT64_C(0x1000);
+    count = UINT32_C(0x5a5a);
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            sources_alias.cuts, 1, sources_alias.sources, 4, &count,
+            &report) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(report.reason == LAPISID_NPT_SOURCES_INVALID_ARGUMENT &&
+            count == UINT32_C(0x5a5a));
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            sources_alias.cuts, 1, sources_out, LAPISID_NPT_MAX_REGIONS,
+            &sources_alias.words[2], &report) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(report.reason == LAPISID_NPT_SOURCES_INVALID_ARGUMENT);
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            sources_alias.cuts, 1, sources_out, LAPISID_NPT_MAX_REGIONS,
+            &count, &sources_alias.report) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_npt_sources_check(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            &sources_alias.cuts[1], 1, sources_regions, sources_region_count,
+            (lapisid_npt_sources_report *)(void *)&sources_alias.words[6]) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(sources_alias.cuts[0].base == UINT64_C(0xfd210000) &&
+            sources_alias.cuts[0].size == UINT64_C(0x1000) &&
+            sources_alias.cuts[1].base == UINT64_C(0xfd212000) &&
+            sources_alias.cuts[1].size == UINT64_C(0x1000) &&
+            count == UINT32_C(0x5a5a));
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            sources_alias.cuts, 0, sources_out, LAPISID_NPT_MAX_REGIONS,
+            &sources_alias.words[0], &report) == LAPISID_STATUS_OK);
+    REQUIRE(sources_alias.words[0] == SOURCES_TEST_RANGES &&
+            report.reason == LAPISID_NPT_SOURCES_OK);
+    REQUIRE(lapisid_npt_sources_check(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            sources_alias.cuts, 0, sources_regions, sources_region_count,
+            &sources_alias.report) == LAPISID_STATUS_OK);
+    REQUIRE(sources_alias.report.reason == LAPISID_NPT_SOURCES_OK &&
+            sources_alias.report.index == LAPISID_NPT_SOURCES_INDEX_NONE);
+    /* An empty sources array right after the report does not overlap it:
+     * the report is written. */
+    memset(&sources_alias, 0x5a, sizeof(sources_alias));
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            sources_cuts, sources_cut_count,
+            (lapisid_npt_source_range *)(void *)&sources_alias.words[2], 0,
+            &sources_alias.words[6],
+            (lapisid_npt_sources_report *)(void *)&sources_alias.words[0]) ==
+            LAPISID_STATUS_UNSUPPORTED);
+    REQUIRE(sources_alias.words[0] ==
+            (uint32_t)LAPISID_NPT_SOURCES_TOO_MANY_RANGES &&
+            sources_alias.words[1] == LAPISID_NPT_SOURCES_INDEX_NONE &&
+            sources_alias.words[2] == UINT32_C(0x5a5a5a5a) &&
+            sources_alias.words[6] == UINT32_C(0x5a5a5a5a));
+
+    /* The report over an input or an output: nothing is written. The count
+     * is a word of the alias storage, so that the report fits there. */
+    for (i = 0; i < 8u; ++i) {
+        void *place = i == 0 ? (void *)&sources_capability :
+            i == 1 ? (void *)&sources_zones : i == 2 ? (void *)&sources_mtrr :
+            i == 3 ? (void *)&sources_ledger :
+            i == 4 ? (void *)&sources_records[0] :
+            i == 5 ? (void *)&sources_map[3] :
+            i == 6 ? (void *)&sources_out[LAPISID_NPT_MAX_REGIONS - 1u] :
+            (void *)&sources_alias.words[0];
+        unsigned char saved[sizeof(lapisid_npt_sources_report)];
+        sources_alias.words[0] = UINT32_C(0x5a5a);
+        sources_alias.words[1] = UINT32_C(0x5a5a);
+        memcpy(saved, place, sizeof(saved));
+        REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+                &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+                sources_cuts, sources_cut_count,
+                sources_out, LAPISID_NPT_MAX_REGIONS, &sources_alias.words[0],
+                (lapisid_npt_sources_report *)place) ==
+                LAPISID_STATUS_INVALID_ARGUMENT);
+        REQUIRE(memcmp(saved, place, sizeof(saved)) == 0);
+    }
+    for (i = 0; i < 7u; ++i) {
+        void *place = i == 0 ? (void *)&sources_capability :
+            i == 1 ? (void *)&sources_zones : i == 2 ? (void *)&sources_mtrr :
+            i == 3 ? (void *)&sources_ledger :
+            i == 4 ? (void *)&sources_records[NPT_TEST_RECORDS - 1u] :
+            i == 5 ? (void *)&sources_map[0] :
+            (void *)&sources_regions[SOURCES_TEST_REGIONS - 1u];
+        unsigned char saved[sizeof(lapisid_npt_sources_report)];
+        memcpy(saved, place, sizeof(saved));
+        REQUIRE(lapisid_npt_sources_check(&sources_capability, &sources_zones,
+                &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+                sources_cuts, sources_cut_count,
+                sources_regions, sources_region_count,
+                (lapisid_npt_sources_report *)place) ==
+                LAPISID_STATUS_INVALID_ARGUMENT);
+        REQUIRE(memcmp(saved, place, sizeof(saved)) == 0);
+    }
+    /* A NULL input is reported, not taken for a range at 0; a report right
+     * after the regions is written. */
+    memset(&sources_alias, 0x5a, sizeof(sources_alias));
+    REQUIRE(lapisid_npt_sources_check(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger,
+            (const lapisid_memory_descriptor *)0, sources_map_count,
+            sources_cuts, sources_cut_count,
+            sources_regions, sources_region_count, &sources_alias.report) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(sources_alias.report.reason ==
+            LAPISID_NPT_SOURCES_INVALID_ARGUMENT &&
+            sources_alias.report.index == LAPISID_NPT_SOURCES_INDEX_NONE);
+    memcpy(sources_alias.regions, sources_regions,
+           sizeof(sources_regions[0]) * 3u);
+    REQUIRE(lapisid_npt_sources_check(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            sources_cuts, sources_cut_count, sources_alias.regions, 3,
+            (lapisid_npt_sources_report *)(void *)&sources_alias.regions[3]) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(((lapisid_npt_sources_report *)(void *)&sources_alias.regions[3])
+            ->reason == LAPISID_NPT_SOURCES_REGIONS_MISMATCH &&
+            ((lapisid_npt_sources_report *)(void *)&sources_alias.regions[3])
+            ->index == 3u);
+    return 0;
+}
+
+/* Every refusal of the memory map, at the descriptor or ledger range at
+ * fault, by build and check alike. */
+static int test_npt_sources_refusals(void)
+{
+    static const uint32_t refused_types[] = {
+        12u, 13u, 14u, 15u, 16u, UINT32_C(0x6fffffff), UINT32_C(0x70000000),
+        UINT32_C(0x7fffffff), UINT32_C(0x80000000), UINT32_C(0xffffffff)
+    };
+    static const uint32_t ram_types[] = {
+        LAPISID_EFI_LOADER_CODE, LAPISID_EFI_LOADER_DATA,
+        LAPISID_EFI_BOOT_SERVICES_CODE, LAPISID_EFI_BOOT_SERVICES_DATA,
+        LAPISID_EFI_RUNTIME_SERVICES_CODE, LAPISID_EFI_RUNTIME_SERVICES_DATA,
+        LAPISID_EFI_CONVENTIONAL_MEMORY, LAPISID_EFI_ACPI_RECLAIM_MEMORY,
+        LAPISID_EFI_ACPI_MEMORY_NVS
+    };
+    static lapisid_svm_capability capability;
+    const uint32_t last = SOURCES_TEST_DESCRIPTORS;
+    uint32_t i;
+    REQUIRE(sources_setup() == 0);
+
+    /* Shape: alignment, pages, reserved field, the 2^52 end. */
+    SOURCES_INVALID(sources_map[5].physical_start += UINT64_C(0x800),
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_MALFORMED, 5);
+    SOURCES_INVALID(sources_map[5].page_count = 0,
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_MALFORMED, 5);
+    SOURCES_INVALID(sources_map[5].reserved = 1,
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_MALFORMED, 5);
+    SOURCES_INVALID((sources_set(last, UINT64_C(0x10000000000000),
+                     UINT64_C(0x10000000001000), SRC_UNUSABLE),
+                     sources_map_count = last + 1u),
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_MALFORMED, last);
+    SOURCES_INVALID((sources_set(last, UINT64_C(0xffffffffff000),
+                     UINT64_C(0x10000000001000), SRC_UNUSABLE),
+                     sources_map_count = last + 1u),
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_MALFORMED, last);
+    SOURCES_INVALID((sources_set(last, UINT64_C(0x8000000000000000), 0,
+                     SRC_UNUSABLE), sources_map[last].page_count = 1,
+                     sources_map_count = last + 1u),
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_MALFORMED, last);
+    SOURCES_INVALID((sources_map[last - 1u].page_count = UINT64_MAX),
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_MALFORMED, last - 1u);
+    /* Ending at 2^52 has the shape, but lies beyond the space. */
+    SOURCES_AUDIT((sources_set(last, UINT64_C(0xffffffffff000),
+                   UINT64_C(0x10000000000000), SRC_UNUSABLE),
+                   sources_map_count = last + 1u),
+                  LAPISID_NPT_SOURCES_BEYOND_SPACE, last);
+    /* Order: overlap, or not sorted; adjacent is fine (the fixture). */
+    SOURCES_INVALID(sources_map[6].physical_start -= UINT64_C(0x1000),
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_OVERLAP, 6);
+    SOURCES_INVALID((sources_map[21] = sources_map_fixture[23],
+                     sources_map[23] = sources_map_fixture[21]),
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_OVERLAP, 22);
+    /* Every shape check comes before every policy check. */
+    SOURCES_INVALID((sources_map[0].type = 12u, sources_map[23].page_count = 0),
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_MALFORMED, 23);
+
+    /* Types. */
+    for (i = 0; i < sizeof(refused_types) / sizeof(refused_types[0]); ++i)
+        SOURCES_AUDIT(sources_map[12].type = refused_types[i],
+                      LAPISID_NPT_SOURCES_TYPE_REFUSED, 12);
+    /* Policy follows descriptor order. */
+    SOURCES_AUDIT((sources_map[3].type = 13u, sources_map[2].type = 14u),
+                  LAPISID_NPT_SOURCES_TYPE_REFUSED, 2);
+
+    /* Beyond the nested space: with a guest width of 40, a descriptor may
+     * end at 2^40 but not above it. */
+    memcpy(&capability, &sources_capability, sizeof(capability));
+    capability.guest_physical_address_bits = 40;
+    sources_reset_map();
+    sources_set(last, UINT64_C(0xfffffff000), UINT64_C(0x10000000000),
+                SRC_UNUSABLE);
+    sources_map_count = last + 1u;
+    REQUIRE(sources_build_is_at(&capability, &sources_zones, &sources_mtrr,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS, sources_expected,
+            SOURCES_TEST_RANGES) == 0);
+    sources_set(last, UINT64_C(0xfffffff000), UINT64_C(0x10000001000),
+                SRC_UNUSABLE);
+    REQUIRE(sources_build_fails_at(&capability, &sources_zones, &sources_mtrr,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_BEYOND_SPACE,
+            last) == 0);
+    /* The top reserved region follows the effective width, not A: with A =
+     * 40 and E = 48, the page at 2^40 - 12 GBytes is fine. */
+    sources_set(last, UINT64_C(0xfd00000000), UINT64_C(0xfd00001000),
+                SRC_UNUSABLE);
+    REQUIRE(sources_build_is_at(&capability, &sources_zones, &sources_mtrr,
+            &sources_ledger, LAPISID_NPT_MAX_REGIONS, sources_expected,
+            SOURCES_TEST_RANGES) == 0);
+
+    /* The top reserved region at E = 48, from both sides. */
+    sources_reset_map();
+    sources_set(last, SOURCES_TOP_48 - UINT64_C(0x1000), SOURCES_TOP_48,
+                SRC_UNUSABLE);
+    sources_map_count = last + 1u;
+    REQUIRE(sources_build_is(sources_expected, SOURCES_TEST_RANGES) == 0);
+    SOURCES_AUDIT((sources_set(last, SOURCES_TOP_48,
+                   SOURCES_TOP_48 + UINT64_C(0x1000), SRC_UNUSABLE),
+                   sources_map_count = last + 1u),
+                  LAPISID_NPT_SOURCES_TOP_RESERVED, last);
+    SOURCES_AUDIT((sources_set(last, SOURCES_TOP_48 - UINT64_C(0x1000),
+                   SOURCES_TOP_48 + UINT64_C(0x1000), SRC_UNUSABLE),
+                   sources_map_count = last + 1u),
+                  LAPISID_NPT_SOURCES_TOP_RESERVED, last);
+    SOURCES_AUDIT((sources_set(last, UINT64_C(0xfffffffff000),
+                   UINT64_C(0x1000000000000), SRC_UNUSABLE),
+                   sources_map_count = last + 1u),
+                  LAPISID_NPT_SOURCES_TOP_RESERVED, last);
+    /* With memory encryption taking 5 bits, E = A = 43 and the region moves
+     * down with E; the ledger then has width 43. */
+    memcpy(&capability, &sources_capability, sizeof(capability));
+    capability.memory_encryption_enabled = 1;
+    capability.effective_physical_address_bits = 43;
+    capability.c_bit_position = 47;
+    REQUIRE(lapisid_svm_capability_check(&capability) == LAPISID_STATUS_OK &&
+            lapisid_npt_space_address_bits(&capability) == 43u);
+    REQUIRE(sources_ledger_at(&sources_other_ledger, sources_other_records,
+            LAPISID_BACKEND_SVM, 43, SOURCES_LEDGER_B,
+            SOURCES_LEDGER_B_SIZE) == 0);
+    sources_reset_map();
+    sources_set(last, SOURCES_TOP_43 - UINT64_C(0x1000), SOURCES_TOP_43,
+                SRC_UNUSABLE);
+    sources_map_count = last + 1u;
+    REQUIRE(sources_build_is_at(&capability, &sources_zones, &sources_mtrr,
+            &sources_other_ledger, LAPISID_NPT_MAX_REGIONS, sources_expected,
+            SOURCES_TEST_RANGES) == 0);
+    sources_set(last, SOURCES_TOP_43, SOURCES_TOP_43 + UINT64_C(0x1000),
+                SRC_UNUSABLE);
+    REQUIRE(sources_build_fails_at(&capability, &sources_zones, &sources_mtrr,
+            &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_TOP_RESERVED,
+            last) == 0);
+
+    /* RAM and ACPIMemoryNVS only in the DRAM zone: every such type in the
+     * MMIO zone below 4 GBytes, across TOP_MEM, and across TOP_MEM2. */
+    for (i = 0; i < sizeof(ram_types) / sizeof(ram_types[0]); ++i) {
+        SOURCES_AUDIT(sources_map[15].type = ram_types[i],
+                      LAPISID_NPT_SOURCES_RAM_OUTSIDE_DRAM, 15);
+        SOURCES_AUDIT(sources_set(14, UINT64_C(0xc8000000),
+                      UINT64_C(0xd0001000), ram_types[i]),
+                      LAPISID_NPT_SOURCES_RAM_OUTSIDE_DRAM, 14);
+        SOURCES_AUDIT(sources_set(23, UINT64_C(0x200010000),
+                      UINT64_C(0x440001000), ram_types[i]),
+                      LAPISID_NPT_SOURCES_RAM_OUTSIDE_DRAM, 23);
+    }
+    /* ... and up to TOP_MEM they are fine. */
+    SOURCES_ACCEPTS(sources_map[14].type = SRC_NVS, SOURCES_TEST_RANGES);
+    SOURCES_ACCEPTS(sources_map[14].type = SRC_CONV, SOURCES_TEST_RANGES - 1u);
+
+    /* MemoryMappedIO in the DRAM zone only below 1 MByte. */
+    SOURCES_AUDIT(sources_map[14].type = SRC_MMIO,
+                  LAPISID_NPT_SOURCES_MMIO_IN_DRAM, 14);
+    SOURCES_AUDIT(sources_map[22].type = SRC_MMIO,
+                  LAPISID_NPT_SOURCES_MMIO_IN_DRAM, 22);
+    SOURCES_AUDIT((sources_set(2, UINT64_C(0xe0000), UINT64_C(0x101000),
+                   SRC_MMIO), sources_set(3, UINT64_C(0x101000),
+                   UINT64_C(0x8000000), SRC_CONV)),
+                  LAPISID_NPT_SOURCES_MMIO_IN_DRAM, 2);
+
+    /* MemoryMappedIO and ReservedMemoryType in the MMIO zone from 4 GBytes
+     * up, above TOP_MEM2, except in the HyperTransport hole
+     * FD_0000_0000h..FF_FFFF_FFFFh that some firmware describes: there they
+     * are not present. Crossing either end of the hole is refused. */
+    for (i = 0; i < 2u; ++i) {
+        const uint32_t type = i == 0 ? SRC_RES : SRC_MMIO;
+        SOURCES_AUDIT((sources_set(last, UINT64_C(0x440000000),
+                       UINT64_C(0x440001000), type),
+                       sources_map_count = last + 1u),
+                      LAPISID_NPT_SOURCES_MMIO_UNCLASSIFIED, last);
+        SOURCES_AUDIT((sources_set(last, UINT64_C(0xfcfffff000),
+                       UINT64_C(0xfd00001000), type),
+                       sources_map_count = last + 1u),
+                      LAPISID_NPT_SOURCES_MMIO_UNCLASSIFIED, last);
+        SOURCES_AUDIT((sources_set(last, UINT64_C(0xfffffff000),
+                       UINT64_C(0x10000001000), type),
+                       sources_map_count = last + 1u),
+                      LAPISID_NPT_SOURCES_MMIO_UNCLASSIFIED, last);
+        SOURCES_ACCEPTS((sources_set(last, UINT64_C(0xfd00000000),
+                         UINT64_C(0x10000000000), type),
+                         sources_map_count = last + 1u), SOURCES_TEST_RANGES);
+        REQUIRE(memcmp(sources_out, sources_expected,
+                       sizeof(sources_expected)) == 0);
+    }
+
+    /* RAM a cut removes: a ledger range, wholly or in part.
+     * RuntimeServicesData is not refused for the cut but by the ledger
+     * rule. */
+    for (i = 0; i < 8u; ++i) {
+        const int runtime_data =
+            ram_types[i] == LAPISID_EFI_RUNTIME_SERVICES_DATA;
+        SOURCES_AUDIT(sources_map[4].type = ram_types[i],
+                      runtime_data ? LAPISID_NPT_SOURCES_LEDGER_NOT_RESERVED :
+                          LAPISID_NPT_SOURCES_RAM_CUT,
+                      runtime_data ? 0u : 4u);
+    }
+    SOURCES_AUDIT((sources_set(3, UINT64_C(0x100000), UINT64_C(0x8001000),
+                   SRC_CONV), sources_set(4, UINT64_C(0x8001000),
+                   UINT64_C(0x8100000), SRC_RES)),
+                  LAPISID_NPT_SOURCES_RAM_CUT, 3);
+    SOURCES_AUDIT(sources_map[22].type = LAPISID_EFI_BOOT_SERVICES_DATA,
+                  LAPISID_NPT_SOURCES_RAM_CUT, 22);
+    /* ... the local APIC page wherever it is (C0000000h here): RAM on it is
+     * refused, RAM on either side of it is not. */
+    sources_reset_map();
+    sources_set(13, UINT64_C(0xb0500000), UINT64_C(0xc0000000), SRC_CONV);
+    sources_insert(14, UINT64_C(0xc0000000), UINT64_C(0xc0001000), SRC_CONV);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_apic_mtrr, &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_RAM_CUT,
+            14) == 0);
+    sources_map[14].type = SRC_RES;
+    sources_insert(15, UINT64_C(0xc0001000), UINT64_C(0xc8000000), SRC_CONV);
+    REQUIRE(sources_build_is_at(&sources_capability, &sources_zones,
+            &sources_apic_mtrr, &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            (const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES + 1u) == 0);
+    REQUIRE(sources_range_is(5, UINT64_C(0xb0500000), UINT64_C(0x0fb00000),
+            7, 1) == 0);
+    REQUIRE(sources_range_is(6, UINT64_C(0xc0001000), UINT64_C(0x07fff000),
+            7, 1) == 0);
+    REQUIRE(memcmp(&sources_out[7], &sources_expected[6],
+                   sizeof(sources_expected[0]) * 6u) == 0);
+    /* ... but RuntimeServicesData on it is cut, not refused, unlike
+     * RuntimeServicesCode. */
+    sources_reset_map();
+    sources_set(13, UINT64_C(0xb0500000), UINT64_C(0xc0000000), SRC_CONV);
+    sources_insert(14, UINT64_C(0xc0000000), UINT64_C(0xc8000000),
+                   LAPISID_EFI_RUNTIME_SERVICES_DATA);
+    REQUIRE(sources_build_is_at(&sources_capability, &sources_zones,
+            &sources_apic_mtrr, &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            (const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES + 1u) == 0);
+    REQUIRE(sources_range_is(5, UINT64_C(0xb0500000), UINT64_C(0x0fb00000),
+            7, 1) == 0);
+    REQUIRE(sources_range_is(6, UINT64_C(0xc0001000), UINT64_C(0x07fff000),
+            7, 1) == 0);
+    REQUIRE(memcmp(&sources_out[7], &sources_expected[6],
+                   sizeof(sources_expected[0]) * 6u) == 0);
+    sources_map[14].type = LAPISID_EFI_RUNTIME_SERVICES_CODE;
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_apic_mtrr, &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_RAM_CUT,
+            14) == 0);
+
+    /* TOP_MEM at FE800000h, the highest the zones may have: the platform
+     * MMIO block from FEC00000h up stays low MMIO, its TIS pages and
+     * interrupt range cut out, and firmware data may reach TOP_MEM. */
+    zones_set(&sources_zones, UINT64_C(0xfe800000), ZONES_TEST_TOP_MEM2, 48);
+    sources_reset_map();
+    sources_set(14, UINT64_C(0xc8000000), UINT64_C(0xfe800000), SRC_RES);
+    memmove(&sources_map[15], &sources_map[16], sizeof(sources_map[0]) * 8u);
+    sources_use(23);
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES) == 0);
+    REQUIRE(memcmp(sources_out, sources_expected,
+                   sizeof(sources_expected[0]) * 6u) == 0);
+    REQUIRE(sources_range_is(6, UINT64_C(0xc8000000), UINT64_C(0x36800000),
+            3, 0) == 0);
+    REQUIRE(sources_range_is(7, UINT64_C(0xfe800000), UINT64_C(0x540000),
+            1, 0) == 0);
+    REQUIRE(memcmp(&sources_out[8], &sources_expected[8],
+                   sizeof(sources_expected[0]) * 4u) == 0);
+    zones_set(&sources_zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 48);
+
+    /* Ledger ranges only in ReservedMemoryType descriptors of the DRAM
+     * zone: another type, a gap at either end, the MMIO zone, no
+     * descriptor at all. */
+    SOURCES_AUDIT(sources_map[4].type = SRC_NVS,
+                  LAPISID_NPT_SOURCES_LEDGER_NOT_RESERVED, 0);
+    SOURCES_AUDIT(sources_map[22].type = SRC_UNUSABLE,
+                  LAPISID_NPT_SOURCES_LEDGER_NOT_RESERVED, 1);
+    SOURCES_AUDIT(sources_map[22].page_count -= 1u,
+                  LAPISID_NPT_SOURCES_LEDGER_NOT_RESERVED, 1);
+    SOURCES_AUDIT((sources_map[22].physical_start += UINT64_C(0x1000),
+                   sources_map[22].page_count -= 1u),
+                  LAPISID_NPT_SOURCES_LEDGER_NOT_RESERVED, 1);
+    SOURCES_AUDIT((sources_map[4].type = SRC_NVS,
+                   sources_map[22].type = SRC_NVS),
+                  LAPISID_NPT_SOURCES_LEDGER_NOT_RESERVED, 0);
+    REQUIRE(sources_ledger_at(&sources_other_ledger, sources_other_records,
+            LAPISID_BACKEND_SVM, 48, UINT64_C(0xe0000000),
+            SOURCES_LEDGER_B_SIZE) == 0);
+    sources_reset_map();
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_LEDGER_NOT_RESERVED, 1) == 0);
+    REQUIRE(sources_ledger_at(&sources_other_ledger, sources_other_records,
+            LAPISID_BACKEND_SVM, 48, UINT64_C(0x500000000),
+            SOURCES_LEDGER_B_SIZE) == 0);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_LEDGER_NOT_RESERVED, 1) == 0);
+    /* ... undescribed DRAM above the last descriptor; and across TOP_MEM
+     * inside one ReservedMemoryType descriptor, whose part above TOP_MEM is
+     * in the MMIO zone. */
+    REQUIRE(sources_ledger_at(&sources_other_ledger, sources_other_records,
+            LAPISID_BACKEND_SVM, 48, UINT64_C(0x300000000),
+            SOURCES_LEDGER_B_SIZE) == 0);
+    sources_set(23, UINT64_C(0x200010000), UINT64_C(0x300000000), SRC_CONV);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_LEDGER_NOT_RESERVED, 1) == 0);
+    REQUIRE(sources_ledger_at(&sources_other_ledger, sources_other_records,
+            LAPISID_BACKEND_SVM, 48, UINT64_C(0xcfff8000),
+            SOURCES_LEDGER_B_SIZE) == 0);
+    sources_reset_map();
+    sources_set(14, UINT64_C(0xc8000000), UINT64_C(0xd8000000), SRC_RES);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_LEDGER_NOT_RESERVED, 1) == 0);
+    REQUIRE(sources_ledger_at(&sources_other_ledger, sources_other_records,
+            LAPISID_BACKEND_SVM, 48, UINT64_C(0xcfff0000),
+            SOURCES_LEDGER_B_SIZE) == 0);
+    REQUIRE(sources_build_is_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            (const lapisid_npt_source_range *)0, SOURCES_TEST_RANGES + 1u) == 0);
+    /* A descriptor refusal comes before the ledger rule. */
+    SOURCES_AUDIT((sources_map[4].type = SRC_NVS, sources_map[12].type = 12u),
+                  LAPISID_NPT_SOURCES_TYPE_REFUSED, 12);
+    return 0;
+}
+
+/* No present byte, and the limit of LAPISID_NPT_MAX_REGIONS ranges. */
+static int test_npt_sources_limits(void)
+{
+    uint32_t pieces;
+    uint32_t i;
+    REQUIRE(sources_setup() == 0);
+
+    /* Nothing present: UnusableMemory up to 4 GBytes except ledger range A,
+     * nothing described from 4 GBytes up but ledger range B. */
+    sources_set(0, 0, SOURCES_LEDGER_A, SRC_UNUSABLE);
+    sources_set(1, SOURCES_LEDGER_A, SOURCES_LEDGER_A + SOURCES_LEDGER_A_SIZE,
+                SRC_RES);
+    sources_set(2, SOURCES_LEDGER_A + SOURCES_LEDGER_A_SIZE, ZONES_4G,
+                SRC_UNUSABLE);
+    sources_set(3, SOURCES_LEDGER_B, SOURCES_LEDGER_B + SOURCES_LEDGER_B_SIZE,
+                SRC_RES);
+    sources_use(4);
+    REQUIRE(sources_build_fails_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, LAPISID_NPT_MAX_REGIONS,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_NO_RANGE,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    /* One page of low MMIO left is one range. */
+    sources_set(2, SOURCES_LEDGER_A + SOURCES_LEDGER_A_SIZE,
+                ZONES_4G - UINT64_C(0x1000), SRC_UNUSABLE);
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0, 1) == 0);
+    REQUIRE(sources_range_is(0, ZONES_4G - UINT64_C(0x1000), UINT64_C(0x1000),
+            1, 0) == 0);
+
+    /* Legacy below 1 MByte, then pieces of alternating RAM and
+     * ACPIMemoryNVS, then the ledger, then low MMIO in three ranges around
+     * the TIS pages and the interrupt range: pieces + 4 ranges. Exactly
+     * LAPISID_NPT_MAX_REGIONS build; one more do not, whatever the
+     * capacity. */
+    for (pieces = LAPISID_NPT_MAX_REGIONS - 4u;
+         pieces <= LAPISID_NPT_MAX_REGIONS - 3u; ++pieces) {
+        for (i = 0; i < pieces; ++i) {
+            const uint64_t start = UINT64_C(0x100000) + UINT64_C(0x1000) * i;
+            sources_set(i, start, start + UINT64_C(0x1000),
+                        (i & 1u) == 0 ? SRC_CONV : SRC_NVS);
+        }
+        sources_set(pieces, SOURCES_LEDGER_A,
+                    SOURCES_LEDGER_A + SOURCES_LEDGER_A_SIZE, SRC_RES);
+        sources_set(pieces + 1u, SOURCES_LEDGER_B,
+                    SOURCES_LEDGER_B + SOURCES_LEDGER_B_SIZE, SRC_RES);
+        sources_use(pieces + 2u);
+        if (pieces + 4u <= LAPISID_NPT_MAX_REGIONS) {
+            REQUIRE(sources_build_is((const lapisid_npt_source_range *)0,
+                    pieces + 4u) == 0);
+            REQUIRE(sources_range_is(0, 0, UINT64_C(0x100000), 3, 0) == 0);
+            REQUIRE(sources_range_is(1, UINT64_C(0x100000), UINT64_C(0x1000),
+                    7, 1) == 0);
+            REQUIRE(sources_range_is(2, UINT64_C(0x101000), UINT64_C(0x1000),
+                    3, 0) == 0);
+            REQUIRE(memcmp(&sources_out[pieces + 1u], &sources_expected[7],
+                           sizeof(sources_expected[0]) * 3u) == 0);
+            REQUIRE(sources_build_fails_at(&sources_capability,
+                    &sources_zones, &sources_mtrr, &sources_ledger,
+                    pieces + 3u, LAPISID_STATUS_UNSUPPORTED,
+                    LAPISID_NPT_SOURCES_TOO_MANY_RANGES,
+                    LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+        } else {
+            REQUIRE(sources_build_fails_at(&sources_capability,
+                    &sources_zones, &sources_mtrr, &sources_ledger,
+                    SOURCES_OUT_CAPACITY, LAPISID_STATUS_UNSUPPORTED,
+                    LAPISID_NPT_SOURCES_TOO_MANY_RANGES,
+                    LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+        }
+    }
+
+    /* The most descriptors: they join into one RAM range. */
+    for (i = 0; i < LAPISID_NPT_SOURCES_MAX_DESCRIPTORS - 2u; ++i) {
+        const uint64_t start = UINT64_C(0x100000) + UINT64_C(0x1000) * i;
+        sources_set(i, start, start + UINT64_C(0x1000), SRC_CONV);
+    }
+    sources_set(i, SOURCES_LEDGER_A, SOURCES_LEDGER_A + SOURCES_LEDGER_A_SIZE,
+                SRC_RES);
+    sources_set(i + 1u, SOURCES_LEDGER_B,
+                SOURCES_LEDGER_B + SOURCES_LEDGER_B_SIZE, SRC_RES);
+    sources_use(LAPISID_NPT_SOURCES_MAX_DESCRIPTORS);
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0, 5) == 0);
+    REQUIRE(sources_range_is(1, UINT64_C(0x100000),
+            UINT64_C(0x1000) * (LAPISID_NPT_SOURCES_MAX_DESCRIPTORS - 2u),
+            7, 1) == 0);
+    return 0;
+}
+
+/* The re-check of a region list. */
+static int test_npt_sources_check(void)
+{
+    static lapisid_npt_region regions[SOURCES_TEST_RANGES];
+    uint32_t i;
+    REQUIRE(sources_setup() == 0);
+
+    /* The fixture's regions, the sources taken as regions, and another PAT
+     * index: all pass. */
+    REQUIRE(sources_check_is(LAPISID_STATUS_OK, LAPISID_NPT_SOURCES_OK,
+                             LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    for (i = 0; i < SOURCES_TEST_RANGES; ++i) {
+        memset(&regions[i], 0, sizeof(regions[i]));
+        regions[i].base = sources_expected[i].base;
+        regions[i].size = sources_expected[i].size;
+        regions[i].permissions = sources_expected[i].permissions;
+        regions[i].writable_executable_audited =
+            sources_expected[i].writable_executable_audited;
+    }
+    REQUIRE(sources_check_is_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, regions, SOURCES_TEST_RANGES,
+            LAPISID_STATUS_OK, LAPISID_NPT_SOURCES_OK,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    sources_regions[0].pat_index = 2;
+    REQUIRE(sources_check_is(LAPISID_STATUS_OK, LAPISID_NPT_SOURCES_OK,
+                             LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+
+    /* Shapes: base and size alignment, empty, overlap, the 2^A end (also
+     * when base + size wraps), the base above 2^A. */
+    sources_reset_regions();
+    sources_regions[3].base += UINT64_C(0x800);
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_REGIONS_INVALID, 3) == 0);
+    sources_reset_regions();
+    sources_regions[3].size = 0;
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_REGIONS_INVALID, 3) == 0);
+    sources_reset_regions();
+    sources_regions[3].size += UINT64_C(0x800);
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_REGIONS_INVALID, 3) == 0);
+    sources_reset_regions();
+    sources_regions[5].base -= UINT64_C(0x1000);
+    sources_regions[5].size += UINT64_C(0x1000);
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_REGIONS_INVALID, 5) == 0);
+    sources_reset_regions();
+    sources_regions[16].size = UINT64_C(0x1000000000000) -
+        sources_regions[16].base;
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 16) == 0);
+    sources_regions[16].size += UINT64_C(0x1000);
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_REGIONS_INVALID, 16) == 0);
+    sources_regions[16].size = UINT64_C(0) - sources_regions[16].base;
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_REGIONS_INVALID, 16) == 0);
+    sources_regions[16].base = UINT64_C(0x1000000001000);
+    sources_regions[16].size = UINT64_C(0x1000);
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_REGIONS_INVALID, 16) == 0);
+    /* Region shapes come before the memory map. */
+    sources_regions[16].base = UINT64_C(0x8000);
+    sources_regions[16].size = UINT64_C(0x1000);
+    sources_map[12].type = 12u;
+    REQUIRE(sources_check_is(LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_REGIONS_INVALID, 16) == 0);
+    sources_reset_regions();
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_TYPE_REFUSED, 12) == 0);
+    sources_reset_map();
+
+    /* Mismatches: permissions, the audit flag, the READ-only low MMIO. */
+    sources_reset_regions();
+    sources_regions[6].permissions = 3;
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 6) == 0);
+    sources_reset_regions();
+    sources_regions[6].writable_executable_audited = 0;
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 6) == 0);
+    sources_reset_regions();
+    sources_regions[8].writable_executable_audited = 1;
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 8) == 0);
+    for (i = 11; i < 15u; ++i) {
+        sources_reset_regions();
+        sources_regions[i].permissions = 3;
+        REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+                LAPISID_NPT_SOURCES_REGIONS_MISMATCH, i) == 0);
+    }
+    sources_reset_regions();
+    sources_regions[1].permissions = 1;
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 1) == 0);
+    sources_reset_regions();
+    sources_regions[0].permissions = 3;
+    sources_regions[0].writable_executable_audited = 0;
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 0) == 0);
+
+    /* A present range left out: the index is the region after the gap, or
+     * the region count past the last one. */
+    sources_reset_regions();
+    memmove(&sources_regions[8], &sources_regions[9],
+            sizeof(sources_regions[0]) * (SOURCES_TEST_REGIONS - 9u));
+    sources_region_count = SOURCES_TEST_REGIONS - 1u;
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 8) == 0);
+    sources_reset_regions();
+    sources_regions[16].size -= UINT64_C(0x1000);
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 17) == 0);
+    sources_reset_regions();
+    sources_regions[0].base += UINT64_C(0x1000);
+    sources_regions[0].size -= UINT64_C(0x1000);
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 0) == 0);
+
+    /* Mapped bytes that are cut out or belong to no class: a ledger page,
+     * the interrupt range, a TIS page, UnusableMemory, MMIO above
+     * TOP_MEM2, the undescribed DRAM a shorter descriptor leaves. */
+    sources_reset_regions();
+    sources_regions[6].size += UINT64_C(0x1000);
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 6) == 0);
+    sources_reset_regions();
+    sources_regions[13].size += UINT64_C(0x1000);
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 13) == 0);
+    sources_reset_regions();
+    sources_regions[12].size += UINT64_C(0x1000);
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 12) == 0);
+    sources_reset_regions();
+    sources_regions[8].size += UINT64_C(0x1000);
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 8) == 0);
+    sources_reset_regions();
+    sources_regions[SOURCES_TEST_REGIONS].base = UINT64_C(0x440000000);
+    sources_regions[SOURCES_TEST_REGIONS].size = UINT64_C(0x1000);
+    sources_regions[SOURCES_TEST_REGIONS].permissions = 3;
+    sources_region_count = SOURCES_TEST_REGIONS + 1u;
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 17) == 0);
+    sources_reset_regions();
+    sources_set(13, UINT64_C(0xb0500000), UINT64_C(0xc7fff000), SRC_CONV);
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 9) == 0);
+    sources_reset_map();
+    /* A region without permissions over bytes that are not present. */
+    sources_reset_regions();
+    memmove(&sources_regions[14], &sources_regions[13],
+            sizeof(sources_regions[0]) * (SOURCES_TEST_REGIONS - 13u));
+    sources_regions[13].base = UINT64_C(0xfed40000);
+    sources_regions[13].size = UINT64_C(0x5000);
+    sources_regions[13].permissions = 0;
+    sources_regions[13].pat_index = 0;
+    sources_regions[13].writable_executable_audited = 0;
+    sources_region_count = SOURCES_TEST_REGIONS + 1u;
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 13) == 0);
+
+    /* The regions are only read. */
+    sources_reset_regions();
+    REQUIRE(sources_check_is(LAPISID_STATUS_OK, LAPISID_NPT_SOURCES_OK,
+                             LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(memcmp(sources_regions, sources_expected_regions,
+                   sizeof(sources_expected_regions)) == 0);
+    return 0;
+}
+
+/* The device cuts: their shapes, their pages taken from every class, the
+ * memory under them, the ledger, the most of them, and the check. */
+static int test_npt_sources_device_cuts(void)
+{
+    /* An fTPM's CRB control area in low MMIO and its buffers in
+     * ACPIMemoryNVS, and an IOMMU's 512 KBytes below the I/O APIC. */
+    static const lapisid_npt_source_range device_expected[16] = {
+        {UINT64_C(0x000000000), UINT64_C(0x00009f000), 7, 1, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x00009f000), UINT64_C(0x000061000), 3, 0, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x000100000), UINT64_C(0x007f00000), 7, 1, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x008100000), UINT64_C(0x0a8200000), 7, 1, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x0b0300000), UINT64_C(0x000080000), 3, 0, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x0b0381000), UINT64_C(0x000001000), 3, 0, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x0b0383000), UINT64_C(0x00007d000), 3, 0, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x0b0500000), UINT64_C(0x017b00000), 7, 1, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x0c8000000), UINT64_C(0x008000000), 3, 0, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x0d0000000), UINT64_C(0x02d210000), 1, 0, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x0fd211000), UINT64_C(0x00196f000), 1, 0, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x0fec00000), UINT64_C(0x000140000), 1, 0, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x0fed45000), UINT64_C(0x0000bb000), 1, 0, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x0fef00000), UINT64_C(0x001100000), 1, 0, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x100000000), UINT64_C(0x100000000), 7, 1, {0, 0, 0, 0, 0, 0}},
+        {UINT64_C(0x200010000), UINT64_C(0x23fff0000), 7, 1, {0, 0, 0, 0, 0, 0}}
+    };
+    static const uint32_t ram_types[] = {
+        LAPISID_EFI_LOADER_CODE, LAPISID_EFI_LOADER_DATA,
+        LAPISID_EFI_BOOT_SERVICES_CODE, LAPISID_EFI_BOOT_SERVICES_DATA,
+        LAPISID_EFI_RUNTIME_SERVICES_CODE, LAPISID_EFI_RUNTIME_SERVICES_DATA,
+        LAPISID_EFI_CONVENTIONAL_MEMORY, LAPISID_EFI_ACPI_RECLAIM_MEMORY
+    };
+    static lapisid_npt_region regions[SOURCES_OUT_CAPACITY];
+    lapisid_protected_range ranges[LAPISID_MAX_PROTECTED_RANGES];
+    uint32_t count = 0;
+    uint32_t i;
+    REQUIRE(sizeof(lapisid_npt_device_cut) == 16);
+    REQUIRE(sources_setup() == 0);
+
+    /* Rounded outward to 4 KBytes and cut: the control area's 30h bytes
+     * from FD210510h; the command and response buffers in one page, then
+     * half a page; the IOMMU right up to the I/O APIC. */
+    sources_cut(0, UINT64_C(0xfd210510), UINT64_C(0x30));
+    sources_cut(1, UINT64_C(0xb0380000), UINT64_C(0x1000));
+    sources_cut(2, UINT64_C(0xb0380000), UINT64_C(0x1000));
+    sources_cut(3, UINT64_C(0xb0382800), UINT64_C(0x800));
+    sources_cut(4, UINT64_C(0xfeb80000), UINT64_C(0x80000));
+    sources_cut_count = 5;
+    REQUIRE(sources_build_is(device_expected, 16) == 0);
+    /* The regions built from them pass the check with the cuts; without
+     * them the first page missing is found, and the fixture's regions with
+     * them map the first cut page. */
+    memset(regions, 0, sizeof(regions));
+    REQUIRE(lapisid_npt_regions_build(&sources_capability, &sources_mtrr,
+            LAPISID_NPT_HOST_PAT_EXAMPLE, sources_out, 16, regions,
+            SOURCES_OUT_CAPACITY, &count) == LAPISID_STATUS_OK);
+    REQUIRE(count == 21u);
+    REQUIRE(sources_check_is_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, regions, count, LAPISID_STATUS_OK,
+            LAPISID_NPT_SOURCES_OK, LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    sources_cut_count = 0;
+    REQUIRE(sources_check_is_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, regions, count,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_NPT_SOURCES_REGIONS_MISMATCH,
+            9) == 0);
+    sources_cut_count = 5;
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 8) == 0);
+
+    /* Shapes: size 0, a base above 2^52, an end above 2^52, also when base
+     * + size wraps; an end at 2^52 is fine, beyond the space. */
+    sources_cut_count = 1;
+    sources_cut(0, UINT64_C(0xffffffffff000), 0);
+    SOURCES_INVALID((void)0, LAPISID_NPT_SOURCES_DEVICE_CUT_MALFORMED, 0);
+    sources_cut(0, UINT64_C(0x10000000001000), UINT64_C(0x1000));
+    SOURCES_INVALID((void)0, LAPISID_NPT_SOURCES_DEVICE_CUT_MALFORMED, 0);
+    sources_cut(0, UINT64_C(0xffffffffff000), UINT64_C(0x1001));
+    SOURCES_INVALID((void)0, LAPISID_NPT_SOURCES_DEVICE_CUT_MALFORMED, 0);
+    sources_cut(0, 1, UINT64_MAX);
+    SOURCES_INVALID((void)0, LAPISID_NPT_SOURCES_DEVICE_CUT_MALFORMED, 0);
+    sources_cut(0, UINT64_C(0xffffffffff000), UINT64_C(0x1000));
+    sources_reset_map();
+    REQUIRE(sources_build_is(sources_expected, SOURCES_TEST_RANGES) == 0);
+    sources_cut(0, UINT64_C(0x2000000000000), UINT64_C(0x1000));
+    REQUIRE(sources_build_is(sources_expected, SOURCES_TEST_RANGES) == 0);
+    /* The first malformed cut is named, after the descriptors' shapes and
+     * before any policy check. */
+    sources_cut(1, UINT64_C(0x8000), 0);
+    sources_cut_count = 2;
+    SOURCES_INVALID((void)0, LAPISID_NPT_SOURCES_DEVICE_CUT_MALFORMED, 1);
+    SOURCES_INVALID(sources_map[23].page_count = 0,
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_MALFORMED, 23);
+    SOURCES_INVALID(sources_map[6].physical_start -= UINT64_C(0x1000),
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_OVERLAP, 6);
+    SOURCES_INVALID(sources_map[12].type = 12u,
+                    LAPISID_NPT_SOURCES_DEVICE_CUT_MALFORMED, 1);
+
+    /* Every class loses the pages: legacy, runtime services memory in the
+     * RAM class, firmware data; in UnusableMemory nothing changes. */
+    sources_reset_map();
+    sources_cut(0, UINT64_C(0xa0000), UINT64_C(0x1000));
+    sources_cut(1, UINT64_C(0xb0180000), UINT64_C(0x10));
+    sources_cut(2, UINT64_C(0xcc000000), UINT64_C(0x1000));
+    sources_cut(3, UINT64_C(0xb0400000), UINT64_C(0x1000));
+    sources_cut_count = 4;
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES + 3u) == 0);
+    REQUIRE(memcmp(sources_out, sources_expected,
+                   sizeof(sources_expected[0])) == 0);
+    REQUIRE(sources_range_is(1, UINT64_C(0x9f000), UINT64_C(0x1000), 3, 0) == 0);
+    REQUIRE(sources_range_is(2, UINT64_C(0xa1000), UINT64_C(0x5f000), 3, 0) == 0);
+    REQUIRE(memcmp(&sources_out[3], &sources_expected[2],
+                   sizeof(sources_expected[0])) == 0);
+    REQUIRE(sources_range_is(4, UINT64_C(0x8100000), UINT64_C(0xa8080000),
+            7, 1) == 0);
+    REQUIRE(sources_range_is(5, UINT64_C(0xb0181000), UINT64_C(0x17f000),
+            7, 1) == 0);
+    REQUIRE(memcmp(&sources_out[6], &sources_expected[4],
+                   sizeof(sources_expected[0]) * 2u) == 0);
+    REQUIRE(sources_range_is(8, UINT64_C(0xc8000000), UINT64_C(0x4000000),
+            3, 0) == 0);
+    REQUIRE(sources_range_is(9, UINT64_C(0xcc001000), UINT64_C(0x3fff000),
+            3, 0) == 0);
+    REQUIRE(memcmp(&sources_out[10], &sources_expected[7],
+                   sizeof(sources_expected[0]) * 5u) == 0);
+
+    /* RAM under a cut is refused but for RuntimeServicesData; pages that
+     * only border such RAM are fine, and one byte more reaches it. */
+    sources_cut(0, UINT64_C(0x9200000), UINT64_C(0x10));
+    sources_cut_count = 1;
+    for (i = 0; i < sizeof(ram_types) / sizeof(ram_types[0]); ++i) {
+        sources_reset_map();
+        sources_map[7].type = ram_types[i];
+        if (ram_types[i] == LAPISID_EFI_RUNTIME_SERVICES_DATA) {
+            REQUIRE(sources_build_is((const lapisid_npt_source_range *)0,
+                    SOURCES_TEST_RANGES + 1u) == 0);
+            REQUIRE(sources_range_is(3, UINT64_C(0x8100000),
+                    UINT64_C(0x1100000), 7, 1) == 0);
+        } else {
+            REQUIRE(sources_both_refuse(LAPISID_STATUS_AUDIT_REQUIRED,
+                    LAPISID_NPT_SOURCES_RAM_CUT, 7) == 0);
+        }
+    }
+    sources_cut(0, UINT64_C(0xb0200800), UINT64_C(0x10));
+    SOURCES_AUDIT((void)0, LAPISID_NPT_SOURCES_RAM_CUT, 10);
+    sources_cut(0, UINT64_C(0xb04ff800), UINT64_C(0x800));
+    SOURCES_ACCEPTS((void)0, SOURCES_TEST_RANGES);
+    REQUIRE(memcmp(sources_out, sources_expected, sizeof(sources_expected)) == 0);
+    sources_cut(0, UINT64_C(0xb04ff800), UINT64_C(0x801));
+    SOURCES_AUDIT((void)0, LAPISID_NPT_SOURCES_RAM_CUT, 13);
+    sources_cut(0, UINT64_C(0xc7ffffff), 1);
+    SOURCES_AUDIT((void)0, LAPISID_NPT_SOURCES_RAM_CUT, 13);
+    sources_cut(0, UINT64_C(0xc8000000), 1);
+    SOURCES_ACCEPTS((void)0, SOURCES_TEST_RANGES);
+    REQUIRE(sources_range_is(6, UINT64_C(0xc8001000), UINT64_C(0x7fff000),
+            3, 0) == 0);
+
+    /* A cut's pages may border a ledger range but not meet it; the first
+     * such cut is named, after the ledger rule and the descriptors. */
+    sources_reset_map();
+    sources_set(3, UINT64_C(0x100000), UINT64_C(0x7ff0000), SRC_CONV);
+    sources_insert(4, UINT64_C(0x7ff0000), UINT64_C(0x8000000), SRC_RES);
+    sources_cut(0, UINT64_C(0x7fff000), UINT64_C(0x1000));
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES + 1u) == 0);
+    REQUIRE(sources_range_is(2, UINT64_C(0x100000), UINT64_C(0x7ef0000),
+            7, 1) == 0);
+    REQUIRE(sources_range_is(3, UINT64_C(0x7ff0000), UINT64_C(0xf000),
+            3, 0) == 0);
+    REQUIRE(memcmp(&sources_out[4], &sources_expected[3],
+                   sizeof(sources_expected[0]) * 9u) == 0);
+    sources_cut(0, UINT64_C(0x7fff000), UINT64_C(0x1001));
+    REQUIRE(sources_both_refuse(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_DEVICE_IN_LEDGER, 0) == 0);
+    sources_reset_map();
+    sources_cut(0, UINT64_C(0xfd210510), UINT64_C(0x30));
+    sources_cut(1, UINT64_C(0x200004000), UINT64_C(0x10));
+    sources_cut_count = 2;
+    REQUIRE(sources_both_refuse(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_DEVICE_IN_LEDGER, 1) == 0);
+    SOURCES_AUDIT(sources_map[4].type = SRC_NVS,
+                  LAPISID_NPT_SOURCES_LEDGER_NOT_RESERVED, 0);
+    sources_cut(0, UINT64_C(0x9200000), UINT64_C(0x10));
+    SOURCES_AUDIT((void)0, LAPISID_NPT_SOURCES_RAM_CUT, 7);
+
+    /* The most cuts: sixteen ledger ranges, the three fixed ones and
+     * sixteen device cuts, each one page inside low MMIO. */
+    for (i = 0; i < LAPISID_MAX_PROTECTED_RANGES; ++i) {
+        ranges[i].base = SOURCES_LEDGER_A + UINT64_C(0x10000) * i;
+        ranges[i].size = UINT64_C(0x1000);
+    }
+    memset(&sources_other_ledger, 0, sizeof(sources_other_ledger));
+    REQUIRE(lapisid_page_ledger_initialize(ranges,
+            LAPISID_MAX_PROTECTED_RANGES, LAPISID_BACKEND_SVM, 48, 2,
+            sources_other_records, NPT_TEST_RECORDS,
+            &sources_other_ledger) == LAPISID_STATUS_OK);
+    sources_reset_map();
+    for (i = 0; i < LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS; ++i)
+        sources_cut(i, UINT64_C(0xd0001000) + UINT64_C(0x10000) * i,
+                    UINT64_C(0x1000));
+    sources_cut_count = LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS;
+    REQUIRE(sources_build_is_at(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_other_ledger, LAPISID_NPT_MAX_REGIONS,
+            (const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES + LAPISID_MAX_PROTECTED_RANGES + 1u +
+            LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS) == 0);
+    REQUIRE(memcmp(&sources_out[19], &sources_expected[3],
+                   sizeof(sources_expected[0]) * 4u) == 0);
+    REQUIRE(sources_range_is(23, UINT64_C(0xd0000000), UINT64_C(0x1000),
+            1, 0) == 0);
+    for (i = 1; i < LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS; ++i)
+        REQUIRE(sources_range_is(23u + i,
+                UINT64_C(0xd0002000) + UINT64_C(0x10000) * (i - 1u),
+                UINT64_C(0xf000), 1, 0) == 0);
+    REQUIRE(sources_range_is(39, UINT64_C(0xd00f2000), UINT64_C(0x2ec4e000),
+            1, 0) == 0);
+    REQUIRE(memcmp(&sources_out[40], &sources_expected[8],
+                   sizeof(sources_expected[0]) * 3u) == 0);
+    REQUIRE(sources_range_is(43, SOURCES_LEDGER_B, SOURCES_LEDGER_B_SIZE,
+            3, 0) == 0);
+    REQUIRE(memcmp(&sources_out[44], &sources_expected[11],
+                   sizeof(sources_expected[0])) == 0);
+    return 0;
+}
+
+/* The regions become the first count sources, PAT index 0. */
+static void sources_regions_from_out(uint32_t count)
+{
+    uint32_t i;
+    memset(sources_regions, 0, sizeof(sources_regions));
+    for (i = 0; i < count; ++i) {
+        sources_regions[i].base = sources_out[i].base;
+        sources_regions[i].size = sources_out[i].size;
+        sources_regions[i].permissions = sources_out[i].permissions;
+        sources_regions[i].writable_executable_audited =
+            sources_out[i].writable_executable_audited;
+    }
+    sources_region_count = count;
+}
+
+/* Borders the other tests leave open: empty arrays strictly inside another
+ * array, the first two descriptors overlapping, descriptors that cross 4
+ * GBytes or TOP_MEM2 into the HyperTransport hole, a device cut that starts
+ * where a ledger range ends, a region inside bytes that are not present,
+ * and check at the largest counts. */
+static int test_npt_sources_borders(void)
+{
+    lapisid_npt_sources_report report;
+    uint32_t count = UINT32_C(0x5a5a);
+    uint32_t i;
+    REQUIRE(sources_setup() == 0);
+
+    /* An empty array strictly inside another overlaps nothing: no device
+     * cut 16 bytes into the sources, no source 24 bytes into the
+     * descriptors. Both builds fail only for the capacity. */
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            &sources_alias.cuts[1], 0, sources_alias.sources, 4, &count,
+            &report) == LAPISID_STATUS_UNSUPPORTED);
+    REQUIRE(report.reason == LAPISID_NPT_SOURCES_TOO_MANY_RANGES &&
+            count == UINT32_C(0x5a5a));
+    REQUIRE(lapisid_npt_sources_build(&sources_capability, &sources_zones,
+            &sources_mtrr, &sources_ledger, sources_map, sources_map_count,
+            sources_cuts, 0,
+            (lapisid_npt_source_range *)(void *)&sources_map[1], 0, &count,
+            &report) == LAPISID_STATUS_UNSUPPORTED);
+    REQUIRE(report.reason == LAPISID_NPT_SOURCES_TOO_MANY_RANGES &&
+            count == UINT32_C(0x5a5a));
+    REQUIRE(memcmp(sources_map, sources_map_fixture,
+                   sizeof(sources_map_fixture)) == 0);
+
+    /* The second descriptor overlapping the first. */
+    SOURCES_INVALID(sources_map[1].physical_start -= UINT64_C(0x1000),
+                    LAPISID_NPT_SOURCES_DESCRIPTOR_OVERLAP, 1);
+
+    /* ReservedMemoryType from the MMIO zone across 4 GBytes into DRAM: low
+     * MMIO below 4 GBytes, firmware data above. */
+    sources_reset_map();
+    sources_set(20, UINT64_C(0xff000000), UINT64_C(0x100001000), SRC_RES);
+    sources_set(21, UINT64_C(0x100001000), UINT64_C(0x200000000), SRC_CONV);
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES + 1u) == 0);
+    REQUIRE(memcmp(sources_out, sources_expected,
+                   sizeof(sources_expected[0]) * 10u) == 0);
+    REQUIRE(sources_range_is(10, UINT64_C(0x100000000), UINT64_C(0x1000),
+            3, 0) == 0);
+    REQUIRE(sources_range_is(11, UINT64_C(0x100001000), UINT64_C(0xfffff000),
+            7, 1) == 0);
+    REQUIRE(memcmp(&sources_out[12], &sources_expected[11],
+                   sizeof(sources_expected[0])) == 0);
+
+    /* DRAM up to the HyperTransport hole: ReservedMemoryType across
+     * TOP_MEM2 into the hole is firmware data below it and not present in
+     * it. */
+    zones_set(&sources_zones, ZONES_TEST_TOP_MEM,
+              LAPISID_HYPERTRANSPORT_HOLE_BASE, 48);
+    sources_reset_map();
+    sources_set(SOURCES_TEST_DESCRIPTORS, UINT64_C(0xfcfffff000),
+                UINT64_C(0xfd00001000), SRC_RES);
+    sources_map_count = SOURCES_TEST_DESCRIPTORS + 1u;
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES + 1u) == 0);
+    REQUIRE(memcmp(sources_out, sources_expected,
+                   sizeof(sources_expected)) == 0);
+    REQUIRE(sources_range_is(SOURCES_TEST_RANGES, UINT64_C(0xfcfffff000),
+            UINT64_C(0x1000), 3, 0) == 0);
+    zones_set(&sources_zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 48);
+
+    /* A device cut may start where a ledger range ends. */
+    sources_reset_map();
+    sources_map[5].type = LAPISID_EFI_RUNTIME_SERVICES_DATA;
+    sources_cut(0, SOURCES_LEDGER_A + SOURCES_LEDGER_A_SIZE, UINT64_C(0x1000));
+    sources_cut_count = 1;
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES) == 0);
+    REQUIRE(memcmp(sources_out, sources_expected,
+                   sizeof(sources_expected[0]) * 3u) == 0);
+    REQUIRE(sources_range_is(3, UINT64_C(0x8101000), UINT64_C(0xa81ff000),
+            7, 1) == 0);
+    REQUIRE(memcmp(&sources_out[4], &sources_expected[4],
+                   sizeof(sources_expected[0]) * 8u) == 0);
+    sources_cut_count = 0;
+
+    /* A region that starts inside bytes that are not present. */
+    sources_reset_map();
+    sources_reset_regions();
+    sources_regions[SOURCES_TEST_REGIONS].base = UINT64_C(0x440001000);
+    sources_regions[SOURCES_TEST_REGIONS].size = UINT64_C(0x1000);
+    sources_regions[SOURCES_TEST_REGIONS].permissions = 3;
+    sources_region_count = SOURCES_TEST_REGIONS + 1u;
+    REQUIRE(sources_check_is(LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, SOURCES_TEST_REGIONS) == 0);
+    sources_reset_regions();
+
+    /* Check at the largest counts: sixteen device cuts, the most
+     * descriptors, the most regions. */
+    for (i = 0; i < LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS; ++i)
+        sources_cut(i, UINT64_C(0xd0000000) + UINT64_C(0x1000) * i,
+                    UINT64_C(0x1000));
+    sources_cut_count = LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS;
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0,
+            SOURCES_TEST_RANGES) == 0);
+    sources_regions_from_out(SOURCES_TEST_RANGES);
+    REQUIRE(sources_check_is(LAPISID_STATUS_OK, LAPISID_NPT_SOURCES_OK,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    sources_cut_count = 0;
+    for (i = 0; i < LAPISID_NPT_SOURCES_MAX_DESCRIPTORS - 2u; ++i) {
+        const uint64_t start = UINT64_C(0x100000) + UINT64_C(0x1000) * i;
+        sources_set(i, start, start + UINT64_C(0x1000), SRC_CONV);
+    }
+    sources_set(i, SOURCES_LEDGER_A, SOURCES_LEDGER_A + SOURCES_LEDGER_A_SIZE,
+                SRC_RES);
+    sources_set(i + 1u, SOURCES_LEDGER_B,
+                SOURCES_LEDGER_B + SOURCES_LEDGER_B_SIZE, SRC_RES);
+    sources_use(LAPISID_NPT_SOURCES_MAX_DESCRIPTORS);
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0, 5) == 0);
+    sources_regions_from_out(5);
+    REQUIRE(sources_check_is(LAPISID_STATUS_OK, LAPISID_NPT_SOURCES_OK,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    for (i = 0; i < LAPISID_NPT_MAX_REGIONS - 4u; ++i) {
+        const uint64_t start = UINT64_C(0x100000) + UINT64_C(0x1000) * i;
+        sources_set(i, start, start + UINT64_C(0x1000),
+                    (i & 1u) == 0 ? SRC_CONV : SRC_NVS);
+    }
+    sources_set(i, SOURCES_LEDGER_A, SOURCES_LEDGER_A + SOURCES_LEDGER_A_SIZE,
+                SRC_RES);
+    sources_set(i + 1u, SOURCES_LEDGER_B,
+                SOURCES_LEDGER_B + SOURCES_LEDGER_B_SIZE, SRC_RES);
+    sources_use(LAPISID_NPT_MAX_REGIONS - 2u);
+    REQUIRE(sources_build_is((const lapisid_npt_source_range *)0,
+            LAPISID_NPT_MAX_REGIONS) == 0);
+    sources_regions_from_out(LAPISID_NPT_MAX_REGIONS);
+    REQUIRE(sources_check_is(LAPISID_STATUS_OK, LAPISID_NPT_SOURCES_OK,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    return 0;
+}
+
+static int test_npt_sources(void)
+{
+    REQUIRE(test_npt_sources_build() == 0);
+    REQUIRE(test_npt_sources_arguments() == 0);
+    REQUIRE(test_npt_sources_refusals() == 0);
+    REQUIRE(test_npt_sources_limits() == 0);
+    REQUIRE(test_npt_sources_check() == 0);
+    REQUIRE(test_npt_sources_device_cuts() == 0);
+    REQUIRE(test_npt_sources_borders() == 0);
+    return 0;
+}
+
 int main(void)
 {
     REQUIRE(test_uuid() == 0);
@@ -12217,8 +14351,9 @@ int main(void)
     REQUIRE(test_npt_regions_build() == 0);
     REQUIRE(test_npt_regions_check() == 0);
     REQUIRE(test_memory_zones() == 0);
+    REQUIRE(test_npt_sources() == 0);
     REQUIRE(test_latency_policy() == 0);
     REQUIRE(test_uefi_exit_status() == 0);
-    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser (synthetic tables) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published), MTRR memory-type map, NPT region list and DRAM/MMIO zones (synthetic MTRR, TOP_MEM and IORR values; no MSR access), latency statistics/budget and UEFI exit status (not hardware activation)");
+    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser (synthetic tables) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published), MTRR memory-type map, NPT region list, DRAM/MMIO zones and UEFI memory-map classes (synthetic MTRR, TOP_MEM, IORR, memory-map and device-range values; no MSR or firmware access), latency statistics/budget and UEFI exit status (not hardware activation)");
     return 0;
 }
