@@ -250,8 +250,9 @@ typedef struct {
  *    Neither ApicIdSize nor the number of packages is bound to the profile.
  *    So a capture that leaves out a whole package, or one whose ApicIdSize
  *    is larger than the hardware's and merges packages that each miss LPs,
- *    still passes; only the platform layer that enumerates the LPs can
- *    rule that out.
+ *    still passes here. lapisid_svm_firmware_lp_match (firmware_lp_match.h)
+ *    refuses both against the firmware's own LP lists, which the platform
+ *    layer must copy and pass to it.
  * Reserved CPUID bits are not interpreted. Some hardware sets them; for
  * example, the lab's Family 19h Model 21h part reports Fn8000_000A_EDX bit 11
  * set. They still take part in the uniformity comparison.

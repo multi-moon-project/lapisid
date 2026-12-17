@@ -664,3 +664,76 @@ Setelah penyalinan ke live: 7 file live lama dicadangkan ke `lapisid-work/live_b
 | `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+## GATE4-01 (a) — pencocokan capture dengan daftar LP firmware, host-side (2026-12-17)
+
+Pemilik memilih (2026-12-16) menutup GATE4-01 lewat (a) pencocokan capture dengan daftar LP firmware lebih dulu, lalu (b) profil v2 bertanda tangan. Potongan ini mengerjakan bagian (a) yang dapat diuji host-side: fungsi murni yang membandingkan capture yang diterima gate dengan salinan daftar MP services dan struktur prosesor MADT. Platform layer yang menyalin daftar itu di UEFI dan parser MADT belum ada.
+
+### Pemeriksaan sebelum perubahan
+
+- Kode yang dibaca: `svm_capability.{h,c}` (urutan gate, identitas LP, aturan package `packages_are_whole`) serta fixture dan test topologi gate (`svm_test_packages`, `svm_test_move_lp`). Pencocokan memakai aturan package gate yang sama: x2APIC ID di atas ApicIdSize LP 0. ApicIdSize 0 menjadikan setiap LP package sendiri.
+- **Sumber.** uefi.org menolak unduhan otomatis halaman HTML ACPI 6.5 dan PDF PI 1.8 serta ACPI 6.5 (HTTP 403). Pemblokiran itu tidak diakali. Definisi diambil dari EDK2 dan ACPICA yang dipaku per commit (`docs/18` §10.2). Berkasnya diunduh ke direktori kerja sementara di luar repo, dan yang masuk repo hanya fakta yang dikutip.
+- Dua hal dari implementasi referensi memengaruhi desain:
+  - EDK2 mengisi ProcessorId dengan APIC ID utuh, walaupun teks header masih menyebut "only the lower 8 bits". Karena itu ProcessorId dibandingkan dalam 64 bit.
+  - EDK2 menurunkan Location dari field topologi CPUID. Karena itu aturan package adalah cek konsistensi, bukan bukti independen untuk ApicIdSize.
+- Tidak ada defect di kode lama yang dibaca.
+
+### Yang diimplementasikan
+
+- **`lapisid_svm_firmware_lp_match`** (`src/vmm/svm/firmware_lp_match.{h,c}`), dengan record `lapisid_firmware_processor` (ProcessorId, StatusFlag, Location.Package) dan `lapisid_madt_processor` (tipe, APIC ID, Flags), serta laporan dengan alasan, indeks LP dan indeks entri firmware. Urutan dan status ada di `docs/18` §10.3. Secara ringkas:
+  - prosesor enabled di MADT harus tepat sama dengan LP yang di-capture, masing-masing disebut sekali;
+  - MP services harus mendaftar LP yang sama dalam urutan capture, semuanya enabled dan healthy, dengan satu BSP;
+  - pengelompokan package firmware harus sama dengan gate;
+  - struktur yang tidak enabled tetapi Online Capable ditolak;
+  - nilai reserved ditolak.
+- **Build.** Ketiga script (`test-native.sh`, `test-native-msvc-target.sh`, `compile-check.sh`) mengompilasi file baru.
+- **Dokumentasi.**
+  - Komentar `svm_capability.h`: catatan topologi gate kini merujuk ke pencocokan.
+  - Komentar `vmcb.h`: INIT/SIPI guest, baik ditujukan ke satu APIC ID maupun broadcast, tidak boleh mencapai APIC fisik.
+  - `docs/18` (judul, status, §7 dan §10 baru), `docs/02` §2, dan `CHECKPOINT.md`.
+
+### Bukti
+
+- **Test.** `test_svm_firmware_lp_match` dan helper `fw_match_overlaps`. Jumlah `REQUIRE` naik dari 1910 ke 2017, dan fungsi test dari 47 ke 48. Cakupannya ada di `docs/18` §10.6. Dua kasus GATE4-01 dipaku: gate meloloskan capture itu, dan pencocokan menolaknya.
+  - Satu package dari dua.
+  - ApicIdSize 5 yang menggabungkan ID 0..7 dan 10h..17h.
+  - Dua daftar firmware yang sama-sama setuju dengan capture yang salah tetap lolos. Batas ini dipaku sebagai test dan dicatat sebagai risiko.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_fwlp.py`, di luar repo. Ada 70 mutan, dan semuanya mati dengan verdict identik di Clang 16.0.6 dan GCC 13.2.0. Satu di antaranya mati karena akses NULL (capture NULL).
+  - Percobaan pertama memakai `python -I` dan tidak menjalankan satu mutan pun. Mode isolasi tidak memasukkan direktori runner ke `sys.path`, sehingga impor modul dasarnya gagal, dan `tail` di akhir perintah menyembunyikan exit status. Run diulang tanpa `-I`, karena runner adalah script sendiri di direktori yang hanya berisi script itu.
+  - Empat celah test ditemukan saat merencanakan mutan dan ditutup sebelum run: capture LP 1 yang mengulang LP 0, selisih package di LP 1, ApicIdSize 8, dan MADT kosong dengan `report` di atas byte-nya.
+  - Pemeriksaan `size == 0` di helper overlap dihapus, karena tidak pernah benar.
+- **Catatan alat.** `tests/unit/test_native.c` di working tree memakai CRLF dari checkout Git (`core.autocrlf=true`), sedangkan file sumber lain LF. Commit menormalkan keduanya ke LF. `grep` di Git Bash tidak dapat dipakai untuk menghitung CR, karena membaca dalam mode teks. Penghitungan dilakukan dengan Python.
+
+### Risiko dan belum diimplementasikan
+
+- **Belum ada sumber data nyata.** Platform layer yang memanggil `GetNumberOfProcessors`/`GetProcessorInfo` belum ada, parser MADT dengan batas juga belum ada, dan keputusan launch (`lapisid_vmcb_check_launch`) belum menuntut bukti pencocokan (`docs/18` §10.5).
+- **Firmware dipercaya.** Prosesor yang dihilangkan kedua daftar tidak terdeteksi. Kewajiban runtime di `vmcb.h`: INIT/SIPI guest tidak boleh mencapai APIC fisik.
+- **ApicIdSize belum terikat ke model.** Pada firmware turunan EDK2, aturan package hanya cek konsistensi. Pengikatan ke model lab menunggu (b) profil v2.
+- **MADT lab belum pernah dibaca.** Struktur duplikat untuk satu APIC ID ditolak (`AUDIT_REQUIRED`), dan bit 1 pada struktur yang tidak enabled ditolak (`UNSUPPORTED`). Bila firmware lab melakukan salah satunya, launch ditolak sampai diaudit.
+- **Teks spesifikasi belum dibaca.** Fakta berasal dari implementasi referensi dan dapat dicocokkan pemilik dengan salinan spesifikasi.
+- **Berikutnya.** Parser MADT dengan batas, lalu GATE4-01 (b) profil v2. Region dari memory map UEFI dan MTRR tanpa halaman local APIC, serta kewajiban NXE/PAT/LA57 host, tetap menunggu.
+- **Tidak berubah.** Keputusan IOIO_PROT (`docs/18` §8.8) dan IOMMU/DMA.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, sebelum penyalinan ke live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Setelah penyalinan ke live: 10 file live lama dicadangkan ke `lapisid-work/live_backup_20` beserta SHA-256-nya (dua file baru belum ada di live). Lalu `diff -rq` menunjukkan live identik byte dengan staging (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`). Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`. Ketiga run native mencetak baris PASS yang menyebut pencocokan daftar LP firmware.
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |

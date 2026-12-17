@@ -155,7 +155,11 @@ typedef struct {
  *   state, takes the SIPI vector from the guest's ICR write (the x2APIC
  *   ICR, MSR 830h, through the MSRPM, or the xAPIC ICR page through the
  *   NPT), and only then resumes the guest. R_INIT is cleared again on
- *   teardown.
+ *   teardown. No guest INIT or SIPI, sent to one APIC ID or broadcast,
+ *   reaches the physical APIC: the firmware lists prove only which
+ *   processors existed at launch (firmware_lp_match.h), and a processor
+ *   both lists leave out, but present and parked, would start natively,
+ *   outside LapisID.
  * - NMI. That STGI window also delivers any NMI held since the #VMEXIT to
  *   the host IDT (Tables 15-10 and 15-13); the host hands it back to the
  *   guest instead of dropping it, as it does an NMI whose delivery the

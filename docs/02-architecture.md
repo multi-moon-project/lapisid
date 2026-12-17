@@ -31,6 +31,7 @@ Untuk tanpa antarmuka hypervisor:
 - Nilai tersebut tidak diseragamkan menjadi nol. Perilaku leaf di luar rentang dasar prosesor berbeda antar implementasi dan harus mengikuti capture yang tepat.
 - Capture dilakukan di bawah seluruh lapisan hypervisor bila memungkinkan. Capture yang menunjukkan bit CPUID leaf 1 ECX[31] aktif tidak dapat diklaim sebagai capture tanpa hypervisor.
 - Semua LP diverifikasi terhadap referensi. Campuran model atau microcode ditolak sampai tersedia tabel topology yang sesuai, bukan dijawab berbeda secara acak.
+- Himpunan LP yang di-capture dicocokkan dengan daftar LP milik firmware (UEFI MP services dan MADT). Prosesor yang tidak di-capture, disabled, tidak sehat, atau dapat dinyalakan setelah launch ditolak (`src/vmm/svm/firmware_lp_match.c`, host-side; platform layer yang menyalin daftar itu belum ada).
 - Subleaf interface yang belum direkam menghasilkan audit-required; subleaf nol tidak boleh dipakai untuk menebaknya.
 - Synthetic MSR `0x40000000..0x400000ff` menghasilkan `#GP(0)` melalui backend. Ini bukan return zero atau passthrough yang mengandalkan nilai MSR induk.
 - Hasil auditing APIC/PMU harus menunjukkan field yang dapat diemulasikan, diteruskan, atau ditolak secara eksplisit.
