@@ -67,6 +67,14 @@ static uint32_t address_bits_for(const lapisid_svm_capability *capability)
         LAPISID_NPT_ADDRESS_BITS_MAX;
 }
 
+uint32_t lapisid_npt_space_address_bits(
+    const lapisid_svm_capability *capability)
+{
+    if (lapisid_svm_capability_check(capability) != LAPISID_STATUS_OK)
+        return 0;
+    return address_bits_for(capability);
+}
+
 /* Overflow-free test for two non-empty byte ranges. */
 static int bytes_overlap(const void *a, size_t a_size, const void *b,
                          size_t b_size)

@@ -113,6 +113,12 @@ typedef struct {
     int built;
 } lapisid_npt_space;
 
+/* The width below which build maps regions: the smallest of the
+ * capability's effective width, its guest width and 48. 0 for a capability
+ * that fails lapisid_svm_capability_check. Reads only. */
+uint32_t lapisid_npt_space_address_bits(
+    const lapisid_svm_capability *capability);
+
 /*
  * Inputs common to required_tables and build. Checked in this order, with
  * the first failure deciding the status:

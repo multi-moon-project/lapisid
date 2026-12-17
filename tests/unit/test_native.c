@@ -12,6 +12,7 @@
 #include "../../src/vmm/svm/firmware_lp_match.h"
 #include "../../src/vmm/svm/vmcb.h"
 #include "../../src/vmm/svm/npt_space.h"
+#include "../../src/vmm/svm/npt_regions.h"
 #include "../../src/vmm/svm/permission_maps.h"
 #include "../../src/vmm/vmexit/dispatch_policy.h"
 #include "../../src/vmm/vmexit/latency_policy.h"
@@ -9205,6 +9206,1644 @@ static int test_vmcb_check_launch(void)
     return 0;
 }
 
+/* MTRR memory-type map and NPT region list (docs/18 section 13). The MTRR
+ * values are synthetic, in the shape AMD firmware programs, not a capture:
+ * WB conventional memory, UC legacy video, WP and UC option ROM space and a
+ * WP BIOS in the fixed ranges; WB variable ranges over the low 3.25 GBytes,
+ * a WC frame buffer above them and UC as the default type; TOP_MEM2 at 17
+ * GBytes with Tom2ForceMemTypeWB. */
+#define MTRR_TEST_SYSCFG UINT64_C(0x00740000) /* MtrrFixDramEn, MtrrVarDramEn, MtrrTom2En, Tom2ForceMemTypeWB */
+#define MTRR_TEST_APIC UINT64_C(0xfee00000)
+#define MTRR_TEST_LIMIT (UINT64_C(1) << 48)
+#define MTRR_TEST_RUNS 10u
+#define MTRR_TEST_SOURCES 8u
+#define MTRR_TEST_REGIONS 11u
+#define MTRR_TEST_TABLES 23u
+#define MTRR_UC LAPISID_MEMORY_TYPE_UC
+#define MTRR_WC LAPISID_MEMORY_TYPE_WC
+#define MTRR_WT LAPISID_MEMORY_TYPE_WT
+#define MTRR_WP LAPISID_MEMORY_TYPE_WP
+#define MTRR_WB LAPISID_MEMORY_TYPE_WB
+#define MTRR_PAIRS(runs) ((uint32_t)(sizeof(runs) / sizeof((runs)[0]) / 2u))
+
+/* Expected runs as (start, type) pairs: the fixture's. */
+static const uint64_t mtrr_runs_fixture[] = {
+    UINT64_C(0x000000000), MTRR_WB, UINT64_C(0x0000a0000), MTRR_UC,
+    UINT64_C(0x0000c0000), MTRR_WP, UINT64_C(0x0000cc000), MTRR_UC,
+    UINT64_C(0x0000f0000), MTRR_WP, UINT64_C(0x000100000), MTRR_WB,
+    UINT64_C(0x0d0000000), MTRR_WC, UINT64_C(0x0d8000000), MTRR_UC,
+    UINT64_C(0x100000000), MTRR_WB, UINT64_C(0x440000000), MTRR_UC
+};
+/* MTRRdefType.E clear. */
+static const uint64_t mtrr_runs_disabled[] = {UINT64_C(0), MTRR_UC};
+/* No fixed ranges in effect: variable range 0 is WB from 0. */
+static const uint64_t mtrr_runs_no_fixed[] = {
+    UINT64_C(0x000000000), MTRR_WB, UINT64_C(0x0d0000000), MTRR_WC,
+    UINT64_C(0x0d8000000), MTRR_UC, UINT64_C(0x100000000), MTRR_WB,
+    UINT64_C(0x440000000), MTRR_UC
+};
+/* No WB above 4 GBytes through TOP_MEM2. */
+static const uint64_t mtrr_runs_no_tom2[] = {
+    UINT64_C(0x000000000), MTRR_WB, UINT64_C(0x0000a0000), MTRR_UC,
+    UINT64_C(0x0000c0000), MTRR_WP, UINT64_C(0x0000cc000), MTRR_UC,
+    UINT64_C(0x0000f0000), MTRR_WP, UINT64_C(0x000100000), MTRR_WB,
+    UINT64_C(0x0d0000000), MTRR_WC, UINT64_C(0x0d8000000), MTRR_UC
+};
+/* TOP_MEM2 at or above 2^48: WB from 4 GBytes to the end. */
+static const uint64_t mtrr_runs_tom2_end[] = {
+    UINT64_C(0x000000000), MTRR_WB, UINT64_C(0x0000a0000), MTRR_UC,
+    UINT64_C(0x0000c0000), MTRR_WP, UINT64_C(0x0000cc000), MTRR_UC,
+    UINT64_C(0x0000f0000), MTRR_WP, UINT64_C(0x000100000), MTRR_WB,
+    UINT64_C(0x0d0000000), MTRR_WC, UINT64_C(0x0d8000000), MTRR_UC,
+    UINT64_C(0x100000000), MTRR_WB
+};
+/* TOP_MEM2 one 8-MByte unit above 4 GBytes. */
+static const uint64_t mtrr_runs_tom2_unit[] = {
+    UINT64_C(0x000000000), MTRR_WB, UINT64_C(0x0000a0000), MTRR_UC,
+    UINT64_C(0x0000c0000), MTRR_WP, UINT64_C(0x0000cc000), MTRR_UC,
+    UINT64_C(0x0000f0000), MTRR_WP, UINT64_C(0x000100000), MTRR_WB,
+    UINT64_C(0x0d0000000), MTRR_WC, UINT64_C(0x0d8000000), MTRR_UC,
+    UINT64_C(0x100000000), MTRR_WB, UINT64_C(0x100800000), MTRR_UC
+};
+/* A WT range over the first 2 GBytes: WT with only WB gives WT. */
+static const uint64_t mtrr_runs_wt[] = {
+    UINT64_C(0x000000000), MTRR_WB, UINT64_C(0x0000a0000), MTRR_UC,
+    UINT64_C(0x0000c0000), MTRR_WP, UINT64_C(0x0000cc000), MTRR_UC,
+    UINT64_C(0x0000f0000), MTRR_WP, UINT64_C(0x000100000), MTRR_WT,
+    UINT64_C(0x080000000), MTRR_WB, UINT64_C(0x0d0000000), MTRR_WC,
+    UINT64_C(0x0d8000000), MTRR_UC, UINT64_C(0x100000000), MTRR_WB,
+    UINT64_C(0x440000000), MTRR_UC
+};
+/* A UC range over C0000000h..CFFFFFFFh: UC with WB (and WT) gives UC. */
+static const uint64_t mtrr_runs_uc[] = {
+    UINT64_C(0x000000000), MTRR_WB, UINT64_C(0x0000a0000), MTRR_UC,
+    UINT64_C(0x0000c0000), MTRR_WP, UINT64_C(0x0000cc000), MTRR_UC,
+    UINT64_C(0x0000f0000), MTRR_WP, UINT64_C(0x000100000), MTRR_WB,
+    UINT64_C(0x0c0000000), MTRR_UC, UINT64_C(0x0d0000000), MTRR_WC,
+    UINT64_C(0x0d8000000), MTRR_UC, UINT64_C(0x100000000), MTRR_WB,
+    UINT64_C(0x440000000), MTRR_UC
+};
+/* A UC 4-KByte range at C0000000h inside WB memory, for the APIC page. */
+static const uint64_t mtrr_runs_apic_range[] = {
+    UINT64_C(0x000000000), MTRR_WB, UINT64_C(0x0000a0000), MTRR_UC,
+    UINT64_C(0x0000c0000), MTRR_WP, UINT64_C(0x0000cc000), MTRR_UC,
+    UINT64_C(0x0000f0000), MTRR_WP, UINT64_C(0x000100000), MTRR_WB,
+    UINT64_C(0x0c0000000), MTRR_UC, UINT64_C(0x0c0001000), MTRR_WB,
+    UINT64_C(0x0d0000000), MTRR_WC, UINT64_C(0x0d8000000), MTRR_UC,
+    UINT64_C(0x100000000), MTRR_WB, UINT64_C(0x440000000), MTRR_UC
+};
+/* A UC 4-KByte range at 4 GBytes: a variable range overrides the default
+ * WB below TOP_MEM2, and the UC run from D8000000h goes on through it. */
+static const uint64_t mtrr_runs_tom2_hole[] = {
+    UINT64_C(0x000000000), MTRR_WB, UINT64_C(0x0000a0000), MTRR_UC,
+    UINT64_C(0x0000c0000), MTRR_WP, UINT64_C(0x0000cc000), MTRR_UC,
+    UINT64_C(0x0000f0000), MTRR_WP, UINT64_C(0x000100000), MTRR_WB,
+    UINT64_C(0x0d0000000), MTRR_WC, UINT64_C(0x0d8000000), MTRR_UC,
+    UINT64_C(0x100001000), MTRR_WB, UINT64_C(0x440000000), MTRR_UC
+};
+
+/* What the guest may reach in the fixture: conventional memory below the
+ * EBDA, option ROMs and BIOS, RAM to 3.125 GBytes in two adjacent ranges,
+ * the frame buffer, the I/O APIC and local APIC area, RAM from 4 to 17
+ * GBytes and an MMIO range above it. */
+static const lapisid_npt_source_range mtrr_source_list[MTRR_TEST_SOURCES] = {
+    {UINT64_C(0x000000000), UINT64_C(0x00009f000), 7, 1, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x0000c0000), UINT64_C(0x000040000), 5, 0, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x000100000), UINT64_C(0x0bff00000), 7, 1, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x0c0000000), UINT64_C(0x008000000), 7, 1, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x0d0000000), UINT64_C(0x010000000), 3, 0, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x0fec00000), UINT64_C(0x000400000), 3, 0, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x100000000), UINT64_C(0x340000000), 7, 1, {0, 0, 0, 0, 0, 0}},
+    {UINT64_C(0x440000000), UINT64_C(0x010000000), 3, 0, {0, 0, 0, 0, 0, 0}}
+};
+
+/* The regions with the example host PAT (PA0 WB, PA1 WC): the option ROM
+ * and BIOS range cut at its WP/UC/WP runs, the two RAM ranges joined, the
+ * frame buffer cut at its WC/UC runs with PAT index 1 for WC, and the local
+ * APIC page cut out. */
+static const lapisid_npt_region mtrr_expected_regions[MTRR_TEST_REGIONS] = {
+    {UINT64_C(0x000000000), UINT64_C(0x00009f000), 7, 0, 1, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0000c0000), UINT64_C(0x00000c000), 5, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0000cc000), UINT64_C(0x000024000), 5, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0000f0000), UINT64_C(0x000010000), 5, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000100000), UINT64_C(0x0c7f00000), 7, 0, 1, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0d0000000), UINT64_C(0x008000000), 3, 1, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0d8000000), UINT64_C(0x008000000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0fec00000), UINT64_C(0x000200000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0fee01000), UINT64_C(0x0001ff000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x100000000), UINT64_C(0x340000000), 7, 0, 1, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x440000000), UINT64_C(0x010000000), 3, 0, 0, {0, 0, 0, 0, 0}}
+};
+
+static lapisid_mtrr_lp_capture mtrr_captures[2];
+static lapisid_mtrr_lp_capture mtrr_captures_before[2];
+static lapisid_mtrr_map mtrr_test_map;
+static lapisid_mtrr_map mtrr_tamper;
+static lapisid_npt_source_range mtrr_sources[LAPISID_NPT_MAX_REGIONS + 1u];
+static lapisid_npt_region mtrr_check_regions[16];
+
+/* One storage, so that an output can be placed over an input. */
+static union {
+    lapisid_mtrr_map map;
+    lapisid_svm_capability capability;
+    lapisid_svm_lp_capture svm[2];
+    lapisid_mtrr_lp_capture mtrr[2];
+    lapisid_npt_region regions[16];
+    lapisid_npt_source_range sources[16];
+    lapisid_mtrr_map_report report;
+    uint32_t count;
+} mtrr_alias;
+
+/* One LP's MTRRs and APIC_BASE as the fixture has them. */
+static void mtrr_test_lp(lapisid_mtrr_lp_capture *capture, uint64_t apic_base)
+{
+    memset(capture, 0, sizeof(*capture));
+    capture->mtrr_cap = UINT64_C(0x508);              /* VCNT 8, FIX, WC */
+    capture->mtrr_def_type = UINT64_C(0xc00);         /* E, FE, default UC */
+    capture->fixed[0] = UINT64_C(0x0606060606060606);  /* 00000h: WB */
+    capture->fixed[1] = UINT64_C(0x0606060606060606);  /* 80000h: WB */
+    capture->fixed[3] = UINT64_C(0x0505050505050505);  /* C0000h: WP */
+    capture->fixed[4] = UINT64_C(0x0000000005050505);  /* C8000h: WP; CC000h: UC */
+    capture->fixed[9] = UINT64_C(0x0505050505050505);  /* F0000h: WP */
+    capture->fixed[10] = UINT64_C(0x0505050505050505); /* F8000h: WP */
+    capture->variable_base[0] = UINT64_C(0x0000000000000006);
+    capture->variable_mask[0] = UINT64_C(0x0000ffff80000800); /* 2 GBytes WB at 0 */
+    capture->variable_base[1] = UINT64_C(0x0000000080000006);
+    capture->variable_mask[1] = UINT64_C(0x0000ffffc0000800); /* 1 GByte WB */
+    capture->variable_base[2] = UINT64_C(0x00000000c0000006);
+    capture->variable_mask[2] = UINT64_C(0x0000fffff0000800); /* 256 MBytes WB */
+    capture->variable_base[3] = UINT64_C(0x00000000d0000001);
+    capture->variable_mask[3] = UINT64_C(0x0000fffff8000800); /* 128 MBytes WC */
+    capture->top_mem2 = UINT64_C(0x0000000440000000);         /* 17 GBytes */
+    capture->apic_base = apic_base;
+}
+
+/* LP 0 the BSP (APIC_BASE.BSC set), LP 1 an AP, both in xAPIC mode. */
+static void mtrr_reset(void)
+{
+    mtrr_test_lp(&mtrr_captures[0],
+                 MTRR_TEST_APIC | LAPISID_APIC_BASE_AE | LAPISID_APIC_BASE_BSC);
+    mtrr_test_lp(&mtrr_captures[1], MTRR_TEST_APIC | LAPISID_APIC_BASE_AE);
+}
+
+/* The gate's capability for two LPs of the lab model with SYSCFG syscfg on
+ * both, and the fixture's MTRR captures. */
+static int mtrr_fixture(uint64_t syscfg, lapisid_svm_capability *capability)
+{
+    REQUIRE(npt_gate_capability(2, 0, syscfg, capability) == 0);
+    REQUIRE(capability->physical_address_bits == 48 &&
+            capability->effective_physical_address_bits == 48);
+    mtrr_reset();
+    return 0;
+}
+
+/* Variable pair 4 on both LPs. */
+static void mtrr_pair4(uint64_t base, uint64_t mask)
+{
+    mtrr_captures[0].variable_base[4] = base;
+    mtrr_captures[1].variable_base[4] = base;
+    mtrr_captures[0].variable_mask[4] = mask;
+    mtrr_captures[1].variable_mask[4] = mask;
+}
+
+/* Build succeeds with the OK report, writing exactly the map of these runs,
+ * APIC page and mode, which passes lapisid_mtrr_map_check. */
+static int mtrr_build_is(const lapisid_svm_capability *capability,
+                         const uint64_t *pairs, uint32_t count, uint64_t apic,
+                         uint32_t x2apic)
+{
+    static lapisid_mtrr_map expected;
+    lapisid_mtrr_map_report report;
+    uint32_t i;
+    memset(&expected, 0, sizeof(expected));
+    for (i = 0; i < count; ++i) {
+        expected.runs[i].start = pairs[2u * i];
+        expected.runs[i].type = (uint8_t)pairs[2u * i + 1u];
+    }
+    expected.local_apic_base = apic;
+    expected.run_count = count;
+    expected.physical_address_bits = 48;
+    expected.logical_processor_count = 2;
+    expected.x2apic_mode = x2apic;
+    expected.built = 1;
+    memset(&mtrr_test_map, 0xa5, sizeof(mtrr_test_map));
+    report.reason = (lapisid_mtrr_map_reason)99;
+    report.logical_processor_index = 0;
+    REQUIRE(lapisid_mtrr_map_build(capability, svm_captures, mtrr_captures, 2,
+            &mtrr_test_map, &report) == LAPISID_STATUS_OK);
+    REQUIRE(report.reason == LAPISID_MTRR_MAP_OK &&
+            report.logical_processor_index == LAPISID_LP_INDEX_UNKNOWN);
+    REQUIRE(memcmp(&mtrr_test_map, &expected, sizeof(expected)) == 0);
+    REQUIRE(lapisid_mtrr_map_check(&mtrr_test_map) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+/* Build fails with status, reason and LP, with and without a report, and
+ * writes nothing to the map. */
+static int mtrr_build_fails(const lapisid_svm_capability *capability,
+                            uint32_t count, lapisid_status status,
+                            lapisid_mtrr_map_reason reason, uint32_t lp)
+{
+    static unsigned char before[sizeof(lapisid_mtrr_map)];
+    lapisid_mtrr_map_report report;
+    memset(&mtrr_test_map, 0x5a, sizeof(mtrr_test_map));
+    memcpy(before, &mtrr_test_map, sizeof(before));
+    report.reason = (lapisid_mtrr_map_reason)99;
+    report.logical_processor_index = UINT32_C(0x1234);
+    REQUIRE(lapisid_mtrr_map_build(capability, svm_captures, mtrr_captures,
+            count, &mtrr_test_map, &report) == status);
+    REQUIRE(report.reason == reason && report.logical_processor_index == lp);
+    REQUIRE(memcmp(&mtrr_test_map, before, sizeof(before)) == 0);
+    REQUIRE(lapisid_mtrr_map_build(capability, svm_captures, mtrr_captures,
+            count, &mtrr_test_map, (lapisid_mtrr_map_report *)0) == status);
+    REQUIRE(memcmp(&mtrr_test_map, before, sizeof(before)) == 0);
+    return 0;
+}
+
+/* The fixture with one change fails as AUDIT_REQUIRED with reason at lp. */
+#define MTRR_FAILS(capability, change, reason, lp) do { \
+    mtrr_reset(); \
+    change; \
+    REQUIRE(mtrr_build_fails(capability, 2, LAPISID_STATUS_AUDIT_REQUIRED, \
+            reason, lp) == 0); \
+} while (0)
+
+/* Build with these arguments returns status and reports reason for no LP. */
+static int mtrr_arguments_fail(const lapisid_svm_capability *capability,
+    const lapisid_svm_lp_capture *svm, const lapisid_mtrr_lp_capture *mtrr,
+    uint32_t count, lapisid_mtrr_map *map, lapisid_status status,
+    lapisid_mtrr_map_reason reason)
+{
+    lapisid_mtrr_map_report report;
+    report.reason = (lapisid_mtrr_map_reason)99;
+    report.logical_processor_index = 0;
+    REQUIRE(lapisid_mtrr_map_build(capability, svm, mtrr, count, map,
+            &report) == status);
+    REQUIRE(report.reason == reason &&
+            report.logical_processor_index == LAPISID_LP_INDEX_UNKNOWN);
+    REQUIRE(lapisid_mtrr_map_build(capability, svm, mtrr, count, map,
+            (lapisid_mtrr_map_report *)0) == status);
+    return 0;
+}
+
+/* Each of the 88 fixed ranges where Table 7-7 places it: byte k of fixed
+ * register r covers step[r] bytes from base[r] + step[r] * k. With every
+ * range WB but that one UC, the range is a UC run of its own. */
+static int mtrr_fixed_layout(const lapisid_svm_capability *capability)
+{
+    static const uint64_t base[LAPISID_MTRR_FIXED_COUNT] = {
+        UINT64_C(0x00000), UINT64_C(0x80000), UINT64_C(0xa0000),
+        UINT64_C(0xc0000), UINT64_C(0xc8000), UINT64_C(0xd0000),
+        UINT64_C(0xd8000), UINT64_C(0xe0000), UINT64_C(0xe8000),
+        UINT64_C(0xf0000), UINT64_C(0xf8000)
+    };
+    static const uint64_t step[LAPISID_MTRR_FIXED_COUNT] = {
+        UINT64_C(0x10000), UINT64_C(0x4000), UINT64_C(0x4000),
+        UINT64_C(0x1000), UINT64_C(0x1000), UINT64_C(0x1000),
+        UINT64_C(0x1000), UINT64_C(0x1000), UINT64_C(0x1000),
+        UINT64_C(0x1000), UINT64_C(0x1000)
+    };
+    uint8_t type = 0;
+    uint64_t end = 0;
+    uint32_t r;
+    uint32_t k;
+    uint32_t lp;
+    uint32_t n;
+    for (r = 0; r < LAPISID_MTRR_FIXED_COUNT; ++r) {
+        for (k = 0; k < 8u; ++k) {
+            const uint64_t start = base[r] + step[r] * k;
+            mtrr_reset();
+            for (lp = 0; lp < 2u; ++lp) {
+                for (n = 0; n < LAPISID_MTRR_FIXED_COUNT; ++n)
+                    mtrr_captures[lp].fixed[n] = UINT64_C(0x0606060606060606);
+                mtrr_captures[lp].fixed[r] &= ~(UINT64_C(0xff) << (8u * k));
+            }
+            REQUIRE(lapisid_mtrr_map_build(capability, svm_captures,
+                    mtrr_captures, 2, &mtrr_test_map,
+                    (lapisid_mtrr_map_report *)0) == LAPISID_STATUS_OK);
+            REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, start, &type,
+                    &end) == LAPISID_STATUS_OK);
+            REQUIRE(type == MTRR_UC && end == start + step[r]);
+            if (start != 0) {
+                REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, start - 1u,
+                        &type, &end) == LAPISID_STATUS_OK);
+                REQUIRE(type == MTRR_WB && end == start);
+            }
+            REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, start + step[r],
+                    &type, &end) == LAPISID_STATUS_OK);
+            REQUIRE(type == MTRR_WB && end == UINT64_C(0xd0000000));
+        }
+    }
+    return 0;
+}
+
+static int test_mtrr_map_build(void)
+{
+    lapisid_svm_capability capability;
+    lapisid_svm_capability before;
+    lapisid_svm_capability other;
+    uint8_t type = 0;
+    uint64_t end = 0;
+    uint32_t i;
+    REQUIRE(sizeof(lapisid_mtrr_run) == 16 && sizeof(lapisid_mtrr_map) == 2080 &&
+            sizeof(lapisid_mtrr_lp_capture) == 248 &&
+            sizeof(lapisid_mtrr_map_report) == 8 &&
+            sizeof(lapisid_npt_source_range) == 24);
+    REQUIRE(mtrr_fixture(MTRR_TEST_SYSCFG, &capability) == 0);
+    memcpy(&before, &capability, sizeof(before));
+    memcpy(mtrr_captures_before, mtrr_captures, sizeof(mtrr_captures_before));
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_fixture, MTRR_TEST_RUNS,
+            MTRR_TEST_APIC, 0) == 0);
+    REQUIRE(memcmp(&capability, &before, sizeof(before)) == 0);
+    REQUIRE(memcmp(mtrr_captures, mtrr_captures_before,
+            sizeof(mtrr_captures)) == 0);
+    /* The type of every run's first and last byte, and the end of its run. */
+    for (i = 0; i < MTRR_TEST_RUNS; ++i) {
+        const uint64_t start = mtrr_runs_fixture[2u * i];
+        const uint64_t next = i + 1u < MTRR_TEST_RUNS ?
+            mtrr_runs_fixture[2u * i + 2u] : MTRR_TEST_LIMIT;
+        REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, start, &type, &end) ==
+                LAPISID_STATUS_OK);
+        REQUIRE(type == mtrr_runs_fixture[2u * i + 1u] && end == next);
+        REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, next - 1u, &type, &end) ==
+                LAPISID_STATUS_OK);
+        REQUIRE(type == mtrr_runs_fixture[2u * i + 1u] && end == next);
+    }
+
+    /* Memory encryption lowers the effective width to 43, not the MTRRs'
+     * width: masks and the map stay at the 48 physical bits. */
+    REQUIRE(npt_gate_capability(2, 0, MTRR_TEST_SYSCFG |
+            LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN, &other) == 0);
+    REQUIRE(other.physical_address_bits == 48 &&
+            other.effective_physical_address_bits == 43);
+    REQUIRE(mtrr_build_is(&other, mtrr_runs_fixture, MTRR_TEST_RUNS,
+            MTRR_TEST_APIC, 0) == 0);
+    REQUIRE(mtrr_fixture(MTRR_TEST_SYSCFG, &capability) == 0);
+
+    /* x2APIC mode on both LPs. */
+    mtrr_captures[0].apic_base |= LAPISID_APIC_BASE_EXTD;
+    mtrr_captures[1].apic_base |= LAPISID_APIC_BASE_EXTD;
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_fixture, MTRR_TEST_RUNS,
+            MTRR_TEST_APIC, 1) == 0);
+
+    /* Raw values that differ between the LPs without changing a type: LP 1
+     * repeats range 0 in pair 4, has pair 5 full of bits but V clear, sets
+     * TOP_MEM2 bits outside 51:23, and mask bits 51:48 of pair 0 (the 52-bit
+     * form of the mask); BSC differs already. */
+    mtrr_reset();
+    mtrr_captures[1].variable_base[4] = mtrr_captures[1].variable_base[0];
+    mtrr_captures[1].variable_mask[4] = mtrr_captures[1].variable_mask[0];
+    mtrr_captures[1].variable_base[5] = ~UINT64_C(0);
+    mtrr_captures[1].variable_mask[5] = ~LAPISID_MTRR_MASK_VALID;
+    mtrr_captures[1].top_mem2 |= UINT64_C(0xfff00000007fffff);
+    mtrr_captures[1].variable_mask[0] |= UINT64_C(0x000f000000000000);
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_fixture, MTRR_TEST_RUNS,
+            MTRR_TEST_APIC, 0) == 0);
+
+    /* VCNT 4, the pairs from 4 on 0. */
+    mtrr_reset();
+    mtrr_captures[0].mtrr_cap = UINT64_C(0x504);
+    mtrr_captures[1].mtrr_cap = UINT64_C(0x504);
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_fixture, MTRR_TEST_RUNS,
+            MTRR_TEST_APIC, 0) == 0);
+
+    /* MtrrFixDramModEn on LP 1 only, which the gate allows: RdMem and WrMem
+     * read as written there and are not interpreted. On LP 0, whose bit is
+     * clear, they cannot read as 1. */
+    mtrr_reset();
+    svm_captures[1].syscfg |= LAPISID_SYSCFG_MTRR_FIX_DRAM_MOD_EN;
+    REQUIRE(svm_gate_passes(2, &other) == 0);
+    mtrr_captures[1].fixed[0] |= UINT64_C(0x1818181818181818);
+    mtrr_captures[1].fixed[10] |= UINT64_C(0x1800000000000000);
+    REQUIRE(mtrr_build_is(&other, mtrr_runs_fixture, MTRR_TEST_RUNS,
+            MTRR_TEST_APIC, 0) == 0);
+    mtrr_captures[0].fixed[0] |= UINT64_C(0x08);
+    REQUIRE(mtrr_build_fails(&other, 2, LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_MTRR_MAP_FIXED_INVALID, 0) == 0);
+    svm_captures[1].syscfg = MTRR_TEST_SYSCFG;
+
+    /* MTRRdefType.E clear: every address UC, and nothing that would set a
+     * type is checked: the type field, the fixed ranges, valid pairs. */
+    mtrr_reset();
+    for (i = 0; i < 2u; ++i) {
+        mtrr_captures[i].mtrr_def_type = UINT64_C(0x402);
+        mtrr_captures[i].fixed[2] = UINT64_C(0xe0e0e0e0e0e0e0e2);
+        mtrr_captures[i].variable_base[4] = UINT64_C(0xfff0000000000f02);
+        mtrr_captures[i].variable_mask[4] = UINT64_C(0xfff0000000000fff);
+    }
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_disabled,
+            MTRR_PAIRS(mtrr_runs_disabled), MTRR_TEST_APIC, 0) == 0);
+
+    /* FE clear: no fixed ranges, whatever their bytes hold. */
+    mtrr_reset();
+    for (i = 0; i < 2u; ++i) {
+        mtrr_captures[i].mtrr_def_type = UINT64_C(0x800);
+        mtrr_captures[i].fixed[2] = UINT64_C(0xe0e0e0e0e0e0e0e2);
+    }
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_no_fixed,
+            MTRR_PAIRS(mtrr_runs_no_fixed), MTRR_TEST_APIC, 0) == 0);
+    /* MTRRcap.FIX clear with every fixed-range register 0: the same with FE
+     * set. */
+    mtrr_reset();
+    for (i = 0; i < 2u; ++i) {
+        mtrr_captures[i].mtrr_cap = UINT64_C(0x408);
+        memset(mtrr_captures[i].fixed, 0, sizeof(mtrr_captures[i].fixed));
+    }
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_no_fixed,
+            MTRR_PAIRS(mtrr_runs_no_fixed), MTRR_TEST_APIC, 0) == 0);
+
+    REQUIRE(mtrr_fixed_layout(&capability) == 0);
+    /* A variable range overrides the default WB below TOP_MEM2. */
+    mtrr_reset();
+    mtrr_pair4(UINT64_C(0x100000000), UINT64_C(0x0000fffffffff800));
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_tom2_hole,
+            MTRR_PAIRS(mtrr_runs_tom2_hole), MTRR_TEST_APIC, 0) == 0);
+
+    /* The fixed ranges take precedence below 1 MByte, over an overlap there
+     * that would be undefined: WC over the first MByte of WB range 0. */
+    mtrr_reset();
+    mtrr_pair4(UINT64_C(0x1), UINT64_C(0x0000fffffff00800));
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_fixture, MTRR_TEST_RUNS,
+            MTRR_TEST_APIC, 0) == 0);
+
+    /* Overlaps: WT with only WB gives WT; UC with WB, or with WB and WT,
+     * gives UC. */
+    mtrr_reset();
+    mtrr_pair4(UINT64_C(0x4), UINT64_C(0x0000ffff80000800));
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_wt, MTRR_PAIRS(mtrr_runs_wt),
+            MTRR_TEST_APIC, 0) == 0);
+    mtrr_reset();
+    mtrr_pair4(UINT64_C(0xc0000000), UINT64_C(0x0000fffff0000800));
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_uc, MTRR_PAIRS(mtrr_runs_uc),
+            MTRR_TEST_APIC, 0) == 0);
+    for (i = 0; i < 2u; ++i) {
+        mtrr_captures[i].variable_base[5] = UINT64_C(0xc0000004);
+        mtrr_captures[i].variable_mask[5] = UINT64_C(0x0000fffff0000800);
+    }
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_uc, MTRR_PAIRS(mtrr_runs_uc),
+            MTRR_TEST_APIC, 0) == 0);
+
+    /* The APIC page in WB memory, made UC by a 4-KByte variable range. */
+    mtrr_reset();
+    mtrr_pair4(UINT64_C(0xc0000000), UINT64_C(0x0000fffffffff800));
+    mtrr_captures[0].apic_base = UINT64_C(0xc0000900);
+    mtrr_captures[1].apic_base = UINT64_C(0xc0000800);
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_apic_range,
+            MTRR_PAIRS(mtrr_runs_apic_range), UINT64_C(0xc0000000), 0) == 0);
+
+    /* TOP_MEM2 at 4 GBytes makes nothing WB; one 8-MByte unit above it, 8
+     * MBytes; at or above 2^48, everything from 4 GBytes. */
+    mtrr_reset();
+    mtrr_captures[0].top_mem2 = UINT64_C(0x100000000);
+    mtrr_captures[1].top_mem2 = UINT64_C(0x100000000);
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_no_tom2,
+            MTRR_PAIRS(mtrr_runs_no_tom2), MTRR_TEST_APIC, 0) == 0);
+    mtrr_captures[0].top_mem2 = UINT64_C(0x100800000);
+    mtrr_captures[1].top_mem2 = UINT64_C(0x100800000);
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_tom2_unit,
+            MTRR_PAIRS(mtrr_runs_tom2_unit), MTRR_TEST_APIC, 0) == 0);
+    mtrr_captures[0].top_mem2 = UINT64_C(0x0001000000000000);
+    mtrr_captures[1].top_mem2 = UINT64_C(0x000ffffff8000000);
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_tom2_end,
+            MTRR_PAIRS(mtrr_runs_tom2_end), MTRR_TEST_APIC, 0) == 0);
+
+    /* Without Tom2ForceMemTypeWB TOP_MEM2 is not read, with or without
+     * MtrrTom2En; without MtrrTom2En, Tom2ForceMemTypeWB is not read while
+     * MTRRdefType.E is clear. */
+    REQUIRE(mtrr_fixture(UINT64_C(0x00340000), &other) == 0);
+    mtrr_captures[1].top_mem2 = ~UINT64_C(0);
+    REQUIRE(mtrr_build_is(&other, mtrr_runs_no_tom2,
+            MTRR_PAIRS(mtrr_runs_no_tom2), MTRR_TEST_APIC, 0) == 0);
+    REQUIRE(mtrr_fixture(UINT64_C(0x00140000), &other) == 0);
+    REQUIRE(mtrr_build_is(&other, mtrr_runs_no_tom2,
+            MTRR_PAIRS(mtrr_runs_no_tom2), MTRR_TEST_APIC, 0) == 0);
+    REQUIRE(mtrr_fixture(UINT64_C(0x00540000), &other) == 0);
+    mtrr_captures[0].mtrr_def_type = UINT64_C(0x400);
+    mtrr_captures[1].mtrr_def_type = UINT64_C(0x400);
+    REQUIRE(mtrr_build_is(&other, mtrr_runs_disabled,
+            MTRR_PAIRS(mtrr_runs_disabled), MTRR_TEST_APIC, 0) == 0);
+    return 0;
+}
+
+static int test_mtrr_map_failures(void)
+{
+    static struct {
+        lapisid_mtrr_lp_capture captures[2];
+        lapisid_mtrr_map_report report;
+    } report_after;
+    static struct {
+        lapisid_mtrr_map_report report;
+        lapisid_mtrr_lp_capture captures[2];
+    } report_before;
+    static struct {
+        lapisid_mtrr_lp_capture captures[2];
+        lapisid_mtrr_map map;
+    } map_after;
+    static unsigned char map_before[sizeof(lapisid_mtrr_map)];
+    lapisid_svm_capability capability;
+    lapisid_svm_capability bad;
+    lapisid_svm_capability other;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_mtrr_map_reason argument = LAPISID_MTRR_MAP_INVALID_ARGUMENT;
+    const uint32_t none = LAPISID_LP_INDEX_UNKNOWN;
+    REQUIRE(mtrr_fixture(MTRR_TEST_SYSCFG, &capability) == 0);
+
+    /* Step 1, NULL arguments; a NULL array is not a range at 0, even with
+     * the largest count. */
+    memset(&mtrr_test_map, 0x5a, sizeof(mtrr_test_map));
+    memcpy(map_before, &mtrr_test_map, sizeof(map_before));
+    REQUIRE(mtrr_arguments_fail((const lapisid_svm_capability *)0, svm_captures,
+            mtrr_captures, 2, &mtrr_test_map, invalid, argument) == 0);
+    REQUIRE(mtrr_arguments_fail(&capability, (const lapisid_svm_lp_capture *)0,
+            mtrr_captures, 2, &mtrr_test_map, invalid, argument) == 0);
+    REQUIRE(mtrr_arguments_fail(&capability, svm_captures,
+            (const lapisid_mtrr_lp_capture *)0, 2, &mtrr_test_map, invalid,
+            argument) == 0);
+    REQUIRE(mtrr_arguments_fail(&capability, svm_captures, mtrr_captures, 2,
+            (lapisid_mtrr_map *)0, invalid, argument) == 0);
+    REQUIRE(mtrr_arguments_fail(&capability, (const lapisid_svm_lp_capture *)0,
+            (const lapisid_mtrr_lp_capture *)0, UINT32_C(0xffffffff),
+            &mtrr_test_map, invalid, argument) == 0);
+    REQUIRE(memcmp(&mtrr_test_map, map_before, sizeof(map_before)) == 0);
+    /* Step 2, the capability, before the count and the placement; after
+     * the NULL checks. */
+    memcpy(&bad, &capability, sizeof(bad));
+    bad.logical_processor_count = 0;
+    REQUIRE(lapisid_svm_capability_check(&bad) != LAPISID_STATUS_OK);
+    REQUIRE(mtrr_arguments_fail(&bad, svm_captures, mtrr_captures, 2,
+            &mtrr_test_map, LAPISID_STATUS_UNSUPPORTED,
+            LAPISID_MTRR_MAP_CAPABILITY_INVALID) == 0);
+    REQUIRE(mtrr_arguments_fail(&bad, svm_captures, mtrr_captures, 3,
+            &mtrr_test_map, LAPISID_STATUS_UNSUPPORTED,
+            LAPISID_MTRR_MAP_CAPABILITY_INVALID) == 0);
+    REQUIRE(mtrr_arguments_fail(&bad, svm_captures, mtrr_captures, 2,
+            (lapisid_mtrr_map *)0, invalid, argument) == 0);
+    /* Step 3, a capture for every LP the gate checked, no more. */
+    REQUIRE(mtrr_arguments_fail(&capability, svm_captures, mtrr_captures, 0,
+            &mtrr_test_map, invalid, argument) == 0);
+    REQUIRE(mtrr_arguments_fail(&capability, svm_captures, mtrr_captures, 1,
+            &mtrr_test_map, invalid, argument) == 0);
+    REQUIRE(mtrr_arguments_fail(&capability, svm_captures, mtrr_captures, 3,
+            &mtrr_test_map, invalid, argument) == 0);
+    REQUIRE(memcmp(&mtrr_test_map, map_before, sizeof(map_before)) == 0);
+    /* Step 3, *map over an input: reported, the input unchanged. */
+    memcpy(&mtrr_alias.capability, &capability, sizeof(capability));
+    REQUIRE(mtrr_arguments_fail(&mtrr_alias.capability, svm_captures,
+            mtrr_captures, 2, &mtrr_alias.map, invalid, argument) == 0);
+    REQUIRE(memcmp(&mtrr_alias.capability, &capability, sizeof(capability)) == 0);
+    memcpy(mtrr_alias.svm, svm_captures, sizeof(mtrr_alias.svm));
+    REQUIRE(mtrr_arguments_fail(&capability, mtrr_alias.svm, mtrr_captures, 2,
+            &mtrr_alias.map, invalid, argument) == 0);
+    REQUIRE(memcmp(mtrr_alias.svm, svm_captures, sizeof(mtrr_alias.svm)) == 0);
+    memcpy(mtrr_alias.mtrr, mtrr_captures, sizeof(mtrr_alias.mtrr));
+    REQUIRE(mtrr_arguments_fail(&capability, svm_captures, mtrr_alias.mtrr, 2,
+            &mtrr_alias.map, invalid, argument) == 0);
+    REQUIRE(memcmp(mtrr_alias.mtrr, mtrr_captures, sizeof(mtrr_alias.mtrr)) == 0);
+    /* The report over an input or *map: refused before anything is
+     * written, the report included. */
+    memcpy(&mtrr_alias.capability, &capability, sizeof(capability));
+    REQUIRE(lapisid_mtrr_map_build(&mtrr_alias.capability, svm_captures,
+            mtrr_captures, 2, &mtrr_test_map, &mtrr_alias.report) == invalid);
+    REQUIRE(memcmp(&mtrr_alias.capability, &capability, sizeof(capability)) == 0);
+    memcpy(mtrr_alias.svm, svm_captures, sizeof(mtrr_alias.svm));
+    REQUIRE(lapisid_mtrr_map_build(&capability, mtrr_alias.svm, mtrr_captures,
+            2, &mtrr_test_map, &mtrr_alias.report) == invalid);
+    REQUIRE(memcmp(mtrr_alias.svm, svm_captures, sizeof(mtrr_alias.svm)) == 0);
+    memcpy(mtrr_alias.mtrr, mtrr_captures, sizeof(mtrr_alias.mtrr));
+    REQUIRE(lapisid_mtrr_map_build(&capability, svm_captures, mtrr_alias.mtrr,
+            2, &mtrr_test_map, &mtrr_alias.report) == invalid);
+    REQUIRE(memcmp(mtrr_alias.mtrr, mtrr_captures, sizeof(mtrr_alias.mtrr)) == 0);
+    REQUIRE(memcmp(&mtrr_test_map, map_before, sizeof(map_before)) == 0);
+    memset(&mtrr_alias.map, 0x5a, sizeof(mtrr_alias.map));
+    REQUIRE(lapisid_mtrr_map_build(&capability, svm_captures, mtrr_captures, 2,
+            &mtrr_alias.map, &mtrr_alias.report) == invalid);
+    REQUIRE(memcmp(&mtrr_alias.map, map_before, sizeof(map_before)) == 0);
+    /* Placed next to an input, not over it, both succeed. */
+    memcpy(report_after.captures, mtrr_captures, sizeof(report_after.captures));
+    REQUIRE(lapisid_mtrr_map_build(&capability, svm_captures,
+            report_after.captures, 2, &mtrr_test_map, &report_after.report) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(report_after.report.reason == LAPISID_MTRR_MAP_OK);
+    memcpy(report_before.captures, mtrr_captures,
+           sizeof(report_before.captures));
+    REQUIRE(lapisid_mtrr_map_build(&capability, svm_captures,
+            report_before.captures, 2, &mtrr_test_map, &report_before.report) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(report_before.report.reason == LAPISID_MTRR_MAP_OK);
+    memcpy(map_after.captures, mtrr_captures, sizeof(map_after.captures));
+    REQUIRE(lapisid_mtrr_map_build(&capability, svm_captures, map_after.captures,
+            2, &map_after.map, (lapisid_mtrr_map_report *)0) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_mtrr_map_check(&map_after.map) == LAPISID_STATUS_OK);
+
+    /* MTRRcap: reserved bits 9 and 63:11, VCNT above 8. */
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_cap |= UINT64_C(1) << 9,
+               LAPISID_MTRR_MAP_CAP_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_cap |= UINT64_C(1) << 11,
+               LAPISID_MTRR_MAP_CAP_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_cap |= UINT64_C(1) << 63,
+               LAPISID_MTRR_MAP_CAP_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_cap = UINT64_C(0x509),
+               LAPISID_MTRR_MAP_CAP_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[0].mtrr_cap = UINT64_C(0x5ff),
+               LAPISID_MTRR_MAP_CAP_INVALID, 0);
+    /* MTRRdefType: MBZ bits 9:8 and 63:12, with or without E; while E is
+     * set, a type that is no MTRR type or WC without MTRRcap.WC. */
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_def_type |= UINT64_C(1) << 8,
+               LAPISID_MTRR_MAP_DEF_TYPE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_def_type |= UINT64_C(1) << 9,
+               LAPISID_MTRR_MAP_DEF_TYPE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_def_type |= UINT64_C(1) << 12,
+               LAPISID_MTRR_MAP_DEF_TYPE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_def_type |= UINT64_C(1) << 63,
+               LAPISID_MTRR_MAP_DEF_TYPE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_def_type = UINT64_C(0x1000),
+               LAPISID_MTRR_MAP_DEF_TYPE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_def_type = UINT64_C(0xc02),
+               LAPISID_MTRR_MAP_DEF_TYPE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_def_type = UINT64_C(0xc03),
+               LAPISID_MTRR_MAP_DEF_TYPE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_def_type = UINT64_C(0xc07),
+               LAPISID_MTRR_MAP_DEF_TYPE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_def_type = UINT64_C(0xc08),
+               LAPISID_MTRR_MAP_DEF_TYPE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_def_type = UINT64_C(0xcff),
+               LAPISID_MTRR_MAP_DEF_TYPE_INVALID, 1);
+    MTRR_FAILS(&capability, (mtrr_captures[1].mtrr_cap = UINT64_C(0x108),
+               mtrr_captures[1].mtrr_def_type = UINT64_C(0xc01)),
+               LAPISID_MTRR_MAP_DEF_TYPE_INVALID, 1);
+    /* The MTRR types are default types: then the APIC page is not UC. */
+    MTRR_FAILS(&capability, (mtrr_captures[0].mtrr_def_type = UINT64_C(0xc01),
+               mtrr_captures[1].mtrr_def_type = UINT64_C(0xc01)),
+               LAPISID_MTRR_MAP_APIC_NOT_UNCACHEABLE, none);
+    MTRR_FAILS(&capability, (mtrr_captures[0].mtrr_def_type = UINT64_C(0xc04),
+               mtrr_captures[1].mtrr_def_type = UINT64_C(0xc04)),
+               LAPISID_MTRR_MAP_APIC_NOT_UNCACHEABLE, none);
+    MTRR_FAILS(&capability, (mtrr_captures[0].mtrr_def_type = UINT64_C(0xc05),
+               mtrr_captures[1].mtrr_def_type = UINT64_C(0xc05)),
+               LAPISID_MTRR_MAP_APIC_NOT_UNCACHEABLE, none);
+    MTRR_FAILS(&capability, (mtrr_captures[0].mtrr_def_type = UINT64_C(0xc06),
+               mtrr_captures[1].mtrr_def_type = UINT64_C(0xc06)),
+               LAPISID_MTRR_MAP_APIC_NOT_UNCACHEABLE, none);
+    /* Fixed ranges in effect: reserved bits 7:5 of any byte, RdMem or WrMem
+     * while MtrrFixDramModEn is clear, no MTRR type, WC without
+     * MTRRcap.WC. Without MTRRcap.FIX every register must be 0, E clear or
+     * not. */
+    MTRR_FAILS(&capability, mtrr_captures[1].fixed[0] |= UINT64_C(0x20),
+               LAPISID_MTRR_MAP_FIXED_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].fixed[5] |= UINT64_C(0x40) << 24,
+               LAPISID_MTRR_MAP_FIXED_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].fixed[10] |= UINT64_C(0x80) << 56,
+               LAPISID_MTRR_MAP_FIXED_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].fixed[2] |= UINT64_C(0x10),
+               LAPISID_MTRR_MAP_FIXED_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].fixed[2] |= UINT64_C(0x08) << 8,
+               LAPISID_MTRR_MAP_FIXED_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].fixed[2] |= UINT64_C(0x02),
+               LAPISID_MTRR_MAP_FIXED_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].fixed[2] |= UINT64_C(0x03) << 16,
+               LAPISID_MTRR_MAP_FIXED_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].fixed[6] |= UINT64_C(0x07) << 40,
+               LAPISID_MTRR_MAP_FIXED_INVALID, 1);
+    MTRR_FAILS(&capability, (mtrr_captures[1].mtrr_cap = UINT64_C(0x108),
+               mtrr_captures[1].fixed[2] |= UINT64_C(0x01)),
+               LAPISID_MTRR_MAP_FIXED_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_cap = UINT64_C(0x408),
+               LAPISID_MTRR_MAP_FIXED_INVALID, 1);
+    MTRR_FAILS(&capability, (mtrr_captures[1].mtrr_cap = UINT64_C(0x408),
+               mtrr_captures[1].mtrr_def_type = UINT64_C(0)),
+               LAPISID_MTRR_MAP_FIXED_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[0].fixed[7] |= UINT64_C(0x20) << 56,
+               LAPISID_MTRR_MAP_FIXED_INVALID, 0);
+    /* Variable pairs with V set: MBZ bits, no MTRR type, WC without
+     * MTRRcap.WC, a base at or above 2^48, mask bits 51:48 neither all set
+     * nor all clear, a mask not contiguous from the top, a base not aligned
+     * to the size. Pairs at or above VCNT must be 0, E clear or not. */
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_base[0] |= UINT64_C(1) << 8,
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_base[0] |= UINT64_C(1) << 11,
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_base[0] |= UINT64_C(1) << 52,
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_base[0] |= UINT64_C(1) << 63,
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_mask[0] |= UINT64_C(1),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_mask[0] |= UINT64_C(1) << 10,
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_mask[0] |= UINT64_C(1) << 52,
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_mask[0] |= UINT64_C(1) << 63,
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_base[2] = UINT64_C(0xc0000002),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_base[2] = UINT64_C(0xc0000003),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_base[2] = UINT64_C(0xc0000007),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_base[2] = UINT64_C(0xc0000080),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_cap = UINT64_C(0x108),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability,
+               mtrr_captures[1].variable_base[2] = UINT64_C(0x0001000000000006),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_mask[0] |= UINT64_C(1) << 48,
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_mask[0] |= UINT64_C(1) << 51,
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability,
+               mtrr_captures[1].variable_mask[0] |= UINT64_C(0x0007000000000000),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability,
+               mtrr_captures[1].variable_mask[0] = UINT64_C(0x0000ffff40000800),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability,
+               mtrr_captures[1].variable_mask[0] = UINT64_C(0x0000ffff80001800),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability,
+               mtrr_captures[1].variable_mask[0] = UINT64_C(0x00007fff80000800),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_base[1] = UINT64_C(0xa0000006),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_base[3] = UINT64_C(0xd4000001),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_base[2] = UINT64_C(0xc0001006),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, (mtrr_captures[1].mtrr_cap = UINT64_C(0x504),
+               mtrr_captures[1].variable_mask[6] = LAPISID_MTRR_MASK_VALID),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, (mtrr_captures[1].mtrr_cap = UINT64_C(0x504),
+               mtrr_captures[1].variable_base[7] = UINT64_C(1)),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_cap = UINT64_C(0x503),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, (mtrr_captures[1].mtrr_cap = UINT64_C(0x503),
+               mtrr_captures[1].mtrr_def_type = UINT64_C(0)),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    /* TOP_MEM2: Tom2ForceMemTypeWB acting without MtrrTom2En. */
+    REQUIRE(mtrr_fixture(UINT64_C(0x00540000), &other) == 0);
+    REQUIRE(mtrr_build_fails(&other, 2, LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_MTRR_MAP_TOP_MEM2_INVALID, 0) == 0);
+    /* After the variable pairs, before APIC_BASE. */
+    MTRR_FAILS(&other, mtrr_captures[0].variable_base[0] |= UINT64_C(1) << 8,
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 0);
+    MTRR_FAILS(&other, mtrr_captures[0].apic_base |= UINT64_C(1) << 9,
+               LAPISID_MTRR_MAP_TOP_MEM2_INVALID, 0);
+    REQUIRE(mtrr_fixture(MTRR_TEST_SYSCFG, &capability) == 0);
+    /* APIC_BASE: MBZ bits, AE clear with or without EXTD, an ABA at or
+     * above 2^48. */
+    MTRR_FAILS(&capability, mtrr_captures[1].apic_base |= UINT64_C(1) << 9,
+               LAPISID_MTRR_MAP_APIC_BASE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].apic_base |= UINT64_C(1),
+               LAPISID_MTRR_MAP_APIC_BASE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].apic_base |= UINT64_C(1) << 7,
+               LAPISID_MTRR_MAP_APIC_BASE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].apic_base |= UINT64_C(1) << 52,
+               LAPISID_MTRR_MAP_APIC_BASE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].apic_base |= UINT64_C(1) << 63,
+               LAPISID_MTRR_MAP_APIC_BASE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].apic_base = MTRR_TEST_APIC,
+               LAPISID_MTRR_MAP_APIC_BASE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].apic_base =
+               MTRR_TEST_APIC | LAPISID_APIC_BASE_EXTD,
+               LAPISID_MTRR_MAP_APIC_BASE_INVALID, 1);
+    MTRR_FAILS(&capability,
+               mtrr_captures[1].apic_base = UINT64_C(0x0001000000000800),
+               LAPISID_MTRR_MAP_APIC_BASE_INVALID, 1);
+    MTRR_FAILS(&capability, mtrr_captures[0].apic_base |= UINT64_C(1) << 9,
+               LAPISID_MTRR_MAP_APIC_BASE_INVALID, 0);
+    /* Undefined overlaps outside the fixed ranges, reported at the first LP
+     * that has one: WC with WB, WP with WC, WT with WC, WB with WC, WP with
+     * WB, and WT with WB and WC. With FE clear, the overlap below 1 MByte. */
+    MTRR_FAILS(&capability, mtrr_pair4(UINT64_C(0x1), UINT64_C(0x0000ffff80000800)),
+               LAPISID_MTRR_MAP_OVERLAP_UNDEFINED, 0);
+    MTRR_FAILS(&capability,
+               mtrr_pair4(UINT64_C(0xd0000005), UINT64_C(0x0000fffff8000800)),
+               LAPISID_MTRR_MAP_OVERLAP_UNDEFINED, 0);
+    MTRR_FAILS(&capability,
+               mtrr_pair4(UINT64_C(0xd0000004), UINT64_C(0x0000fffff8000800)),
+               LAPISID_MTRR_MAP_OVERLAP_UNDEFINED, 0);
+    MTRR_FAILS(&capability,
+               mtrr_pair4(UINT64_C(0xd0000006), UINT64_C(0x0000fffff8000800)),
+               LAPISID_MTRR_MAP_OVERLAP_UNDEFINED, 0);
+    MTRR_FAILS(&capability, mtrr_pair4(UINT64_C(0x5), UINT64_C(0x0000ffff80000800)),
+               LAPISID_MTRR_MAP_OVERLAP_UNDEFINED, 0);
+    MTRR_FAILS(&capability,
+               mtrr_pair4(UINT64_C(0xc0000004), UINT64_C(0x0000ffffe0000800)),
+               LAPISID_MTRR_MAP_OVERLAP_UNDEFINED, 0);
+    MTRR_FAILS(&capability,
+               (mtrr_pair4(UINT64_C(0x1), UINT64_C(0x0000fffffff00800)),
+                mtrr_captures[0].mtrr_def_type = UINT64_C(0x800),
+                mtrr_captures[1].mtrr_def_type = UINT64_C(0x800)),
+               LAPISID_MTRR_MAP_OVERLAP_UNDEFINED, 0);
+    MTRR_FAILS(&capability, (mtrr_captures[1].variable_base[4] = UINT64_C(0x1),
+               mtrr_captures[1].variable_mask[4] = UINT64_C(0x0000ffff80000800)),
+               LAPISID_MTRR_MAP_OVERLAP_UNDEFINED, 1);
+    /* Not uniform: a run start (fixed range), a run type alone (default WT),
+     * a run count (no WC range), TOP_MEM2, the APIC page, EXTD. */
+    MTRR_FAILS(&capability, mtrr_captures[1].fixed[2] = UINT64_C(0x06),
+               LAPISID_MTRR_MAP_NOT_UNIFORM, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_def_type = UINT64_C(0xc04),
+               LAPISID_MTRR_MAP_NOT_UNIFORM, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].variable_mask[3] = UINT64_C(0),
+               LAPISID_MTRR_MAP_NOT_UNIFORM, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].mtrr_def_type = UINT64_C(0x800),
+               LAPISID_MTRR_MAP_NOT_UNIFORM, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].top_mem2 = UINT64_C(0x480000000),
+               LAPISID_MTRR_MAP_NOT_UNIFORM, 1);
+    /* LP 1's runs LP 0's without the last, and LP 0's LP 1's without it. */
+    MTRR_FAILS(&capability,
+               mtrr_captures[1].top_mem2 = UINT64_C(0x0001000000000000),
+               LAPISID_MTRR_MAP_NOT_UNIFORM, 1);
+    MTRR_FAILS(&capability,
+               mtrr_captures[0].top_mem2 = UINT64_C(0x0001000000000000),
+               LAPISID_MTRR_MAP_NOT_UNIFORM, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].apic_base = UINT64_C(0xfee01800),
+               LAPISID_MTRR_MAP_NOT_UNIFORM, 1);
+    MTRR_FAILS(&capability, mtrr_captures[1].apic_base |= LAPISID_APIC_BASE_EXTD,
+               LAPISID_MTRR_MAP_NOT_UNIFORM, 1);
+    /* The APIC page in WB (a variable range, or TOP_MEM2), WC or WP memory. */
+    MTRR_FAILS(&capability, (mtrr_captures[0].apic_base = UINT64_C(0xc0000900),
+               mtrr_captures[1].apic_base = UINT64_C(0xc0000800)),
+               LAPISID_MTRR_MAP_APIC_NOT_UNCACHEABLE, none);
+    MTRR_FAILS(&capability, (mtrr_captures[0].apic_base = UINT64_C(0x100000900),
+               mtrr_captures[1].apic_base = UINT64_C(0x100000800)),
+               LAPISID_MTRR_MAP_APIC_NOT_UNCACHEABLE, none);
+    MTRR_FAILS(&capability, (mtrr_captures[0].apic_base = UINT64_C(0xd0000900),
+               mtrr_captures[1].apic_base = UINT64_C(0xd0000800)),
+               LAPISID_MTRR_MAP_APIC_NOT_UNCACHEABLE, none);
+    MTRR_FAILS(&capability, (mtrr_captures[0].apic_base = UINT64_C(0xc0900),
+               mtrr_captures[1].apic_base = UINT64_C(0xc0800)),
+               LAPISID_MTRR_MAP_APIC_NOT_UNCACHEABLE, none);
+    /* Order: LPs ascending, and within an LP the order of the reasons. */
+    MTRR_FAILS(&capability, (mtrr_captures[0].apic_base |= UINT64_C(1) << 9,
+               mtrr_captures[1].mtrr_cap |= UINT64_C(1) << 9),
+               LAPISID_MTRR_MAP_APIC_BASE_INVALID, 0);
+    MTRR_FAILS(&capability, (mtrr_captures[1].mtrr_cap |= UINT64_C(1) << 9,
+               mtrr_captures[1].mtrr_def_type |= UINT64_C(1) << 8),
+               LAPISID_MTRR_MAP_CAP_INVALID, 1);
+    MTRR_FAILS(&capability, (mtrr_captures[1].mtrr_def_type |= UINT64_C(1) << 8,
+               mtrr_captures[1].fixed[0] |= UINT64_C(0x20)),
+               LAPISID_MTRR_MAP_DEF_TYPE_INVALID, 1);
+    MTRR_FAILS(&capability, (mtrr_captures[1].fixed[0] |= UINT64_C(0x20),
+               mtrr_captures[1].variable_base[0] |= UINT64_C(1) << 8),
+               LAPISID_MTRR_MAP_FIXED_INVALID, 1);
+    MTRR_FAILS(&capability, (mtrr_captures[1].variable_base[0] |= UINT64_C(1) << 8,
+               mtrr_captures[1].apic_base |= UINT64_C(1) << 9),
+               LAPISID_MTRR_MAP_VARIABLE_INVALID, 1);
+    MTRR_FAILS(&capability, (mtrr_captures[1].apic_base |= UINT64_C(1) << 9,
+               mtrr_captures[1].variable_base[4] = UINT64_C(0x1),
+               mtrr_captures[1].variable_mask[4] = UINT64_C(0x0000ffff80000800)),
+               LAPISID_MTRR_MAP_APIC_BASE_INVALID, 1);
+    MTRR_FAILS(&capability, (mtrr_captures[1].variable_base[4] = UINT64_C(0x1),
+               mtrr_captures[1].variable_mask[4] = UINT64_C(0x0000ffff80000800),
+               mtrr_captures[1].apic_base = UINT64_C(0xfee01800)),
+               LAPISID_MTRR_MAP_OVERLAP_UNDEFINED, 1);
+    MTRR_FAILS(&capability, (mtrr_captures[1].fixed[2] = UINT64_C(0x06),
+               mtrr_captures[0].apic_base = UINT64_C(0xc0000900),
+               mtrr_captures[1].apic_base = UINT64_C(0xc0000800)),
+               LAPISID_MTRR_MAP_NOT_UNIFORM, 1);
+    return 0;
+}
+
+/* LAPISID_MTRR_MAX_RUNS runs of 4 KBytes from 0, UC and WB in turn, the
+ * last to the end, and the APIC page at 0. */
+static void mtrr_all_runs(lapisid_mtrr_map *map)
+{
+    uint32_t i;
+    for (i = 0; i < LAPISID_MTRR_MAX_RUNS; ++i) {
+        map->runs[i].start = UINT64_C(0x1000) * i;
+        map->runs[i].type = (uint8_t)(i % 2u == 0 ? MTRR_UC : MTRR_WB);
+    }
+    map->run_count = LAPISID_MTRR_MAX_RUNS;
+    map->local_apic_base = 0;
+}
+
+/* One UC run over the whole width, and the APIC page at 0. */
+static void mtrr_one_run(lapisid_mtrr_map *map, uint32_t bits)
+{
+    memset(map->runs, 0, sizeof(map->runs));
+    map->run_count = 1;
+    map->local_apic_base = 0;
+    map->physical_address_bits = bits;
+}
+
+static int test_mtrr_map_check_and_type(void)
+{
+    lapisid_svm_capability capability;
+    uint8_t type = 0x5a;
+    uint64_t end = UINT64_C(0x5a5a5a5a);
+    uint8_t *inside_end = (uint8_t *)&end;
+    REQUIRE(mtrr_fixture(MTRR_TEST_SYSCFG, &capability) == 0);
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_fixture, MTRR_TEST_RUNS,
+            MTRR_TEST_APIC, 0) == 0);
+    REQUIRE(lapisid_mtrr_map_check((const lapisid_mtrr_map *)0) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+#define MTRR_MAP_IS(change, status) do { \
+    memcpy(&mtrr_tamper, &mtrr_test_map, sizeof(mtrr_tamper)); \
+    change; \
+    REQUIRE(lapisid_mtrr_map_check(&mtrr_tamper) == status); \
+} while (0)
+    /* Refused: each field build would never write. */
+    MTRR_MAP_IS(mtrr_tamper.built = 0, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.built = 2, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.reserved = 1, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.physical_address_bits = 0, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.physical_address_bits = 53, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.physical_address_bits = 34, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.run_count = 0, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.run_count = 11, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.run_count = LAPISID_MTRR_MAX_RUNS + 1u,
+                LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.logical_processor_count = 0,
+                LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.logical_processor_count = LAPISID_LP_MAX_COUNT + 1u,
+                LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.x2apic_mode = 2, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.runs[3].reserved[6] = 1, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.runs[LAPISID_MTRR_MAX_RUNS - 1u].reserved[0] = 1,
+                LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.runs[20].start = 1, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.runs[20].type = 1, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.runs[2].type = 2, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.runs[2].type = 3, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.runs[2].type = 7, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.runs[0].start = 0x1000, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.runs[5].start = mtrr_tamper.runs[4].start,
+                LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.runs[5].start = mtrr_tamper.runs[4].start - 0x1000u,
+                LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.runs[1].type = MTRR_WB, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.local_apic_base += 0x800u,
+                LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.local_apic_base = MTRR_TEST_LIMIT,
+                LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.local_apic_base = 0, LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_tamper.local_apic_base = UINT64_C(0xd0000000),
+                LAPISID_STATUS_INVALID_ARGUMENT);
+    /* Accepted: other values build could write. */
+    MTRR_MAP_IS((void)0, LAPISID_STATUS_OK);
+    MTRR_MAP_IS(mtrr_tamper.physical_address_bits = 52, LAPISID_STATUS_OK);
+    MTRR_MAP_IS(mtrr_tamper.physical_address_bits = 35, LAPISID_STATUS_OK);
+    MTRR_MAP_IS(mtrr_tamper.logical_processor_count = LAPISID_LP_MAX_COUNT,
+                LAPISID_STATUS_OK);
+    MTRR_MAP_IS(mtrr_tamper.logical_processor_count = 1, LAPISID_STATUS_OK);
+    MTRR_MAP_IS(mtrr_tamper.x2apic_mode = 1, LAPISID_STATUS_OK);
+    MTRR_MAP_IS(mtrr_tamper.local_apic_base = UINT64_C(0xd8000000),
+                LAPISID_STATUS_OK);
+    MTRR_MAP_IS(mtrr_tamper.local_apic_base = MTRR_TEST_LIMIT - 0x1000u,
+                LAPISID_STATUS_OK);
+    MTRR_MAP_IS((mtrr_tamper.run_count = 1, mtrr_tamper.runs[0].type = MTRR_UC,
+                 memset(&mtrr_tamper.runs[1], 0,
+                        sizeof(mtrr_tamper.runs) - sizeof(mtrr_tamper.runs[0]))),
+                LAPISID_STATUS_OK);
+    /* Widths 1 and 0 for a map that is otherwise valid at any width; no
+     * run, with every entry zero; LAPISID_MTRR_MAX_RUNS runs and one more,
+     * every listed run valid. */
+    MTRR_MAP_IS(mtrr_one_run(&mtrr_tamper, 1), LAPISID_STATUS_OK);
+    MTRR_MAP_IS(mtrr_one_run(&mtrr_tamper, 0), LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS((mtrr_one_run(&mtrr_tamper, 48), mtrr_tamper.run_count = 0),
+                LAPISID_STATUS_INVALID_ARGUMENT);
+    MTRR_MAP_IS(mtrr_all_runs(&mtrr_tamper), LAPISID_STATUS_OK);
+    MTRR_MAP_IS((mtrr_all_runs(&mtrr_tamper),
+                 mtrr_tamper.run_count = LAPISID_MTRR_MAX_RUNS + 1u),
+                LAPISID_STATUS_INVALID_ARGUMENT);
+#undef MTRR_MAP_IS
+
+    /* The type at an address: the run holding it and its end. */
+    REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, MTRR_TEST_APIC, &type, &end) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(type == MTRR_UC && end == UINT64_C(0x100000000));
+    REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, UINT64_C(0xcbfff), &type,
+            &end) == LAPISID_STATUS_OK);
+    REQUIRE(type == MTRR_WP && end == UINT64_C(0xcc000));
+    /* Refused, the outputs unchanged: NULL, a refused map, an address at
+     * or above 2^48, an output over the map or over the other output. */
+    type = 0x5a;
+    end = UINT64_C(0x5a5a5a5a);
+    REQUIRE(lapisid_mtrr_map_type((const lapisid_mtrr_map *)0, 0, &type, &end) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, 0, (uint8_t *)0, &end) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, 0, &type, (uint64_t *)0) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    memcpy(&mtrr_tamper, &mtrr_test_map, sizeof(mtrr_tamper));
+    mtrr_tamper.built = 0;
+    REQUIRE(lapisid_mtrr_map_type(&mtrr_tamper, 0, &type, &end) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, MTRR_TEST_LIMIT, &type, &end) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, ~UINT64_C(0), &type, &end) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(type == 0x5a && end == UINT64_C(0x5a5a5a5a));
+    memcpy(&mtrr_tamper, &mtrr_test_map, sizeof(mtrr_tamper));
+    REQUIRE(lapisid_mtrr_map_type(&mtrr_tamper, 0,
+            &mtrr_tamper.runs[LAPISID_MTRR_MAX_RUNS - 1u].reserved[6], &end) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_mtrr_map_type(&mtrr_tamper, 0, &type,
+            &mtrr_tamper.local_apic_base) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(memcmp(&mtrr_tamper, &mtrr_test_map, sizeof(mtrr_tamper)) == 0);
+    REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, 0, inside_end + 7, &end) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(type == 0x5a && end == UINT64_C(0x5a5a5a5a));
+    /* The last byte below 2^48: the last run, ending at 2^48. */
+    REQUIRE(lapisid_mtrr_map_type(&mtrr_test_map, MTRR_TEST_LIMIT - 1u, &type,
+            &end) == LAPISID_STATUS_OK);
+    REQUIRE(type == MTRR_UC && end == MTRR_TEST_LIMIT);
+    return 0;
+}
+
+/* Regions build fails with status, writing neither a region nor the count. */
+static int mtrr_regions_fail(const lapisid_svm_capability *capability,
+    const lapisid_mtrr_map *map, uint64_t pat,
+    const lapisid_npt_source_range *sources, uint32_t source_count,
+    uint32_t capacity, lapisid_status status)
+{
+    static unsigned char sentinel[sizeof(npt_regions)];
+    uint32_t count = UINT32_C(0x5a5a5a5a);
+    memset(npt_regions, 0x5a, sizeof(npt_regions));
+    memset(sentinel, 0x5a, sizeof(sentinel));
+    REQUIRE(lapisid_npt_regions_build(capability, map, pat, sources,
+            source_count, npt_regions, capacity, &count) == status);
+    REQUIRE(count == UINT32_C(0x5a5a5a5a));
+    REQUIRE(memcmp(npt_regions, sentinel, sizeof(sentinel)) == 0);
+    return 0;
+}
+
+/* Regions build writes exactly the expected list, leaves the entries after
+ * it, and the list passes the check. */
+static int mtrr_regions_are(const lapisid_svm_capability *capability,
+    const lapisid_mtrr_map *map, uint64_t pat,
+    const lapisid_npt_source_range *sources, uint32_t source_count,
+    uint32_t capacity, const lapisid_npt_region *expected,
+    uint32_t expected_count)
+{
+    static unsigned char sentinel[sizeof(npt_regions)];
+    uint32_t count = 0;
+    memset(npt_regions, 0x5a, sizeof(npt_regions));
+    memset(sentinel, 0x5a, sizeof(sentinel));
+    REQUIRE(lapisid_npt_regions_build(capability, map, pat, sources,
+            source_count, npt_regions, capacity, &count) == LAPISID_STATUS_OK);
+    REQUIRE(count == expected_count);
+    REQUIRE(memcmp(npt_regions, expected,
+            sizeof(*expected) * expected_count) == 0);
+    REQUIRE(memcmp(&npt_regions[expected_count], sentinel,
+            sizeof(npt_regions) - sizeof(*expected) * expected_count) == 0);
+    REQUIRE(lapisid_npt_regions_check(capability, map, pat, npt_regions,
+            count) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+/* The fixture's sources with one change fail with status. */
+#define MTRR_SOURCES_FAIL(capability, change, status) do { \
+    memcpy(mtrr_sources, mtrr_source_list, sizeof(mtrr_source_list)); \
+    change; \
+    REQUIRE(mtrr_regions_fail(capability, &mtrr_test_map, \
+            LAPISID_NPT_HOST_PAT_EXAMPLE, mtrr_sources, MTRR_TEST_SOURCES, \
+            MTRR_TEST_REGIONS, status) == 0); \
+} while (0)
+
+/* One page of the built space looked up for one access. */
+static int mtrr_lookup(uint64_t address, lapisid_memory_access access,
+                       lapisid_status status)
+{
+    uint64_t found = NPT_TEST_SENTINEL;
+    REQUIRE(lapisid_npt_space_lookup(&npt_test_space, address, access,
+            &found) == status);
+    REQUIRE(found == (status == LAPISID_STATUS_OK ? address : NPT_TEST_SENTINEL));
+    return 0;
+}
+
+static int test_npt_regions_build(void)
+{
+    static lapisid_npt_region expected[LAPISID_NPT_MAX_REGIONS];
+    static struct {
+        lapisid_npt_source_range sources[MTRR_TEST_SOURCES];
+        lapisid_npt_region regions[MTRR_TEST_REGIONS];
+        uint32_t count;
+    } after;
+    static struct {
+        lapisid_npt_region regions[MTRR_TEST_REGIONS];
+        lapisid_npt_source_range sources[MTRR_TEST_SOURCES];
+    } before_sources;
+    static unsigned char map_before[sizeof(lapisid_mtrr_map)];
+    lapisid_svm_capability capability;
+    lapisid_svm_capability bad;
+    lapisid_svm_capability narrow;
+    const uint64_t pat = LAPISID_NPT_HOST_PAT_EXAMPLE;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const lapisid_status unsupported = LAPISID_STATUS_UNSUPPORTED;
+    const lapisid_memory_access read = LAPISID_MEMORY_READ;
+    const lapisid_memory_access write = LAPISID_MEMORY_WRITE;
+    const lapisid_memory_access execute = LAPISID_MEMORY_EXECUTE;
+    uint32_t tables = 0;
+    uint32_t count = 0;
+    uint32_t i;
+    REQUIRE(mtrr_fixture(MTRR_TEST_SYSCFG, &capability) == 0);
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_fixture, MTRR_TEST_RUNS,
+            MTRR_TEST_APIC, 0) == 0);
+    memcpy(map_before, &mtrr_test_map, sizeof(map_before));
+    memcpy(mtrr_sources, mtrr_source_list, sizeof(mtrr_source_list));
+    /* The example PAT is valid for the rule: PA0 WB, PA1 WC. */
+    REQUIRE((pat & 0xffu) == MTRR_WB && ((pat >> 8) & 0xffu) == MTRR_WC);
+    REQUIRE(mtrr_regions_are(&capability, &mtrr_test_map, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, mtrr_expected_regions,
+            MTRR_TEST_REGIONS) == 0);
+    REQUIRE(memcmp(mtrr_sources, mtrr_source_list, sizeof(mtrr_source_list)) == 0);
+    REQUIRE(memcmp(&mtrr_test_map, map_before, sizeof(map_before)) == 0);
+
+    /* The list is design B's region input: the space built from it with
+     * the ledger is audited and bound, and the local APIC page, the gaps
+     * and the ledger's ranges are not present. */
+    REQUIRE(npt_ledger_setup(&npt_ledger, npt_records, LAPISID_BACKEND_SVM, 48,
+            MTRR_TEST_TABLES) == LAPISID_STATUS_OK);
+    npt_pool_setup();
+    REQUIRE(lapisid_npt_space_required_tables(&capability, &npt_ledger,
+            npt_regions, MTRR_TEST_REGIONS, &tables) == LAPISID_STATUS_OK);
+    REQUIRE(tables == MTRR_TEST_TABLES);
+    REQUIRE(lapisid_npt_space_build(&capability, &npt_ledger, npt_regions,
+            MTRR_TEST_REGIONS, npt_pool, MTRR_TEST_TABLES, &npt_test_space) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == LAPISID_STATUS_OK);
+    REQUIRE(mtrr_lookup(MTRR_TEST_APIC, read, audit) == 0);
+    REQUIRE(mtrr_lookup(MTRR_TEST_APIC, write, audit) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0xfedff000), read, LAPISID_STATUS_OK) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0xfee01000), write, LAPISID_STATUS_OK) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0xfee01000), execute, audit) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0x0009e000), execute, LAPISID_STATUS_OK) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0x0009f000), read, audit) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0x000bf000), read, audit) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0x000c0000), execute, LAPISID_STATUS_OK) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0x000cc000), write, audit) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0x000ff000), read, LAPISID_STATUS_OK) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0x00100000), write, LAPISID_STATUS_OK) == 0);
+    REQUIRE(mtrr_lookup(NPT_TEST_POOL_PA, read, audit) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0xc7fff000), execute, LAPISID_STATUS_OK) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0xc8000000), read, audit) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0xd0000000), write, LAPISID_STATUS_OK) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0xd0000000), execute, audit) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0xdffff000), read, LAPISID_STATUS_OK) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0xe0000000), read, audit) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0xfebff000), read, audit) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0xff000000), read, audit) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0x100000000), execute, LAPISID_STATUS_OK) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0x43ffff000), execute, LAPISID_STATUS_OK) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0x440000000), execute, audit) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0x44ffff000), write, LAPISID_STATUS_OK) == 0);
+    REQUIRE(mtrr_lookup(UINT64_C(0x450000000), read, audit) == 0);
+
+    /* Step 1, NULL arguments. */
+    REQUIRE(mtrr_regions_fail((const lapisid_svm_capability *)0, &mtrr_test_map,
+            pat, mtrr_sources, MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, invalid) == 0);
+    REQUIRE(mtrr_regions_fail(&capability, (const lapisid_mtrr_map *)0, pat,
+            mtrr_sources, MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, invalid) == 0);
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map, pat,
+            (const lapisid_npt_source_range *)0, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS, invalid) == 0);
+    count = 7;
+    REQUIRE(lapisid_npt_regions_build(&capability, &mtrr_test_map, pat,
+            mtrr_sources, MTRR_TEST_SOURCES, (lapisid_npt_region *)0,
+            MTRR_TEST_REGIONS, &count) == invalid && count == 7);
+    memset(npt_regions, 0x5a, sizeof(npt_regions));
+    REQUIRE(lapisid_npt_regions_build(&capability, &mtrr_test_map, pat,
+            mtrr_sources, MTRR_TEST_SOURCES, npt_regions, MTRR_TEST_REGIONS,
+            (uint32_t *)0) == invalid);
+    REQUIRE(npt_regions[0].base == UINT64_C(0x5a5a5a5a5a5a5a5a));
+    /* Step 2, the capability, before the map. The mapping width is 0 for a
+     * capability the check refuses, NULL included. */
+    memcpy(&bad, &capability, sizeof(bad));
+    bad.logical_processor_count = 0;
+    REQUIRE(lapisid_npt_space_address_bits(&capability) == 48 &&
+            lapisid_npt_space_address_bits(&bad) == 0 &&
+            lapisid_npt_space_address_bits(
+                (const lapisid_svm_capability *)0) == 0);
+    REQUIRE(mtrr_regions_fail(&bad, &mtrr_test_map, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, unsupported) == 0);
+    memcpy(&mtrr_tamper, &mtrr_test_map, sizeof(mtrr_tamper));
+    mtrr_tamper.built = 0;
+    REQUIRE(mtrr_regions_fail(&bad, &mtrr_tamper, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, unsupported) == 0);
+    /* Step 3, the map: valid, then the capability's width and LP count. */
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_tamper, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, invalid) == 0);
+    memcpy(&mtrr_tamper, &mtrr_test_map, sizeof(mtrr_tamper));
+    mtrr_tamper.physical_address_bits = 47;
+    REQUIRE(lapisid_mtrr_map_check(&mtrr_tamper) == LAPISID_STATUS_OK);
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_tamper, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, audit) == 0);
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_tamper, 0, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, audit) == 0);
+    mtrr_tamper.physical_address_bits = 52;
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_tamper, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, audit) == 0);
+    memcpy(&mtrr_tamper, &mtrr_test_map, sizeof(mtrr_tamper));
+    mtrr_tamper.logical_processor_count = 3;
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_tamper, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, audit) == 0);
+    mtrr_tamper.logical_processor_count = 1;
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_tamper, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, audit) == 0);
+    /* Step 4, the host PAT: PAT types only, bits 7:3 of each field clear,
+     * PA0 WB. */
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map,
+            UINT64_C(0x0007040600070100), mtrr_sources, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS, invalid) == 0);
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map,
+            UINT64_C(0x0007040600070107), mtrr_sources, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS, invalid) == 0);
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map,
+            UINT64_C(0x0007040600070206), mtrr_sources, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS, invalid) == 0);
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map,
+            UINT64_C(0x0007040600070306), mtrr_sources, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS, invalid) == 0);
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map,
+            UINT64_C(0x00070c0600070106), mtrr_sources, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS, invalid) == 0);
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map,
+            UINT64_C(0x0807040600070106), mtrr_sources, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS, invalid) == 0);
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map,
+            UINT64_C(0x8007040600070106), mtrr_sources, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS, invalid) == 0);
+    /* Step 5, the sources. */
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map, pat, mtrr_sources, 0,
+            MTRR_TEST_REGIONS, invalid) == 0);
+    /* An unaligned base alone: the size shrinks by a page, so the source
+     * still ends below the next one and only the alignment rule fails. */
+    MTRR_SOURCES_FAIL(&capability, (mtrr_sources[1].base += 0x800u,
+                      mtrr_sources[1].size -= 0x1000u), invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[1].size = 0, invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[1].size = 0x1800u, invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[2].base = UINT64_C(0xff000),
+                      invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[1].base = 0, invalid);
+    MTRR_SOURCES_FAIL(&capability, (mtrr_sources[7].base = MTRR_TEST_LIMIT -
+                      0x1000u, mtrr_sources[7].size = 0x2000u), invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[7].size = ~UINT64_C(0xfff),
+                      invalid);
+    MTRR_SOURCES_FAIL(&capability, (mtrr_sources[7].base = MTRR_TEST_LIMIT,
+                      mtrr_sources[7].size = 0x1000u), invalid);
+    MTRR_SOURCES_FAIL(&capability, (mtrr_sources[7].base = MTRR_TEST_LIMIT +
+                      0x1000u, mtrr_sources[7].size = 0x1000u), invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[7].permissions = 0, invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[7].permissions = 2, invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[7].permissions = 4, invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[7].permissions = 6, invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[7].permissions = 0x0b, invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[7].permissions = 0xff, invalid);
+    MTRR_SOURCES_FAIL(&capability,
+                      mtrr_sources[7].writable_executable_audited = 2, invalid);
+    MTRR_SOURCES_FAIL(&capability,
+                      mtrr_sources[0].writable_executable_audited = 0, invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[7].reserved[0] = 1, invalid);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[7].reserved[5] = 0x80, invalid);
+    for (i = 0; i <= LAPISID_NPT_MAX_REGIONS; ++i) {
+        memset(&mtrr_sources[i], 0, sizeof(mtrr_sources[i]));
+        mtrr_sources[i].base = UINT64_C(0x100000000) + UINT64_C(0x2000) * i;
+        mtrr_sources[i].size = 0x1000u;
+        mtrr_sources[i].permissions = 1;
+    }
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map, pat, mtrr_sources,
+            LAPISID_NPT_MAX_REGIONS + 1u, LAPISID_NPT_MAX_REGIONS + 1u,
+            invalid) == 0);
+    /* The local APIC page alone would leave no region; with more, or with
+     * a neighbouring page, it is only cut out. */
+    memset(mtrr_sources, 0, sizeof(mtrr_sources[0]) * 2u);
+    mtrr_sources[0].base = MTRR_TEST_APIC;
+    mtrr_sources[0].size = 0x1000u;
+    mtrr_sources[0].permissions = 3;
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map, pat, mtrr_sources, 1,
+            MTRR_TEST_REGIONS, invalid) == 0);
+    memcpy(&mtrr_sources[1], &mtrr_sources[0], sizeof(mtrr_sources[0]));
+    mtrr_sources[1].base = MTRR_TEST_APIC + 0x1000u;
+    memcpy(&expected[0], &mtrr_expected_regions[8], sizeof(expected[0]));
+    expected[0].size = 0x1000u;
+    REQUIRE(mtrr_regions_are(&capability, &mtrr_test_map, pat, mtrr_sources, 2,
+            MTRR_TEST_REGIONS, expected, 1) == 0);
+    mtrr_sources[0].size = 0x2000u;
+    REQUIRE(mtrr_regions_are(&capability, &mtrr_test_map, pat, mtrr_sources, 1,
+            MTRR_TEST_REGIONS, expected, 1) == 0);
+    mtrr_sources[0].base = MTRR_TEST_APIC - 0x1000u;
+    memcpy(&expected[0], &mtrr_expected_regions[7], sizeof(expected[0]));
+    expected[0].base = MTRR_TEST_APIC - 0x1000u;
+    expected[0].size = 0x1000u;
+    REQUIRE(mtrr_regions_are(&capability, &mtrr_test_map, pat, mtrr_sources, 1,
+            MTRR_TEST_REGIONS, expected, 1) == 0);
+    /* Accepted: adjacent sources, a source ending at 2^48, the audit flag
+     * without WRITE|EXECUTE. Adjacent sources of different permissions
+     * stay apart, and the one from 0 to C0000h is cut at its WB/UC run. */
+    memcpy(mtrr_sources, mtrr_source_list, sizeof(mtrr_source_list));
+    memcpy(expected, mtrr_expected_regions, sizeof(mtrr_expected_regions));
+    mtrr_sources[0].size = UINT64_C(0xc0000);
+    memmove(&expected[2], &expected[1],
+            sizeof(expected[0]) * (MTRR_TEST_REGIONS - 1u));
+    expected[0].size = UINT64_C(0xa0000);
+    memcpy(&expected[1], &expected[0], sizeof(expected[0]));
+    expected[1].base = UINT64_C(0xa0000);
+    expected[1].size = UINT64_C(0x20000);
+    REQUIRE(mtrr_regions_are(&capability, &mtrr_test_map, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS + 1u, expected,
+            MTRR_TEST_REGIONS + 1u) == 0);
+    memcpy(mtrr_sources, mtrr_source_list, sizeof(mtrr_source_list));
+    memcpy(expected, mtrr_expected_regions, sizeof(mtrr_expected_regions));
+    mtrr_sources[7].base = MTRR_TEST_LIMIT - 0x1000u;
+    mtrr_sources[7].size = 0x1000u;
+    mtrr_sources[7].writable_executable_audited = 1;
+    expected[10].base = MTRR_TEST_LIMIT - 0x1000u;
+    expected[10].size = 0x1000u;
+    expected[10].writable_executable_audited = 1;
+    REQUIRE(mtrr_regions_are(&capability, &mtrr_test_map, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, expected,
+            MTRR_TEST_REGIONS) == 0);
+    /* Neighbouring pieces of one MTRR type stay apart when the permissions
+     * or the audit flags of their sources differ: the two RAM sources below
+     * 3.125 GBytes with RWX and RW (both audited), then RW unaudited and RW
+     * audited. */
+    memcpy(mtrr_sources, mtrr_source_list, sizeof(mtrr_source_list));
+    memcpy(expected, mtrr_expected_regions, sizeof(mtrr_expected_regions));
+    memmove(&expected[5], &expected[4],
+            sizeof(expected[0]) * (MTRR_TEST_REGIONS - 4u));
+    expected[4].size = UINT64_C(0xbff00000);
+    expected[5].base = UINT64_C(0xc0000000);
+    expected[5].size = UINT64_C(0x8000000);
+    mtrr_sources[3].permissions = 3;
+    expected[5].permissions = 3;
+    REQUIRE(mtrr_regions_are(&capability, &mtrr_test_map, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS + 1u, expected,
+            MTRR_TEST_REGIONS + 1u) == 0);
+    mtrr_sources[2].permissions = 3;
+    mtrr_sources[2].writable_executable_audited = 0;
+    expected[4].permissions = 3;
+    expected[4].writable_executable_audited = 0;
+    REQUIRE(mtrr_regions_are(&capability, &mtrr_test_map, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS + 1u, expected,
+            MTRR_TEST_REGIONS + 1u) == 0);
+    /* Step 6, an output over an input or over the other output: refused,
+     * nothing written. Next to them, accepted; regions_capacity entries
+     * count, not only those written. */
+    memcpy(mtrr_sources, mtrr_source_list, sizeof(mtrr_source_list));
+    memcpy(&mtrr_alias.capability, &capability, sizeof(capability));
+    count = 7;
+    REQUIRE(lapisid_npt_regions_build(&mtrr_alias.capability, &mtrr_test_map,
+            pat, mtrr_sources, MTRR_TEST_SOURCES, mtrr_alias.regions, 16,
+            &count) == invalid && count == 7);
+    REQUIRE(memcmp(&mtrr_alias.capability, &capability, sizeof(capability)) == 0);
+    memcpy(&mtrr_alias.map, &mtrr_test_map, sizeof(mtrr_test_map));
+    REQUIRE(lapisid_npt_regions_build(&capability, &mtrr_alias.map, pat,
+            mtrr_sources, MTRR_TEST_SOURCES, mtrr_alias.regions, 16, &count) ==
+            invalid && count == 7);
+    REQUIRE(memcmp(&mtrr_alias.map, &mtrr_test_map, sizeof(mtrr_test_map)) == 0);
+    memcpy(mtrr_alias.sources, mtrr_source_list, sizeof(mtrr_source_list));
+    REQUIRE(lapisid_npt_regions_build(&capability, &mtrr_test_map, pat,
+            mtrr_alias.sources, MTRR_TEST_SOURCES, mtrr_alias.regions, 16,
+            &count) == invalid && count == 7);
+    REQUIRE(memcmp(mtrr_alias.sources, mtrr_source_list,
+            sizeof(mtrr_source_list)) == 0);
+    memset(&mtrr_alias.map, 0x5a, sizeof(mtrr_alias.map));
+    REQUIRE(lapisid_npt_regions_build(&capability, &mtrr_test_map, pat,
+            mtrr_sources, MTRR_TEST_SOURCES, mtrr_alias.regions, 16,
+            &mtrr_alias.count) == invalid);
+    REQUIRE(mtrr_alias.regions[0].base == UINT64_C(0x5a5a5a5a5a5a5a5a) &&
+            mtrr_alias.regions[0].size == UINT64_C(0x5a5a5a5a5a5a5a5a));
+    memcpy(&mtrr_alias.capability, &capability, sizeof(capability));
+    memset(npt_regions, 0x5a, sizeof(npt_regions));
+    REQUIRE(lapisid_npt_regions_build(&mtrr_alias.capability, &mtrr_test_map,
+            pat, mtrr_sources, MTRR_TEST_SOURCES, npt_regions, 16,
+            &mtrr_alias.count) == invalid);
+    REQUIRE(memcmp(&mtrr_alias.capability, &capability, sizeof(capability)) == 0);
+    memcpy(&mtrr_alias.map, &mtrr_test_map, sizeof(mtrr_test_map));
+    REQUIRE(lapisid_npt_regions_build(&capability, &mtrr_alias.map, pat,
+            mtrr_sources, MTRR_TEST_SOURCES, npt_regions, 16,
+            &mtrr_alias.count) == invalid);
+    REQUIRE(memcmp(&mtrr_alias.map, &mtrr_test_map, sizeof(mtrr_test_map)) == 0);
+    memcpy(mtrr_alias.sources, mtrr_source_list, sizeof(mtrr_source_list));
+    REQUIRE(lapisid_npt_regions_build(&capability, &mtrr_test_map, pat,
+            mtrr_alias.sources, MTRR_TEST_SOURCES, npt_regions, 16,
+            &mtrr_alias.count) == invalid);
+    REQUIRE(memcmp(mtrr_alias.sources, mtrr_source_list,
+            sizeof(mtrr_source_list)) == 0);
+    REQUIRE(npt_regions[0].base == UINT64_C(0x5a5a5a5a5a5a5a5a));
+    memcpy(after.sources, mtrr_source_list, sizeof(after.sources));
+    REQUIRE(lapisid_npt_regions_build(&capability, &mtrr_test_map, pat,
+            after.sources, MTRR_TEST_SOURCES, after.regions, MTRR_TEST_REGIONS,
+            &after.count) == LAPISID_STATUS_OK);
+    REQUIRE(after.count == MTRR_TEST_REGIONS &&
+            memcmp(after.regions, mtrr_expected_regions,
+                   sizeof(after.regions)) == 0);
+    memcpy(before_sources.sources, mtrr_source_list,
+           sizeof(before_sources.sources));
+    REQUIRE(lapisid_npt_regions_build(&capability, &mtrr_test_map, pat,
+            before_sources.sources, MTRR_TEST_SOURCES, before_sources.regions,
+            MTRR_TEST_REGIONS, &count) == LAPISID_STATUS_OK);
+    REQUIRE(count == MTRR_TEST_REGIONS);
+    count = 7;
+    REQUIRE(lapisid_npt_regions_build(&capability, &mtrr_test_map, pat,
+            before_sources.sources, MTRR_TEST_SOURCES, before_sources.regions,
+            MTRR_TEST_REGIONS + 1u, &count) == invalid && count == 7);
+    /* Step 7, a WC piece without a WC field in the host PAT; the lowest WC
+     * field otherwise. After the sources. */
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map,
+            UINT64_C(0x0007040600070406), mtrr_sources, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS, audit) == 0);
+    MTRR_SOURCES_FAIL(&capability, mtrr_sources[1].size = 0, invalid);
+    memcpy(mtrr_sources, mtrr_source_list, sizeof(mtrr_source_list));
+    mtrr_sources[1].size = 0;
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map,
+            UINT64_C(0x0007040600070406), mtrr_sources, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS, invalid) == 0);
+    memcpy(mtrr_sources, mtrr_source_list, sizeof(mtrr_source_list));
+    memcpy(expected, mtrr_expected_regions, sizeof(mtrr_expected_regions));
+    expected[5].pat_index = 7;
+    REQUIRE(mtrr_regions_are(&capability, &mtrr_test_map,
+            UINT64_C(0x0107040600070406), mtrr_sources, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS, expected, MTRR_TEST_REGIONS) == 0);
+    expected[5].pat_index = 3;
+    REQUIRE(mtrr_regions_are(&capability, &mtrr_test_map,
+            UINT64_C(0x0001040601070406), mtrr_sources, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS, expected, MTRR_TEST_REGIONS) == 0);
+    /* Without the frame buffer no WC field is needed. */
+    memmove(&mtrr_sources[4], &mtrr_sources[5],
+            sizeof(mtrr_sources[0]) * (MTRR_TEST_SOURCES - 5u));
+    memcpy(expected, mtrr_expected_regions, sizeof(mtrr_expected_regions));
+    memmove(&expected[5], &expected[7],
+            sizeof(expected[0]) * (MTRR_TEST_REGIONS - 7u));
+    REQUIRE(mtrr_regions_are(&capability, &mtrr_test_map,
+            UINT64_C(0x0007040600070406), mtrr_sources, MTRR_TEST_SOURCES - 1u,
+            MTRR_TEST_REGIONS - 2u, expected, MTRR_TEST_REGIONS - 2u) == 0);
+    /* Step 8, more regions than the capacity, after step 7. */
+    memcpy(mtrr_sources, mtrr_source_list, sizeof(mtrr_source_list));
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS - 1u, unsupported) == 0);
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, 0, unsupported) == 0);
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map,
+            UINT64_C(0x0007040600070406), mtrr_sources, MTRR_TEST_SOURCES,
+            MTRR_TEST_REGIONS - 1u, audit) == 0);
+    /* 1024 sources give 1024 regions; the APIC page in one of them would
+     * make 1025, beyond LAPISID_NPT_MAX_REGIONS whatever the capacity. */
+    for (i = 0; i < LAPISID_NPT_MAX_REGIONS; ++i) {
+        memset(&mtrr_sources[i], 0, sizeof(mtrr_sources[i]));
+        mtrr_sources[i].base = UINT64_C(0x100000000) + UINT64_C(0x2000) * i;
+        mtrr_sources[i].size = 0x1000u;
+        mtrr_sources[i].permissions = 1;
+        memset(&expected[i], 0, sizeof(expected[i]));
+        expected[i].base = mtrr_sources[i].base;
+        expected[i].size = 0x1000u;
+        expected[i].permissions = 1;
+    }
+    REQUIRE(mtrr_regions_are(&capability, &mtrr_test_map, pat, mtrr_sources,
+            LAPISID_NPT_MAX_REGIONS, LAPISID_NPT_MAX_REGIONS, expected,
+            LAPISID_NPT_MAX_REGIONS) == 0);
+    mtrr_sources[0].base = MTRR_TEST_APIC - 0x1000u;
+    mtrr_sources[0].size = 0x3000u;
+    REQUIRE(mtrr_regions_fail(&capability, &mtrr_test_map, pat, mtrr_sources,
+            LAPISID_NPT_MAX_REGIONS, LAPISID_NPT_MAX_REGIONS + 1u,
+            unsupported) == 0);
+
+    /* Sources end at or below 2^lapisid_npt_space_address_bits, not
+     * 2^physical width: with a guest width of 40 the map, built for 48
+     * physical bits, still belongs to the capability, and the last page
+     * below 2^40 is the highest a source can reach. The gate's captures
+     * change here, so this comes last. */
+    REQUIRE(npt_gate_capability(2, UINT32_C(0x00283030), MTRR_TEST_SYSCFG,
+            &narrow) == 0);
+    REQUIRE(narrow.physical_address_bits == 48 &&
+            narrow.guest_physical_address_bits == 40 &&
+            lapisid_npt_space_address_bits(&narrow) == 40);
+    memcpy(mtrr_sources, mtrr_source_list, sizeof(mtrr_source_list));
+    memcpy(expected, mtrr_expected_regions, sizeof(mtrr_expected_regions));
+    mtrr_sources[7].base = (UINT64_C(1) << 40) - 0x1000u;
+    mtrr_sources[7].size = 0x1000u;
+    expected[10].base = mtrr_sources[7].base;
+    expected[10].size = 0x1000u;
+    REQUIRE(mtrr_regions_are(&narrow, &mtrr_test_map, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, expected,
+            MTRR_TEST_REGIONS) == 0);
+    mtrr_sources[7].size = 0x2000u;
+    REQUIRE(mtrr_regions_fail(&narrow, &mtrr_test_map, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, invalid) == 0);
+    mtrr_sources[7].base = UINT64_C(1) << 40;
+    mtrr_sources[7].size = 0x1000u;
+    REQUIRE(mtrr_regions_fail(&narrow, &mtrr_test_map, pat, mtrr_sources,
+            MTRR_TEST_SOURCES, MTRR_TEST_REGIONS, invalid) == 0);
+    REQUIRE(lapisid_npt_regions_check(&narrow, &mtrr_test_map, pat, expected,
+            MTRR_TEST_REGIONS) == LAPISID_STATUS_OK);
+    expected[10].base = UINT64_C(1) << 40;
+    REQUIRE(lapisid_npt_regions_check(&narrow, &mtrr_test_map, pat, expected,
+            MTRR_TEST_REGIONS) == invalid);
+    return 0;
+}
+
+static int test_npt_regions_check(void)
+{
+    lapisid_svm_capability capability;
+    lapisid_svm_capability bad;
+    const uint64_t pat = LAPISID_NPT_HOST_PAT_EXAMPLE;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    uint32_t i;
+    REQUIRE(mtrr_fixture(MTRR_TEST_SYSCFG, &capability) == 0);
+    REQUIRE(mtrr_build_is(&capability, mtrr_runs_fixture, MTRR_TEST_RUNS,
+            MTRR_TEST_APIC, 0) == 0);
+#define MTRR_CHECK_IS(change, count, status) do { \
+    memcpy(mtrr_check_regions, mtrr_expected_regions, \
+           sizeof(mtrr_expected_regions)); \
+    change; \
+    REQUIRE(lapisid_npt_regions_check(&capability, &mtrr_test_map, pat, \
+            mtrr_check_regions, count) == status); \
+} while (0)
+    MTRR_CHECK_IS((void)0, MTRR_TEST_REGIONS, LAPISID_STATUS_OK);
+    /* Steps 1 to 4 of build. */
+    REQUIRE(lapisid_npt_regions_check((const lapisid_svm_capability *)0,
+            &mtrr_test_map, pat, mtrr_expected_regions, MTRR_TEST_REGIONS) ==
+            invalid);
+    REQUIRE(lapisid_npt_regions_check(&capability, (const lapisid_mtrr_map *)0,
+            pat, mtrr_expected_regions, MTRR_TEST_REGIONS) == invalid);
+    REQUIRE(lapisid_npt_regions_check(&capability, &mtrr_test_map, pat,
+            (const lapisid_npt_region *)0, MTRR_TEST_REGIONS) == invalid);
+    memcpy(&bad, &capability, sizeof(bad));
+    bad.logical_processor_count = 0;
+    REQUIRE(lapisid_npt_regions_check(&bad, &mtrr_test_map, pat,
+            mtrr_expected_regions, MTRR_TEST_REGIONS) ==
+            LAPISID_STATUS_UNSUPPORTED);
+    memcpy(&mtrr_tamper, &mtrr_test_map, sizeof(mtrr_tamper));
+    mtrr_tamper.built = 0;
+    REQUIRE(lapisid_npt_regions_check(&capability, &mtrr_tamper, pat,
+            mtrr_expected_regions, MTRR_TEST_REGIONS) == invalid);
+    mtrr_tamper.built = 1;
+    mtrr_tamper.physical_address_bits = 47;
+    REQUIRE(lapisid_npt_regions_check(&capability, &mtrr_tamper, pat,
+            mtrr_expected_regions, MTRR_TEST_REGIONS) == audit);
+    REQUIRE(lapisid_npt_regions_check(&capability, &mtrr_test_map,
+            UINT64_C(0x0007040600070100), mtrr_expected_regions,
+            MTRR_TEST_REGIONS) == invalid);
+    /* The regions under the space's rules. */
+    MTRR_CHECK_IS((void)0, 0, invalid);
+    /* An unaligned base alone, ending below the next region. */
+    MTRR_CHECK_IS((mtrr_check_regions[3].base += 0x800u,
+                   mtrr_check_regions[3].size -= 0x1000u),
+                  MTRR_TEST_REGIONS, invalid);
+    MTRR_CHECK_IS(mtrr_check_regions[3].pat_index = 8, MTRR_TEST_REGIONS, invalid);
+    MTRR_CHECK_IS(mtrr_check_regions[0].writable_executable_audited = 0,
+                  MTRR_TEST_REGIONS, invalid);
+    MTRR_CHECK_IS(mtrr_check_regions[4].base = UINT64_C(0xf8000),
+                  MTRR_TEST_REGIONS, invalid);
+    /* A region holding the local APIC page: the two around it joined, or
+     * the page itself. */
+    MTRR_CHECK_IS((mtrr_check_regions[7].size = UINT64_C(0x400000),
+                   memmove(&mtrr_check_regions[8], &mtrr_check_regions[9],
+                           sizeof(mtrr_check_regions[0]) * 2u)),
+                  MTRR_TEST_REGIONS - 1u, audit);
+    MTRR_CHECK_IS((memmove(&mtrr_check_regions[9], &mtrr_check_regions[8],
+                           sizeof(mtrr_check_regions[0]) * 3u),
+                   mtrr_check_regions[8].base = MTRR_TEST_APIC,
+                   mtrr_check_regions[8].size = 0x1000u),
+                  MTRR_TEST_REGIONS + 1u, audit);
+    /* A region spanning two MTRR types: WC and UC, WB and UC, UC and WP. */
+    MTRR_CHECK_IS((mtrr_check_regions[5].size = UINT64_C(0x10000000),
+                   memmove(&mtrr_check_regions[6], &mtrr_check_regions[7],
+                           sizeof(mtrr_check_regions[0]) * 4u)),
+                  MTRR_TEST_REGIONS - 1u, audit);
+    MTRR_CHECK_IS(mtrr_check_regions[0].size = UINT64_C(0xa1000),
+                  MTRR_TEST_REGIONS, audit);
+    MTRR_CHECK_IS((mtrr_check_regions[2].size = UINT64_C(0x23000),
+                   mtrr_check_regions[3].base = UINT64_C(0xef000),
+                   mtrr_check_regions[3].size = UINT64_C(0x11000)),
+                  MTRR_TEST_REGIONS, audit);
+    /* A PAT index other than the rule's, even one naming the same type
+     * (PA4 is WB in the example). */
+    MTRR_CHECK_IS(mtrr_check_regions[5].pat_index = 0, MTRR_TEST_REGIONS, audit);
+    MTRR_CHECK_IS(mtrr_check_regions[6].pat_index = 1, MTRR_TEST_REGIONS, audit);
+    MTRR_CHECK_IS(mtrr_check_regions[0].pat_index = 4, MTRR_TEST_REGIONS, audit);
+    MTRR_CHECK_IS(mtrr_check_regions[10].pat_index = 3, MTRR_TEST_REGIONS, audit);
+    /* Not proven: which ranges the guest may reach, and that neighbours
+     * were joined. A split of a region, or a region left out, passes. */
+    MTRR_CHECK_IS((memmove(&mtrr_check_regions[5], &mtrr_check_regions[4],
+                           sizeof(mtrr_check_regions[0]) * 7u),
+                   mtrr_check_regions[4].size = UINT64_C(0x3ff00000),
+                   mtrr_check_regions[5].base = UINT64_C(0x40000000),
+                   mtrr_check_regions[5].size = UINT64_C(0x88000000)),
+                  MTRR_TEST_REGIONS + 1u, LAPISID_STATUS_OK);
+    MTRR_CHECK_IS((void)0, MTRR_TEST_REGIONS - 1u, LAPISID_STATUS_OK);
+#undef MTRR_CHECK_IS
+    /* At most LAPISID_NPT_MAX_REGIONS regions. */
+    for (i = 0; i <= LAPISID_NPT_MAX_REGIONS; ++i) {
+        memset(&npt_regions[i], 0, sizeof(npt_regions[i]));
+        npt_regions[i].base = UINT64_C(0x100000000) + UINT64_C(0x2000) * i;
+        npt_regions[i].size = 0x1000u;
+        npt_regions[i].permissions = 1;
+    }
+    REQUIRE(lapisid_npt_regions_check(&capability, &mtrr_test_map, pat,
+            npt_regions, LAPISID_NPT_MAX_REGIONS) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_npt_regions_check(&capability, &mtrr_test_map, pat,
+            npt_regions, LAPISID_NPT_MAX_REGIONS + 1u) == invalid);
+    return 0;
+}
+
 static int test_latency_policy(void)
 {
     uint64_t samples[LAPISID_LATENCY_SAMPLE_COUNT];
@@ -9338,8 +10977,13 @@ int main(void)
     REQUIRE(test_npt_space_range_edges() == 0);
     REQUIRE(test_npt_space_binding() == 0);
     REQUIRE(test_vmcb_check_launch() == 0);
+    REQUIRE(test_mtrr_map_build() == 0);
+    REQUIRE(test_mtrr_map_failures() == 0);
+    REQUIRE(test_mtrr_map_check_and_type() == 0);
+    REQUIRE(test_npt_regions_build() == 0);
+    REQUIRE(test_npt_regions_check() == 0);
     REQUIRE(test_latency_policy() == 0);
     REQUIRE(test_uefi_exit_status() == 0);
-    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser (synthetic tables) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published), latency statistics/budget and UEFI exit status (not hardware activation)");
+    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser (synthetic tables) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published), MTRR memory-type map and NPT region list (synthetic MTRR values; no MSR access), latency statistics/budget and UEFI exit status (not hardware activation)");
     return 0;
 }

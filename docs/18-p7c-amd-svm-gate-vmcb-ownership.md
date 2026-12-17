@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT dan topologi profil v2
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT
 
-Status 2026-12-16, ditambah §9 sampai §12 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §13 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -564,7 +564,7 @@ Semua pemeriksaan terjadi sebelum tulisan pertama. Bila build gagal, tidak ada t
 
 ### 9.4 Urutan publikasi (langkah 3 diimplementasikan host-side)
 
-1. **BSP.** Gate kapabilitas seluruh LP dijalankan. Ledger diinisialisasi dengan lebar efektif dan jumlah LP capability, yang harus sama dengan jumlah LP grup. Build, `check_binding` dan karena itu `check_launch` menolak ledger dengan jumlah LP lain. Lalu pool, VMCB, MSRPM serta IOPM diklaim. Region dibentuk dari memory map UEFI, dipecah di batas MTRR, tanpa halaman local APIC (kewajiban INIT §3). Lalu `required_tables`, build dan audit. Grup P7a diinisialisasi dengan `root_pa` sebagai root, dan kedua peta izin ditulis dan diperiksa (§8.5 langkah 1). *Belum diimplementasikan.*
+1. **BSP.** Gate kapabilitas seluruh LP dijalankan. Ledger diinisialisasi dengan lebar efektif dan jumlah LP capability, yang harus sama dengan jumlah LP grup. Build, `check_binding` dan karena itu `check_launch` menolak ledger dengan jumlah LP lain. Lalu pool, VMCB, MSRPM serta IOPM diklaim. Region dibentuk dari memory map UEFI, dipecah di batas MTRR, tanpa halaman local APIC (kewajiban INIT §3), dengan indeks PAT host per region. Lalu `required_tables`, build dan audit. Grup P7a diinisialisasi dengan `root_pa` sebagai root, dan kedua peta izin ditulis dan diperiksa (§8.5 langkah 1). *Pembentukan region dari peta MTRR, range sumber dan PAT host ada host-side (§13). Pengambilan MSR dan memory map, pemuatan PAT host dan pemanggilnya belum diimplementasikan.*
 2. **Setiap LP.** `lapisid_vmcb_initialize_control` dengan N_CR3 = `root_pa` dan TLB_CONTROL = flush pertama capability (03h dengan FlushByAsid, selain itu 01h). Lalu `check_control` dan `check_npt_ownership` untuk LP itu. LP yang lolos dilaporkan dengan `lapisid_lp_group_mark_prepared(group, lp, vmcb_pa)`, dan LP yang gagal dengan `lapisid_lp_group_fail`. P7a tidak memakai operasi atomik, jadi laporan harus diserialisasi, misalnya setiap LP menulis slot miliknya dan BSP menerapkannya ke grup menurut urutan indeks. *Fungsi per LP ada; serialisasi belum.*
 3. **Rendezvous.** BSP menunggu semua LP dengan timeout. LP yang tidak melapor tetap `EMPTY`. Lalu BSP menjalankan `lapisid_vmcb_check_launch` sekali. Bila hasilnya `OK`, semua LP dilepas. Selain itu, grup sudah `ROLLBACK_REQUIRED` dan seluruh LP di-rollback dengan `lapisid_lp_group_rollback` tanpa VMRUN. *Keputusan ini diimplementasikan host-side; IPI dan penantian belum.*
 4. **VMRUN pertama** di setiap LP mengonsumsi flush itu. LP menandai dirinya aktif (`mark_active`) hanya setelah VMRUN-nya berhasil. Sesudahnya runtime menulis TLB_CONTROL 00h (`vmcb.h`). *Belum diimplementasikan.*
@@ -1041,3 +1041,174 @@ Ini bukan jalur downgrade: `verify` tetap menolak v1, dan pesan penolakannya kin
   - 2 mutan baru yang diprediksi ekuivalen sebelum run (E02, E03).
 
   Terhadap test sebelum tindak lanjut, keempat mutan Z bertahan. Itu repro celah F4. Dengan test baru, 52 dari 52 mutan non-ekuivalen mati. Ketiga mutan ekuivalen bertahan sesuai prediksi. Untuk E01, schema sudah menolak jumlah LP yang bukan integer. Untuk E02 dan E03, `build_signed_bundle` sudah memvalidasi payload dan menyimpan salinannya, sehingga verifikasi ulang hasil migrasi dan salinan topologi tidak dapat diamati.
+
+## 13. Langkah 4 (desain B) — peta tipe memori MTRR dan daftar region NPT (`src/vmm/svm/mtrr_map.{h,c}`, `src/vmm/svm/npt_regions.{h,c}`)
+
+Status 2026-12-17: **host-side saja.** Kedua modul adalah fungsi murni atas nilai yang sudah diambil. Tidak ada RDMSR atau WRMSR, pembacaan memory map UEFI, atau pemuatan PAT host, dan belum ada pemanggil di loader. Daftar region yang dihasilkan adalah input `lapisid_npt_space_build` (§9) untuk capability yang sama. Range sumber, yaitu apa yang boleh dicapai guest, adalah keputusan pemilik yang belum diambil (§13.7).
+
+### 13.1 Celah yang ditutup
+
+§9.4 langkah 1 mensyaratkan region yang dipecah di batas MTRR, tanpa halaman local APIC, dengan indeks PAT host per region. `npt_space` sendiri menerima region apa pun yang bentuknya valid. Sebelum potongan ini, tidak ada yang memeriksa empat hal berikut:
+
+- **Region yang melintasi dua tipe MTRR.** Leaf 2 MiB di atas MTRR dengan tipe berbeda membuat tipe memorinya tidak terdefinisi (§7.7.4).
+- **Halaman local APIC yang dipetakan.** Dalam mode xAPIC, tulisan ICR guest lewat halaman itu mencapai APIC fisik tanpa #VMEXIT, sehingga kewajiban INIT (`vmcb.h`, §10.5) tidak dapat dipenuhi.
+- **Indeks PAT yang memberi tipe lain dari native.** Contohnya frame buffer WC yang menjadi UC, atau MMIO yang menjadi WB.
+- **MTRR yang berbeda antar LP.** Prosesor tidak memeriksa keseragaman (§7.7.5), sehingga satu alamat dapat bertipe berbeda di LP berbeda. Padahal NPT desain B dipakai bersama oleh semua LP.
+
+### 13.2 Sumber
+
+Sumbernya AMD64 APM Vol. 2 (24593) rev. 3.46. Rincian field ada di komentar `mtrr_map.h` dan `npt_regions.h`.
+
+| Bagian | Isi | Sumber |
+|---|---|---|
+| Encoding tipe | UC 00h, WC 01h, WT 04h, WP 05h, WB 06h. UC- 07h hanya ada di PAT | Table 7-6, Table 7-9 |
+| MTRRcap (0FEh) | VCNT 7:0, FIX bit 8, WC bit 10, bit lain reserved. Paling banyak delapan range variabel | Gambar 7-12, §7.7.2 |
+| Fixed range (250h, 258h, 259h, 268h–26Fh) | 88 range di bawah 1 MiB. Byte k sebuah register adalah range ke-k register itu. Bit 2:0 adalah tipe. Bit 4:3 adalah RdMem/WrMem, yang dibaca 0 selama SYSCFG.MtrrFixDramModEn 0. Bit 7:5 reserved | Gambar 7-8, Table 7-7, §7.9.1, Gambar 7-14, §3.2.1 |
+| PhysBase n (200h + 2n), PhysMask n (201h + 2n) | Base: tipe 7:0, bit 11:8 dan 63:52 MBZ. Mask: V bit 11, bit 10:0 dan 63:52 MBZ. Ukurannya pangkat dua minimal 4 KiB, dan base selaras dengan ukuran itu | Gambar 7-9, 7-10 |
+| MTRRdefType (2FFh) | Tipe 7:0, FE bit 10, E bit 11, bit 9:8 dan 63:12 MBZ. E 0 membuat setiap alamat UC. FE 0 mematikan fixed range | Gambar 7-11 |
+| Prioritas | Di bawah 1 MiB fixed range menang. Antar range variabel: tipe yang sama memberi tipe itu, adanya UC memberi UC, dan WT dengan hanya WB memberi WT. Kombinasi lain tidak terdefinisi | §7.7.4 |
+| SYSCFG, TOP_MEM2 (C001_001Dh) | Tom2ForceMemTypeWB (bit 22) membuat tipe default WB dari 4 GiB sampai TOP_MEM2 selama MTRRdefType.E 1. Range variabel tetap menang atasnya. MtrrTom2En adalah bit 21, dan TOP_MEM2 memakai bit 51:23 | §3.2.1, Gambar 7-18 |
+| Keseragaman | MTRR semua prosesor harus mengkarakterisasi memori dengan cara yang sama, tetapi prosesor tidak memeriksanya | §7.7.5 |
+| APIC_BASE (01Bh) | ABA 51:12, AE bit 11, EXTD bit 10, BSC bit 8. Bit 63:52, 9 dan 7:0 MBZ. AE 0 dengan EXTD 1 tidak valid. Halaman register APIC harus berada di region uncacheable | Gambar 16-2, Table 16-5, §16.3.2 |
+| Nested paging | MTRR hanya berlaku untuk alamat fisik sistem, dan tidak ada MTRR guest. Tipe PAT guest dan tipe PAT host digabung menurut Table 15-19, lalu hasilnya digabung dengan tipe MTRR menurut Table 15-20. Secara native, tipe PAT guest digabung dengan tipe MTRR menurut Table 7-11 | §15.25.9, §7.8.5 |
+
+### 13.3 Indeks PAT host
+
+Leaf NPT memilih entri PAT host lewat bit PWT, PCD dan PAT (§9.2). Untuk setiap pasangan tipe PAT guest dan tipe MTRR, hasil nested (Table 15-19, lalu 15-20) dibandingkan dengan hasil native (Table 7-11, yang barisnya sama dengan Table 15-20):
+
+- **Tipe host WB** memberi tipe native di semua tempat bertipe MTRR UC. Di tipe MTRR WP, WT dan WB hasilnya juga tipe native, kecuali untuk WC guest. WC guest menjadi WC+ (tidak di-cache dan write-combining, tetapi men-snoop cache), padahal secara native WC. Tidak ada tipe host yang menghindari perubahan itu tanpa mengubah tipe lain.
+- **Di tipe MTRR WC**, hanya tipe host WC yang memberi tipe native untuk setiap tipe guest. Tipe host WB akan mengubah UC- guest menjadi CD, bukan WC.
+
+Aturannya: potongan bertipe MTRR WC mendapat indeks PAT terendah yang entri host-nya WC, dan setiap potongan lain mendapat indeks 0. Entri 0 (PA0) harus WB, yang memang sudah diwajibkan untuk walk tabel (§9.5). `LAPISID_NPT_HOST_PAT_EXAMPLE` (`0007040600070106h`) adalah nilai reset PAT dengan PA1 diganti WC.
+
+### 13.4 API dan urutan pemeriksaan
+
+| Fungsi | Isi |
+|---|---|
+| `lapisid_mtrr_map_build` | Membangun peta dari capture setiap LP. Register MTRR, TOP_MEM2 dan APIC_BASE diperiksa, lalu tipe setiap alamat di bawah 2^lebar fisik dihitung sebagai run maksimal. Hasilnya harus sama di setiap LP, dan halaman APIC harus bertipe UC. Laporan menyebut alasan (0..11) dan LP pertama yang gagal |
+| `lapisid_mtrr_map_check` | Memeriksa ulang bahwa peta dapat ditulis build: lebar 1..52, 1..128 run yang menaik dari 0 di bawah 2^lebar, hanya tipe MTRR, run bersebelahan berbeda tipe, byte reserved nol, jumlah LP 1..4096, EXTD 0 atau 1, serta halaman APIC selaras di bawah 2^lebar dan bertipe UC |
+| `lapisid_mtrr_map_type` | Tipe satu alamat dan akhir run-nya |
+| `lapisid_npt_regions_build` | Membentuk region dari range sumber. Halaman local APIC dibuang, range dipecah di setiap perubahan tipe MTRR, indeks PAT dipilih menurut §13.3, dan potongan bersebelahan dengan izin, flag audit dan tipe MTRR yang sama digabung |
+| `lapisid_npt_regions_check` | Memeriksa ulang daftar region sebelum publikasi: aturan region `npt_space`, tidak memuat byte halaman APIC, tidak melintasi dua tipe MTRR, dan indeks PAT menurut §13.3 |
+| `lapisid_npt_space_address_bits` | Lebar pemetaan space (§9.1) untuk capability, atau 0 bila `lapisid_svm_capability_check` menolak capability itu. Diekspor dari `npt_space.c` tanpa perubahan logika, agar sumber dibatasi pada lebar yang sama dengan space |
+
+Build peta memeriksa dalam urutan ini, dan kegagalan pertama menentukan status dan laporan:
+
+1. Pointer NULL: `INVALID_ARGUMENT`.
+2. Capability yang tidak mungkin keluar dari gate: `UNSUPPORTED`.
+3. Jumlah capture tidak sama dengan jumlah LP capability, atau `*map` tumpang tindih dengan input: `INVALID_ARGUMENT`.
+4. Per LP menurut urutan indeks, semuanya `AUDIT_REQUIRED`:
+   - MTRRcap, MTRRdefType, fixed range, pasangan variabel, aturan TOP_MEM2 dan APIC_BASE, dalam urutan itu;
+   - tipe setiap alamat, dengan overlap yang tidak terdefinisi ditolak;
+   - mulai LP 1: tipe, halaman APIC dan EXTD sama dengan LP 0.
+
+   Sebuah field hanya diperiksa di tempat ia menentukan tipe. Byte fixed range diperiksa hanya bila E, FE dan FIX diset, dan pasangan variabel hanya bila V-nya diset. Tipe default dan pasangan variabel diperiksa hanya bila E diset, dan TOP_MEM2 hanya bila Tom2ForceMemTypeWB berlaku. Nilai mentah boleh berbeda antar LP selama tipenya sama.
+5. Tipe di halaman APIC bukan UC: `AUDIT_REQUIRED`.
+
+`*map` hanya ditulis pada `OK`. `report` boleh NULL. Bila tidak NULL, `report` ditulis pada setiap return, kecuali bila tumpang tindih dengan input atau `*map`. Dalam hal itu hasilnya `INVALID_ARGUMENT` tanpa tulisan.
+
+Build region memeriksa dalam urutan ini:
+
+1. Pointer NULL: `INVALID_ARGUMENT`.
+2. Capability: `UNSUPPORTED`.
+3. Peta yang tidak lolos `lapisid_mtrr_map_check` memberi `INVALID_ARGUMENT`. Lebar dan jumlah LP peta yang berbeda dari capability memberi `AUDIT_REQUIRED`.
+4. PAT host: setiap entri adalah tipe PAT dengan bit 7:3 nol, dan PA0 = WB (`INVALID_ARGUMENT`).
+5. Sumber, semuanya `INVALID_ARGUMENT`:
+   - jumlah 1..1024;
+   - setiap sumber selaras halaman dengan ukuran bukan nol, dan berakhir paling tinggi di 2^`lapisid_npt_space_address_bits`;
+   - sumber menaik dan disjoint (boleh bersebelahan);
+   - READ wajib, tidak ada bit di atas EXECUTE, flag audit 0 atau 1, dan 1 untuk W+X;
+   - byte reserved nol;
+   - bukan halaman APIC saja, yang tidak akan menyisakan region.
+6. Output yang tumpang tindih dengan input atau dengan output lain: `INVALID_ARGUMENT`.
+7. Potongan bertipe WC tanpa entri WC di PAT host: `AUDIT_REQUIRED`.
+8. Region lebih banyak dari kapasitas atau dari 1024: `UNSUPPORTED`.
+
+Semua pemeriksaan terjadi sebelum tulisan pertama. Bila build gagal, region dan `*region_count` tidak berubah. Pada `OK`, entri setelah daftar juga tidak berubah.
+
+### 13.5 Yang dibuktikan dan yang tidak
+
+`OK` dari build peta berarti:
+
+- register setiap LP valid menurut APM;
+- tipe setiap alamat di bawah 2^lebar terdefinisi dan sama di setiap LP;
+- base dan mode APIC sama di setiap LP, dan halaman APIC bertipe UC.
+
+`OK` dari build region berarti:
+
+- setiap region berada di dalam satu sumber dan satu run MTRR;
+- halaman APIC tidak ada di region mana pun;
+- indeks PAT mengikuti §13.3;
+- `lapisid_npt_space_build` menerima daftarnya untuk capability yang sama (dipaku test, §13.8).
+
+Yang tidak dibuktikan:
+
+- **Routing.** Fungsi ini tidak memodelkan apakah sebuah alamat menuju DRAM atau MMIO (TOP_MEM, TOP_MEM2, IORR, RdMem/WrMem, §7.9), juga kombinasi routing dan tipe yang reserved di Table 7-13. Bit RdMem/WrMem fixed range tidak ditafsirkan dan tidak dibandingkan. Bit itu hanya terbaca selama MtrrFixDramModEn diset, dan gate membolehkan nilai itu berbeda antar LP.
+- **Range sumber.** Fungsi hanya membentuk region dari range yang diberikan. Apa yang boleh dicapai guest adalah keputusan pemilik (§13.7).
+- **WC+.** WC guest di memori bertipe MTRR WP, WT atau WB menjadi WC+ (§13.3), sehingga berbeda dari native.
+- **Penggabungan.** `regions_check` tidak membuktikan bahwa region bersebelahan sudah digabung. Daftar yang lebih terpecah dari hasil build tetap lolos.
+- **Kebenaran capture.** Platform layer yang membaca MSR di setiap LP belum ada.
+
+### 13.6 Kewajiban platform layer dan runtime
+
+- Di setiap LP, sebelum LapisID mengubah register mana pun, baca MTRRcap, MTRRdefType, kesebelas register fixed range, pasangan variabel 0..VCNT−1, TOP_MEM2 dan APIC_BASE. Register yang tidak ada dicatat 0, yaitu fixed range tanpa MTRRcap.FIX dan pasangan mulai VCNT. SYSCFG diambil dari capture gate SVM.
+- Bangun peta setelah gate `OK`, dari capture LP yang sama yang diterima gate.
+- Muat PAT host yang diberikan ke build region di setiap LP sebelum VMRUN pertama, dengan PA0 = WB (§9.5). PAT itu tidak diubah selama LP mana pun dapat menjalankan guest.
+- Tulisan guest ke MTRR, SYSCFG, TOP_MEM2, IORR dan APIC_BASE tetap di-intercept (lantai §8.4). Perubahan tipe atau halaman APIC setelah build membatalkan peta dan daftar region, sedangkan NPT desain B tidak berubah setelah launch (§9.4 langkah 5). Handler tulisan itu belum ada (§13.7).
+- Jalankan lagi `lapisid_npt_regions_check` tepat sebelum publikasi. `check_launch` belum menuntutnya.
+- Siapkan stack yang cukup. Di target UEFI (Clang `-O1`, `x86_64-pc-windows-msvc`), frame `lapisid_mtrr_map_build` 2568 byte dan frame `compute_runs` di bawahnya 952 byte, jadi sekitar 3,5 KiB untuk build peta. Frame setiap fungsi build region di bawah 256 byte.
+
+### 13.7 Keputusan pemilik
+
+1. **Range yang boleh dicapai guest.** Ini blocker untuk pemanggil `lapisid_npt_regions_build`. Pilihannya:
+   - (A) **Range yang didaftar:** RAM dan MMIO dari memory map UEFI, aperture memori root bridge PCI (misalnya dari `EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL.Configuration`), dan MMIO platform yang disebut tabel ACPI. Akses lain menjadi #VMEXIT(NPF). NPT desain B tidak berubah setelah launch, jadi alamat yang tidak didaftar tidak dapat ditambahkan kemudian. Handler NPF hanya dapat mengemulasi atau menghentikan guest. Pilihan ini sesuai aturan fail-closed. Akibatnya, perangkat dengan MMIO yang tidak didaftar membuat Windows gagal.
+   - (B) **Seluruh ruang alamat** sampai 2^lebar, kecuali range ledger dan halaman APIC. Setiap alamat berperilaku seperti native, tetapi MMIO setiap perangkat dilewatkan tanpa audit per perangkat. Dengan leaf 2 MiB pilihan ini membutuhkan 262.657 tabel, di atas batas pool 65536 (§9.7). Karena itu (B) membutuhkan leaf 1 GiB, yang belum diimplementasikan.
+
+   Rekomendasi: (A). Hanya (A) yang sesuai aturan `CLAUDE.md` bahwa passthrough memerlukan audit per kelas, perangkat dan revisi firmware. Sumber aperture dan pencocokannya dengan revisi firmware saat launch perlu dirancang tersendiri.
+2. **Mode APIC dan halaman xAPIC.** Halaman local APIC selalu dibuang dari NPT. Dalam mode xAPIC, setiap akses guest ke register APIC (EOI, ICR, timer) menjadi #VMEXIT(NPF), dan runtime harus mendekode lalu mengemulasi instruksinya. Biayanya satu exit per interrupt. Dalam mode x2APIC, register APIC adalah MSR, dan MSRPM menentukan mana yang exit. Mode Windows di lab belum diketahui (§8.8). Pilihannya:
+   - menerima biaya NPF dengan emulator MMIO APIC;
+   - memakai AVIC, yang memerlukan review APM tersendiri;
+   - mewajibkan mode x2APIC. Pilihan ini mengubah setelan firmware atau boot Windows, jadi memerlukan persetujuan pemilik.
+3. **Tulisan guest ke MTRR.** Lantai §8.4 men-intercept tulisan itu, tetapi handler-nya belum ada. Peta dan NPT tidak berubah setelah launch, jadi tulisan yang mengubah tipe tidak dapat diterapkan. Pilihannya:
+   - menerima hanya tulisan yang nilainya sama dengan nilai yang di-capture (tanpa efek), dan menolak selebihnya secara fail-closed;
+   - menyimpan nilai bayangan yang dikembalikan ke RDMSR guest tanpa diterapkan, sehingga tipe yang diharapkan guest berbeda dari tipe sebenarnya.
+
+   Rekomendasi: pilihan pertama. Belum diukur apakah Windows menulis MTRR di platform lab, dan dengan nilai apa.
+4. **IOIO_PROT** tetap terbuka (§8.8).
+
+### 13.8 Bukti
+
+- **Test.** Lima fungsi test baru di `tests/unit/test_native.c`: `test_mtrr_map_build`, `test_mtrr_map_failures`, `test_mtrr_map_check_and_type`, `test_npt_regions_build` dan `test_npt_regions_check`. Jumlah `REQUIRE` naik dari 2313 ke 2570, dan fungsi test dari 51 ke 56. Nilai MTRR sintetis mengikuti bentuk program firmware AMD, bukan capture. Bentuk itu adalah conventional memory WB, video legacy UC, ROM WP dan UC serta BIOS WP di fixed range, WB variabel di 3,25 GiB bawah, frame buffer WC di atasnya, UC sebagai tipe default, dan TOP_MEM2 di 17 GiB dengan Tom2ForceMemTypeWB. Yang diuji:
+  - Peta fixture dibandingkan run demi run dengan daftar (start, tipe) yang ditulis tangan. Byte pertama dan terakhir setiap run diperiksa lewat `lapisid_mtrr_map_type`.
+  - Setiap dari ke-88 fixed range dijadikan satu-satunya range UC di antara WB. Posisinya dibandingkan dengan tabel base dan langkah yang ditulis dari Table 7-7, bukan dari kode.
+  - Setiap aturan tipe diuji:
+    - E 0, FE 0 dan FIX 0;
+    - prioritas fixed range di bawah 1 MiB;
+    - overlap WT/WB, UC/WB dan UC/WB/WT;
+    - TOP_MEM2 di 4 GiB, satu unit 8 MiB di atasnya, di atas 2^48, dan tanpa Tom2ForceMemTypeWB;
+    - range variabel yang menimpa WB dari TOP_MEM2;
+    - range UC di 4 GiB.
+  - Nilai mentah yang berbeda antar LP tanpa mengubah tipe tetap lolos: pasangan yang mengulang range lain, pasangan berisi bit tetapi dengan V 0, bit TOP_MEM2 di luar 51:23, bit mask 51:48, BSC, serta RdMem/WrMem dengan MtrrFixDramModEn hanya di LP 1. VCNT 4 di kedua LP juga lolos. Dengan SME, lebar efektif 43 tidak mengubah lebar peta (48, lebar fisik capability).
+  - Setiap alasan kegagalan 1..11 punya kasus dengan status, alasan dan LP yang tepat, dengan dan tanpa `report`, dan tanpa tulisan ke peta. Urutan antar LP dan antar alasan juga diuji, termasuk prefix: LP 1 dengan run LP 0 tanpa run terakhir, dan sebaliknya.
+  - `lapisid_mtrr_map_check` menolak setiap field yang tidak akan ditulis build. Lebar 1 diterima dan 0 ditolak, begitu pula 128 run diterima dan 129 ditolak.
+  - Daftar region fixture (8 sumber, 11 region) dibandingkan entri demi entri dengan daftar yang ditulis tangan. Daftar itu lalu dibangun menjadi space NPT yang lolos audit dan binding. Lookup di sekitar tepi sumber dan potongan memastikan halaman APIC, celah antar sumber dan range ledger tidak present, dan izinnya sesuai sumber.
+  - Setiap langkah build region dan setiap aturan `regions_check` punya kasus gagal tanpa tulisan. Batasnya juga diuji: 1024 sumber atau region diterima dan 1025 ditolak; sumber yang berakhir tepat di 2^48 diterima, dan yang dimulai di 2^48 ditolak; lebar guest 40 membatasi sumber dan region pada 2^40. Potongan bersebelahan dengan izin atau flag audit berbeda tidak digabung.
+  - `lapisid_npt_space_address_bits` memberi 48 untuk capability fixture, dan 0 untuk capability yang ditolak maupun NULL.
+- **Defect `__chkstk` (ditemukan gate sebelum komit).** Versi pertama `lapisid_mtrr_map_build` menyimpan peta kandidat (2080 byte) dan dua daftar run (masing-masing 2048 byte) di stack, sekitar 6,5 KiB. Untuk target `x86_64-pc-windows-msvc`, frame 4096 byte atau lebih memanggil probe `__chkstk`. UEFI tidak punya CRT yang menyediakannya. Repro: `sh tools/test-native-msvc-target.sh` gagal link dengan `undefined reference to '__chkstk'` dari `mtrr_map.obj`. Perbaikan: `compute_runs` membandingkan run LP berikutnya dengan run LP 0 sambil menghitungnya, sehingga daftar kedua tidak diperlukan. Frame kini 2568 dan 952 byte (§13.6), dan objeknya tidak mereferensikan `__chkstk`. Gate msvc-target yang link tanpa CRT menjadi regression test-nya.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_mtrr.py`, di luar repo. Ada 177 mutan: 115 pada `mtrr_map.c`, 61 pada `npt_regions.c` dan 1 pada `lapisid_npt_space_address_bits`. Terhadap test akhir, 175 mati dan 2 bertahan sesuai prediksi sebelum run. Verdict-nya identik di Clang 16.0.6 dan GCC 13.2.0.
+  - MT36 menghapus penjepitan akhir TOP_MEM2 ke 2^lebar. Batas di atas 2^lebar sudah dilewati saat run dibentuk, dan tipe hanya dihitung untuk alamat di bawah 2^lebar.
+  - MT80 membandingkan run melewati jumlah run LP 0. Di sana entri kandidat nol, dan tidak ada run selain yang pertama yang dimulai di 0, sehingga perbandingannya tetap berbeda.
+  - Tiga mutan mati karena timeout 180 detik, bukan karena `REQUIRE`. Build region berputar tanpa akhir bila sumber di luar lebar diterima (RG12, RG13) atau bila run yang dimulai tepat di alamat yang dicari dilewati (RG61). Artinya, terminasi build region bergantung pada pemeriksaan sumber yang mendahuluinya.
+  - Dua mutan mati karena access violation, bukan karena `REQUIRE`: MT65 (`svm_captures` NULL) dan MT115 (output NULL di `lapisid_mtrr_map_type`). Pemeriksaan yang dihapus adalah satu-satunya penjaga sebelum dereferensi.
+  - MT64 menganggap input NULL sebagai range di 0. Mutan ini mati oleh `REQUIRE` hanya karena `report` test berada di bawah akhir range itu, sekitar 1 TiB. Di lingkungan dengan alamat yang lebih tinggi, mutan ini akan bertahan.
+  - Run pertama menemukan satu celah test (RG09). Kasus base tidak selaras, baik untuk sumber maupun untuk `regions_check`, juga melewati awal range berikutnya. Akibatnya aturan overlap menolaknya lebih dulu, dan mutan yang menghapus pemeriksaan keselarasan base bertahan di kedua compiler. Kedua kasus kini memperkecil ukuran satu halaman, sehingga hanya keselarasan yang dilanggar, dan mutan itu mati.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 13.9 Risiko terbuka
+
+- **Runtime belum ada.** Belum ada pengambilan MSR per LP, pembacaan memory map UEFI, pemuatan PAT host, maupun pemanggil. `check_launch` belum menuntut bukti `regions_check`.
+- **Keputusan pemilik (§13.7)** memblokir pemanggil build region (range sumber), jalur xAPIC dan handler tulisan MTRR.
+- **WC+** tetap berbeda dari native (§13.3).
+- **Routing tidak dimodelkan** (§13.5).
+- **MTRR lab belum dibaca.** Fixture berbentuk program firmware AMD, bukan nilai lab. Launch ditolak sampai diaudit bila firmware lab memprogram salah satu dari ini: overlap yang tidak terdefinisi, tipe yang berbeda antar LP, atau halaman APIC yang bukan UC.
+- **Test memakai dua LP.** Lab punya 16 LP. Aturan keseragaman sama untuk setiap LP setelah LP 0, tetapi tidak ada test dengan 16 capture MTRR.

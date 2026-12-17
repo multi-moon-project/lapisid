@@ -1181,3 +1181,85 @@ Hasil gate di live:
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
 | `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## Langkah 4 (desain B) — peta tipe memori MTRR dan daftar region NPT (2026-12-17)
+
+Potongan ini mengerjakan bagian host-side dari §9.4 langkah 1 `docs/18`. Region `npt_space` kini dapat dibentuk dari range sumber: dipecah di batas tipe MTRR, tanpa halaman local APIC, dan dengan indeks PAT host per region. Rincian di `docs/18` §13.
+
+### Pemeriksaan sebelum perubahan
+
+- **Kode yang dibaca:**
+  - `npt_space.{h,c}`: aturan region, lebar pemetaan dan kewajiban PA0 = WB;
+  - `svm_capability.{h,c}`: capture SYSCFG per LP, `lapisid_svm_capability_check` dan lebar efektif dengan SME;
+  - `vmcb.h` (kewajiban INIT) dan lantai MSRPM (`docs/18` §8.4);
+  - `docs/18` §7–§9, serta fixture NPT dan gate di `test_native.c`.
+- **Sumber:** AMD64 APM Vol. 2 (24593) rev. 3.46, yaitu bab 7 (MTRR, PAT, Table 7-11), §3.2.1 (SYSCFG), §15.25.9 (Table 15-19 dan 15-20) dan §16.3 (APIC_BASE). Tabel per field ada di `docs/18` §13.2.
+- **Celah:** `npt_space` menerima region apa pun yang bentuknya valid. Pemecahan di batas MTRR, pembuangan halaman APIC, indeks PAT host dan keseragaman MTRR antar LP baru berupa kewajiban teks di §9.4.
+
+### Yang diimplementasikan
+
+- **`src/vmm/svm/mtrr_map.{h,c}` (baru).** `lapisid_mtrr_map_build` memeriksa capture setiap LP: MTRRcap, MTRRdefType, fixed range, pasangan variabel, TOP_MEM2 dan APIC_BASE. Lalu tipe setiap alamat di bawah 2^lebar fisik dihitung sebagai paling banyak 128 run. Tipe, halaman APIC dan EXTD harus sama di setiap LP, dan halaman APIC harus UC. Kegagalan dilaporkan dengan salah satu dari 11 alasan dan LP pertama yang gagal. `lapisid_mtrr_map_check` memeriksa ulang peta, dan `lapisid_mtrr_map_type` membacanya. Tidak ada akses MSR.
+- **`src/vmm/svm/npt_regions.{h,c}` (baru).** `lapisid_npt_regions_build` membentuk region dari range sumber. Halaman APIC dibuang, dan range dipecah di setiap perubahan tipe MTRR. Potongan WC mendapat indeks PAT terendah yang bertipe WC, dan potongan lain indeks 0 (WB). Potongan sejenis yang bersebelahan digabung. Delapan langkah pemeriksaan mendahului tulisan pertama. `lapisid_npt_regions_check` memeriksa ulang daftar sebelum publikasi.
+- **`src/vmm/svm/npt_space.{h,c}`.** `lapisid_npt_space_address_bits` diekspor tanpa perubahan logika, agar sumber dibatasi pada lebar pemetaan space.
+- **Script gate.** `tools/test-native.sh`, `tools/test-native-msvc-target.sh` dan `tools/compile-check.sh` kini mengompilasi `mtrr_map.c` dan `npt_regions.c`.
+- **Dokumen.** Di `docs/18`: judul, status, §9.4 langkah 1 dan §13 baru. Di `CHECKPOINT.md`: butir selesai, butir pemilik dan butir berikutnya.
+
+### Bukti
+
+- **Test.** Ada lima fungsi test baru. Jumlah `REQUIRE` naik dari 2313 ke 2570, dan fungsi test dari 51 ke 56. Test Python tetap 112. Cakupannya di `docs/18` §13.8.
+- **Defect `__chkstk`, ditemukan sebelum komit.** Gate `sh tools/test-native-msvc-target.sh` gagal link dengan `undefined reference to '__chkstk'` dari `mtrr_map.obj`. Penyebabnya frame `lapisid_mtrr_map_build` sekitar 6,5 KiB, sedangkan target UEFI tidak punya CRT. Perbaikannya, `compute_runs` membandingkan run sambil menghitungnya. Sesudahnya:
+  - frame menjadi 2568 byte, ditambah 952 byte untuk `compute_runs`;
+  - `nm` tidak menemukan referensi `__chkstk` di objek;
+  - gate lulus, dan gate itu menjadi regression test-nya.
+- **Celah test RG09.**
+  - Repro: kasus base tidak selaras, baik untuk sumber maupun untuk `regions_check`, juga melewati awal range berikutnya, sehingga aturan overlap menolaknya lebih dulu. Mutan yang menghapus pemeriksaan keselarasan base bertahan di Clang dan GCC (`run15-mtrr-regions-stale.txt`, `run15-mtrr-regions-gcc-stale.txt`).
+  - Perbaikan: kedua kasus kini juga memperkecil ukuran satu halaman, sehingga hanya keselarasan yang dilanggar. Mutan itu mati di kedua compiler (`run16-reg-a.txt`, `run16-reg-a-gcc.txt`).
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_mtrr.py`, di luar repo. Run16 terhadap test akhir dijalankan dalam irisan paralel lewat `run_mutants_mtrr_slice.py`. Ada 177 mutan: 115 pada `mtrr_map.c`, 61 pada `npt_regions.c` dan 1 pada `lapisid_npt_space_address_bits`. Di Clang 16.0.6 dan GCC 13.2.0 verdict-nya identik: 175 mati, dan 2 bertahan sesuai prediksi sebelum run (`run16-*.txt`).
+  - Yang bertahan adalah MT36 dan MT80. Keduanya ekuivalen; alasannya di `docs/18` §13.8.
+  - Tiga mutan mati karena timeout 180 detik: RG12, RG13 dan RG61. Build region berputar tanpa akhir bila pemeriksaan sumber atau pencarian run diubah.
+  - Dua mutan mati karena access violation: MT65 dan MT115. Pemeriksaan NULL yang dihapus adalah satu-satunya penjaga sebelum dereferensi.
+  - MT64 mati oleh `REQUIRE`, tetapi hanya karena alamat `report` test berada di bawah sekitar 1 TiB. Mutan ini bergantung pada lingkungan.
+- **Privasi.** Semua nilai MTRR, APIC dan region di test sintetis. Tidak ada nilai lab di test atau dokumen.
+
+### Risiko dan belum diimplementasikan
+
+- **Keputusan pemilik (`docs/18` §13.7):**
+  - range sumber, yang memblokir pemanggil build region;
+  - jalur halaman xAPIC;
+  - handler tulisan MTRR guest.
+
+  IOIO_PROT (§8.8) dan `migrate-v1` untuk bundle lab juga masih menunggu pemilik.
+- **Runtime belum ada:** pengambilan MSR per LP, memory map UEFI, pemuatan PAT host dan pemanggil. `check_launch` belum menuntut bukti `regions_check`.
+- **Perbedaan dari native yang tersisa:** WC guest di memori WP/WT/WB menjadi WC+ (`docs/18` §13.3).
+- **Tidak dimodelkan:** routing DRAM/MMIO dan Table 7-13 (`docs/18` §13.5).
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Kesembilan file live lama dicadangkan ke `lapisid-work/live_backup_27` beserta SHA-256-nya, dan pemeriksaan checksum cadangan OK untuk 9 file.
+- Ketiga belas file potongan ini disalin: sembilan berubah dan empat baru. `diff -rq` (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
