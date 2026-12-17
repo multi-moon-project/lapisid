@@ -981,7 +981,7 @@ Fixture publik `tests/fixtures/cpu-reference.lab.json` dibuat ulang lewat `sign`
 
 ### 12.7 Langkah berikutnya
 
-- **Pemilik** memigrasikan bundle profil lab ke v2 dengan `migrate-v1`, yang memverifikasi MAC v1 sebelum menambahkan `topology` (`docs/16` §2, §12.8). Bundle v1 yang ada tidak lagi lolos `verify`. Agen tidak membaca key, payload maupun bundle.
+- **Pemilik** membuat bundle profil lab v2 dengan `tools/lapisid_lab_reference.py` (`docs/16` §3, §18.6). PC lab tidak pernah memiliki bundle v1, jadi `migrate-v1` (§12.8) tidak berlaku di sana. Agen tidak membaca key, payload maupun bundle.
 - **Decoder runtime** yang mengautentikasi bundle v2 dan mengisi struct profil belum ada (`docs/16` §3).
 - **Sisi VMX** belum menafsirkan topologi.
 
@@ -1991,7 +1991,7 @@ Status 2026-12-17: **host-side saja.** Pemilik memilih dari empat pilihan yang d
 | # | Keputusan | Akibat |
 |---|---|---|
 | E1 | IOIO_PROT: pilihan A (§8.8), mencakup jendela ECAM dan halaman alias port FCH | Baseline vector 3 `9C440008h`, dan `check_control` menolak V3 lain, termasuk `94440008h`. ECAM dan halaman ACPI MMIO FCH hanya READ (§16.2 R9, R10). Handler IOIO belum ada, jadi setiap exit IOIO menghentikan aktivasi. Port yang kelak dilewatkan memerlukan audit per kelas, perangkat dan revisi firmware setelah biaya handler diukur |
-| E2 | `migrate-v1` sekarang, dijalankan pemilik | Agen menyiapkan perintah dengan nilai topologi tingkat model: 16 LP dan Fn8000_0008_ECX `400Fh` (docs/16 §2). Pemilik menjalankan `migrate-v1` lalu `verify` secara lokal dan melaporkan `[PASS]` atau `[FAIL]`. Agen tidak membaca bundle, payload atau key, dan tidak menjalankan tool dengan key asli |
+| E2 | Profil v2 lab sekarang, dijalankan pemilik (semula `migrate-v1`) | Dikoreksi pada hari yang sama: bundle v1 lab tidak pernah ada, jadi `migrate-v1` tidak berlaku (§18.6). Pemilik menjalankan `python tools/lapisid_lab_reference.py` secara lokal dan melaporkan `[PASS]` atau `[FAIL]`. Agen tidak membaca bundle, payload atau key, dan tidak menjalankan tool itu di host |
 | E3 | IOMMU lalu x2APIC disetujui secara prinsip, dijalankan bertahap saat pekerjaan host-side siap (§16.6 butir 5) | Tidak ada yang diubah sekarang, termasuk inventaris butir 1. Fallback xAPIC (§16.3) tidak dibangun. Tahap IOMMU tetap di jalur kritis (§16.5) |
 | E4 | TPM: tunggu handler TPM; fTPM tetap menyala (§16.6 butir 7) | Launch tetap ditolak selama TPM2 ada tanpa handler TPM (§16.5). Handler TPM masuk jalur kritis menuju boot lab pertama (docs/02 §6) |
 
@@ -2026,4 +2026,81 @@ Status 2026-12-17: **host-side saja.** Pemilik memilih dari empat pilihan yang d
 
 - **Handler IOIO**, bersama dispatcher exit dan EVENTINJ: dekode EXITINFO1, RIP berikutnya dari EXITINFO2, exception sesudah intercept, serta emulasi atau `#GP(0)` menurut kebijakan port.
 - **Kebijakan port** per kelas, perangkat dan revisi firmware, setelah biaya handler diukur.
-- **E2** menunggu pemilik menjalankan perintahnya. **E3 dan E4** menunggu pekerjaan host-side.
+- **E2** menunggu pemilik menjalankan `python tools/lapisid_lab_reference.py` (§18.6). **E3 dan E4** menunggu pekerjaan host-side.
+
+### 18.6 E2 dikoreksi: alat pembuat bundle referensi lab v2 (`tools/lapisid_lab_reference.py`)
+
+Status 2026-12-17: **host-side saja.** Tool ini belum pernah dijalankan di host. Run pemilik adalah uji pertamanya.
+
+**Koreksi.** Perintah E2 semula (`migrate-v1`, §18.1) mengasumsikan bundle v1 lab, key dan key-id lab sudah ada. Pemilik tidak menemukan ketiganya. Pencarian berdasarkan nama file saja, tanpa membuka isi, di folder pengguna, `lab-output` dan drive D juga tidak menemukan apa pun, dan riwayat Git serta dokumen tidak mencatat penandatanganan. Asumsi itu salah, jadi `migrate-v1` tidak berlaku untuk PC lab. `migrate-v1` tetap tersedia untuk bundle v1 di tempat lain (`docs/16` §2).
+
+**Penggantinya.** Pemilik menjalankan `python tools/lapisid_lab_reference.py` dari root repo (`docs/16` §3). Tool itu:
+
+1. mem-build collector CPUID read-only `tools/cpu_reference_capture/lapisid_cpu_capture.c` dengan Clang di folder sementara baru, lalu menjalankannya dengan token run baru;
+2. membaca revisi microcode setiap LP dari registry dan identitas BIOS dari SMBIOS type 0;
+3. membangun payload v2, dengan topologi dari capture-nya sendiri;
+4. membuat key bila belum ada, menandatangani dengan key-id `lab-ref-signer-v1`, menulis `lab-output/ref-profile.json` ke file baru, lalu memverifikasinya dari disk.
+
+Output hanya menyebut langkah, jumlah LP dan nama file. Agen tidak menjalankan tool itu di host (kecuali `--help`), tidak menjalankan collector build sebenarnya, dan tidak membaca bundle, payload atau key.
+
+**Keputusan desain** (didelegasikan pemilik, §14.1):
+
+| Keputusan | Isi | Alasan |
+|---|---|---|
+| `firmware_sha256` | SHA-256 atas domain `LAPISID-FIRMWARE-SMBIOS0-V1\0` dan string Vendor, BIOS Version dan BIOS Release Date dari satu-satunya struktur SMBIOS type 0, masing-masing diikuti NUL (`docs/16` §1) | Profil terikat ke versi firmware tanpa menyimpan string-nya. Struktur lain, termasuk type 1 yang memuat serial dan UUID, tidak dibaca. Belum ada kode C yang membandingkan digest ini |
+| Revisi microcode | `Update Revision` harus sama di semua LP. LP yang `Previous Update Revision`-nya tidak ada, nol atau sama dengan revisi yang berjalan tidak menyebut revisi lebih lama. Tepat satu revisi lebih lama berarti revisi firmware; dua yang berbeda ditolak; tanpa revisi lebih lama, revisi yang berjalan dipakai (`docs/16` §3 langkah 2) | Dua thread SMT satu core berbagi satu mesin microcode, jadi thread kedua dapat melaporkan nilai baru atau tidak melaporkan apa pun. Kesimpulan yang salah gagal tertutup di gate launch, sedangkan menolak setiap kasus SMT dapat mencegah bundle dibuat sama sekali. Microsoft tidak mendokumentasikan `Previous Update Revision` |
+| Token run dan pipe | Collector hanya berjalan dengan token 32 digit hex di `LAPISID_CAPTURE_RUN` dan standard output berupa pipe. Token itu diulang di output dan diperiksa tool | Collector yang dijalankan tanpa sengaja tidak mencetak nilai register, dan tool hanya menerima capture dari run-nya sendiri. Token tidak membuktikan siapa yang menjalankan collector, jadi agen tidak pernah menyetelnya (`CLAUDE.md`) |
+| Penulisan file | Key dan bundle ditulis ke file sementara baru di folder yang sama. Setelah lengkap, dan untuk bundle setelah lolos verifikasi, file itu diganti nama tanpa menimpa. Penghapusan dan rename dicoba ulang selama sekitar satu detik bila Windows melaporkan file sedang dipakai (`docs/16` §3) | Nama akhir hanya pernah berisi file utuh, termasuk saat Ctrl+C, disk penuh atau program lain menahan file. Sisa file sementara tidak pernah menghalangi run berikutnya |
+| Pencarian Clang | Hanya entri PATH absolut; folder kerja tidak dicari | Pencarian program bawaan Windows mencoba folder kerja lebih dulu, sehingga `clang.exe` di sana dapat memalsukan capture |
+
+**Review pertama** (empat sudut pandang: ketepatan, privasi, perilaku Windows/AMD dan kecukupan test, masing-masing dengan verifikator adversarial). Ada 19 temuan: 17 terkonfirmasi, 1 tidak pasti dan 1 dibantah. Dua pasang temuan terkonfirmasi membahas masalah yang sama, jadi ada 15 masalah berbeda, dan semuanya diperbaiki.
+
+- **Kode:**
+  - nilai `REG_BINARY` kosong di registry menghasilkan traceback; kini `[FAIL]`;
+  - bundle atau key terpotong tertinggal bila penulisan gagal; kini dihapus (dua temuan);
+  - Clang dapat ditemukan di folder kerja; kini hanya entri PATH absolut;
+  - penjaga konsol collector dapat dilewati di mintty; kini diganti token run dan pemeriksaan pipe (dua temuan).
+- **Test:** sebelas celah ditutup, antara lain keacakan key, runner collector, nilai yang bocor di pesan penolakan, bagian akhir tulis/verifikasi, kegagalan collector, `--help` di sandbox, masker leaf 1 yang terikat ke header gate, nilai batas, pembaca host dan `main`, serta daftar fungsi collector yang diizinkan. Jumlah test naik dari 24 ke 57.
+- **Tidak pasti:** perilaku `Previous Update Revision` pada SMT. Diputuskan dengan aturan microcode di tabel di atas.
+- **Dibantah:** prompt konfirmasi yang harus diketik pemilik. Tidak ditambahkan.
+- **Ditemukan sendiri sebelum review:** angka JSON yang melebihi batas digit `int()` menghasilkan traceback; kini `[FAIL]`.
+
+**Mutasi pertama** (`lapisid-work/round17/mutation/run21-labref-*.txt`; prediksi ditulis sebelum run). Dari 74 mutan, 72 mati. Dua bertahan sesuai prediksi karena ekuivalen:
+
+- L52: pemeriksaan tipe `Previous Update Revision`. Untuk `REG_BINARY`, winreg hanya mengembalikan bytes atau `None`, dan pemeriksaan jenis nilai sudah menolak tipe lain.
+- C05: batas panjang token di dalam loop. Pemeriksaan panjang akhir tetap menolak token 33 digit.
+
+**Review kedua** (verifikasi perbaikan dan perburuan regresi, masing-masing dengan verifikator adversarial). Ketujuh perbaikan review pertama terkonfirmasi. Ada enam temuan baru: empat terkonfirmasi dan dua dibantah. Semua terkonfirmasi berderajat rendah.
+
+| Temuan | Hasil | Tindak lanjut |
+|---|---|---|
+| Ctrl+C yang tiba saat `open()` membuat file, atau di antara penulisan dan verifikasi bundle, melewati penghapusan. Key kosong lalu menghalangi setiap run berikutnya | Terkonfirmasi; verifikator mereproduksinya dengan interupsi asinkron sungguhan | File ditulis ke nama sementara dan diganti nama hanya bila utuh dan terverifikasi. Pembersihan memakai nama itu, jadi juga berlaku saat interupsi tiba di dalam `open()` |
+| Penghapusan gagal bila program lain membuka file. WinError 32 menggantikan alasan asli, dan file terpotong tertinggal dengan nama akhir | Terkonfirmasi | Penghapusan dan rename dicoba ulang selama sekitar satu detik. Alasan asli dipertahankan, dan sisa file sementara disebut dalam catatan di baris `[FAIL]` |
+| Collector hanya memeriksa bentuk token, sehingga klaim "hanya berjalan bila dijalankan tool" terlalu kuat | Terkonfirmasi | Klaim dipersempit di `docs/16` §3 dan header collector. `CLAUDE.md` kini melarang agen menyetel `LAPISID_CAPTURE_RUN` atau menjalankan build sebenarnya. Test memaku batas yang terdokumentasi |
+| Bila stdout berupa pipe atau file, `[FAIL]` keluar lebih dulu dan baris langkah menyusul saat proses berakhir | Terkonfirmasi | `main` mem-flush stdout sebelum `[FAIL]`. Test baru menjalankan `main` di proses anak dengan stdout dan stderr pada satu pipe |
+| Test registry dapat mencetak nilai sebenarnya bila pembaca kelak mengikat winreg dengan cara lain | Dibantah sebagai defect (kode sekarang tidak dapat mencapai registry) | Tetap dipasang sebagai pengaman: perbandingan tanpa diff, dan fake wajib terbukti dipakai |
+| Test dapat mencapai host bila sambungan provider atau flag build berubah | Dibantah sebagai defect | Tetap dipasang sebagai pengaman: sandbox `main` (PATH kosong, `subprocess` ditolak, stand-in winreg dan kernel32) dan pemeriksaan penanda build sintetis sebelum setiap run collector |
+
+Repro (`run22-repro.txt`, data sintetis), kode lama dibanding kode baru:
+
+- Ctrl+C saat file dibuat: kode lama meninggalkan `ref-signing.hex` 0 byte; kode baru tidak meninggalkan apa pun.
+- Penulisan gagal sementara program lain membuka file: pada kode lama, WinError 32 menggantikan alasan aslinya dan file 16 byte tertinggal dengan nama akhir. Kode baru tetap melaporkan "No space left on device", disertai catatan berisi nama file sementara, dan nama akhir tetap tidak ada.
+- Output pada satu pipe: pada kode lama, `[FAIL]` muncul di baris pertama; pada kode baru, `[FAIL]` di baris terakhir.
+
+Jumlah test naik dari 57 ke 76.
+
+**Mutasi kedua** (`run22-labref-*.txt`; prediksi ditulis sebelum run). Dari 99 mutan, 96 mati. Ada 66 mutan lama untuk kode yang tidak berubah, 30 mutan baru, dan tiga mutan sambungan. Ketiga yang bertahan sudah diprediksi:
+
+- L52 dan C05 ekuivalen, seperti di atas.
+- W3 membuat pembaca SMBIOS memuat kernel32 lewat `ctypes.windll`. Kedua cara memuat kernel32 kini mendapat fake, jadi mutan itu membaca tabel palsu. Kalau mutan ini mati, artinya test sempat membaca host; ternyata tidak.
+
+Mutan sambungan W1 (flag build sintetis dibuang) dan W2 (`main` terikat ke provider asli) baru pertama kali dijalankan. Keduanya mati oleh pengaman test tanpa menyentuh host. Pada W1, collector sebenarnya di-link tetapi tidak dijalankan, karena penanda build sintetisnya tidak ditemukan.
+
+Satu prediksi meleset. N12 membuka file sementara dengan mode `wb`, bukan `xb`. Mutan ini diperkirakan ekuivalen, karena nama sementara memuat 128 bit acak sehingga tidak pernah sudah ada. Ternyata ia mati, karena fake penyuntik kegagalan di test hanya bekerja pada file baru yang dibuka dengan mode `x`. Pembuatan eksklusif itu sengaja dipertahankan.
+
+Mutan yang masih dapat menjangkau host bila satu pengaman gagal tidak dijalankan: `import winreg` di tingkat modul, dan perubahan struktur `#if LAPISID_CAPTURE_FAKE`.
+
+**Yang tersisa.**
+
+- Fungsi Win32 build sebenarnya (affinity, nomor LP dan jenis handle) serta pembaca registry dan SMBIOS yang sebenarnya hanya di-link atau diuji dengan tiruan. Run pemilik adalah uji pertamanya, dan run itu gagal tertutup bila salah satunya tidak terpenuhi.
+- Decoder runtime yang mengisi struct profil dari bundle v2 (§12.7), dan pembanding `firmware_sha256` di sisi UEFI.

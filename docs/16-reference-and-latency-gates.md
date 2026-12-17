@@ -27,6 +27,8 @@ Bit ECX lain tidak ditafsirkan tool, tetapi ikut dibandingkan gate. Untuk `vmx`,
 
 Model menyimpan vendor bytes dalam urutan literal yang sama dengan ekspansi register CPUID `EBX, EDX, ECX`. Signature model harus sama dengan `leaf1.eax`. `leaf1.ecx[31]` harus nol sebagai indikasi capture referensi tanpa hypervisor. Flag tersebut bukan pembuktian independen mengenai rantai boot atau provenance; pengambilan data tetap memerlukan prosedur lab yang terkontrol.
 
+**Firmware digest (`firmware_sha256`, sejak 2026-12-17).** Untuk referensi `host-private` yang dibuat `tools/lapisid_lab_reference.py` (§3), nilainya adalah SHA-256 atas `b"LAPISID-FIRMWARE-SMBIOS0-V1\x00"` yang diikuti tiga string struktur SMBIOS type 0: Vendor (offset 04h), BIOS Version (05h) dan BIOS Release Date (08h). Setiap string diambil byte demi byte seperti tersimpan di string set, lalu diikuti satu NUL. Tabel harus memuat tepat satu struktur type 0, dengan formatted area paling sedikit 12h byte, dan ketiga nomor string harus menunjuk ke string yang ada (DMTF DSP0134 §7.1). Struktur lain, termasuk type 1 yang memuat serial dan UUID, tidak dibaca. Digest ini mengikat profil ke versi firmware tanpa menyimpan string-nya. Belum ada kode C yang membandingkannya: tool hanya menuntut nilai nonzero untuk `host-private`. Runtime UEFI yang kelak membandingkan firmware wajib menghitung digest yang sama dari tabel SMBIOS firmware dengan aturan yang sama.
+
 Tabel tidak mengandung nilai nol generik. Setiap entri merupakan hasil model prosesor tersebut untuk exact leaf/subleaf nol. Leaf/result register wajib unsigned 32-bit, termasuk saat JSON memuat angka negatif, boolean, atau nilai lebih besar dari `0xffffffff`. Subleaf nonzero ditolak sampai formatnya memiliki capture terpisah; tidak boleh diisi dengan mapping subleaf nol.
 
 ### Canonical authentication
@@ -72,7 +74,9 @@ python tools/lapisid_reference_profiles.py sign ./lab-output/ref-payload.json \
 
   Tool memverifikasi MAC v1 (domain v1, key dan key-id yang sama) sebelum memakai payload. Setelah itu ia menambahkan `topology`, menjalankan seluruh validasi v2 (termasuk aturan topologi `svm` di §1), menandatangani dengan domain v2, memverifikasi hasilnya, lalu menulis ke file baru. Output yang sudah ada tidak pernah ditimpa (`migrate-v1` tidak punya `--force`), dan bundle v1 tidak diubah. Simpan bundle v1 sampai bundle v2 lolos `verify`. Nilai topologi adalah jumlah LP yang dijalankan platform referensi dan Fn8000_0008_ECX dari capture referensi, yang harus sama di setiap LP.
 
-  Untuk PC lab (Ryzen 7 5700X, 16 LP; `PROGRESS.md`, fakta mesin lab) nilainya `--logical-processor-count 16 --address-leaf-ecx 0x400F`. Nilai ini berlaku bila capture v1 diambil dengan 16 LP aktif. Bila capture diambil dengan konfigurasi lain, nilainya harus diambil dari capture itu; aturan topologi menolak NC + 1 yang tidak sama dengan LogicalProcessorCount di `capture.leaf1`. Pemilik memutuskan pada 2026-12-17 untuk menjalankan migrasi ini sekarang (`docs/18` §18 E2).
+  Nilai topologi harus diambil dari capture bundle v1 itu sendiri. Aturan topologi menolak NC + 1 yang tidak sama dengan LogicalProcessorCount di `capture.leaf1`.
+
+  **Koreksi 2026-12-17: PC lab tidak memiliki bundle v1.** Catatan sebelumnya mengasumsikan ada bundle v1 lab, dan asumsi itu salah. Pencarian berdasarkan nama file, tanpa membuka isi, di folder pengguna, `lab-output` dan drive D tidak menemukan bundle, payload maupun key. Riwayat Git dan dokumen juga tidak mencatat penandatanganan. Jadi `migrate-v1` tidak berlaku untuk PC lab. Bundle v2 lab dibuat langsung dengan `tools/lapisid_lab_reference.py` (§3), yang mengambil topologi dari capture-nya sendiri. Untuk PC lab (Ryzen 7 5700X; `PROGRESS.md`, fakta mesin lab) hasilnya diharapkan 16 LP dan Fn8000_0008_ECX `400Fh`. `migrate-v1` tetap tersedia untuk bundle v1 di tempat lain (`docs/18` §18.6).
 
   Alasan tidak memakai `sign`: `sign` menandatangani payload apa pun yang lolos validasi. Payload unsigned (`ref-payload.json` pada contoh di atas) yang berubah sejak ditandatangani sebagai v1 akan ikut ditandatangani tanpa terdeteksi. `migrate-v1` hanya memindahkan data yang MAC v1-nya terverifikasi. `migrate-v1` bukan jalur downgrade: `verify` tetap menolak setiap bundle v1. Agen tidak membaca payload, bundle maupun key.
 - Key file harus tepat 32 byte yang direpresentasikan dalam 64 hex bytes. Nilai key tidak pernah dicetak tool.
@@ -86,21 +90,68 @@ HMAC hanya menyatakan integritas dan penguasaan key sesuai trust path; bukan pen
 
 ## 3. Pengumpulan capture di lab
 
-Capture CPUID leaf 0 dan 1 dapat dilakukan user mode dengan primitive `lapisid_cpuid_read_through()` pada core yang dipilih. Ia read-only dan tidak mencetak nilai identitas host. Pemrosesan reference bundle membutuhkan provenance yang menyatakan bahwa capture didapat pada reference image yang disetujui tanpa lapisan hypervisor aktif.
+Pemrosesan reference bundle membutuhkan provenance yang menyatakan bahwa capture didapat pada platform referensi yang disetujui tanpa lapisan hypervisor aktif. Untuk PC lab, pemilik menjalankan satu perintah dari root repo, di PowerShell atau Git Bash:
 
-Untuk satu model:
+```sh
+python tools/lapisid_lab_reference.py
+```
 
-1. Catat model prosesor, stepping, revision microcode dan firmware melalui mekanisme lab/OS yang disetujui. Jangan memakai `RDMSR`/`WRMSR`, driver privilege baru, atau modifikasi `IA32_BIOS_SIGN_ID` dari user mode. Readback revisi microcode memerlukan lapisan OS yang disetujui dan tidak disediakan tooling ini.
-2. Peroleh response leaf 0 dan leaf 1 serta seluruh 256 interface leaf pada setiap LP referensi melalui prosedur lab yang disetujui. Untuk `topology`, catat jumlah LP yang dijalankan platform referensi dan Fn8000_0008_ECX setiap LP. Nilai ECX harus sama di semua LP. Platform referensi harus lengkap: profil yang dibuat dari platform yang kehilangan LP akan meloloskan capture yang sama (`docs/18` §12.4). Jangan menempelkan hasil mentah/identifier capture ke komunikasi atau repo. Perbandingan memakai `lapisid_reference_capture_matches()` dan feature mask native antar LP di gate deployment. Hanya `baseline*.json` yang boleh dibaca agen sesuai `CLAUDE.md`; bundle capture tidak dibuka.
-3. Isi table entry secara indeks; tidak ada scanner atau filler otomatis untuk leaf yang tidak berhasil direkam. Kegagalan harus diperbaiki sebagai missing input, bukan diisi nol.
-4. Pemilik lab menyiapkan key aktual di file protected, bukan lewat keluaran terminal yang masuk transcript. Salah satu mekanisme pembuatan key lokal di sesi owner adalah:
+Tool ini dijalankan pemilik, bukan agen. Ia tidak membutuhkan hak administrator, tidak memakai `RDMSR`/`WRMSR` atau driver, tidak memodifikasi `IA32_BIOS_SIGN_ID`, dan tidak menulis apa pun ke platform. Output hanya menyebut langkah, jumlah LP dan nama file. Tidak ada nilai register, revisi microcode, string BIOS, digest atau key yang dicetak. Langkahnya:
 
-   ```sh
-   python -c "from pathlib import Path; from secrets import token_hex; stream=Path('lab-output/ref-signing.hex').open('x', encoding='ascii'); stream.write(token_hex(32)+'\n'); stream.close()"
-   ```
+1. **Capture CPUID.** Tool mencari Clang hanya di entri PATH yang absolut; folder kerja tidak pernah dicari, karena pencarian program bawaan Windows mencoba folder itu lebih dulu. Tool mem-build `tools/cpu_reference_capture/lapisid_cpu_capture.c` di folder sementara yang baru, lalu menjalankannya di sana. Collector hanya mengeksekusi CPUID.
+   - Tool memberi collector token acak baru untuk setiap run (16 byte, 32 digit hex) lewat variabel environment `LAPISID_CAPTURE_RUN`, lalu membaca output lewat pipe tanpa mencetaknya. Tanpa token yang berbentuk sah, atau bila standard output bukan pipe, collector menolak sebelum CPUID dieksekusi. Jadi collector yang dijalankan tanpa sengaja tidak mencetak nilai register. Collector menyertakan token itu di output-nya, dan tool hanya menerima capture yang memuat token run-nya sendiri.
+   - Token hanya mengikat output ke run; ia bukan bukti bahwa tool yang menjalankan collector. Pemanggil yang sengaja menyetel `LAPISID_CAPTURE_RUN` dan membaca pipe tetap mendapat capture. Karena itu agen tidak pernah menyetel variabel itu atau menjalankan build sebenarnya dari collector (`CLAUDE.md`).
+   - Ia mengunci thread ke setiap LP aktif secara bergantian dengan `SetThreadAffinityMask`. Sebelum dan sesudah capture, `GetCurrentProcessorNumberEx` harus menunjukkan bahwa thread berjalan di LP itu.
+   - Per LP ia merekam leaf 0, 1, 80000000h dan 80000008h, lalu 256 interface leaf 40000000h..400000FFh, semuanya dengan subleaf 0.
+   - Hanya satu processor group yang didukung, dan proses harus boleh berjalan di setiap LP aktif. Platform yang tidak memenuhi itu ditolak, bukan di-capture sebagian, karena profil dari platform yang kehilangan LP akan meloloskan capture yang sama (`docs/18` §12.4).
+   - Kegagalan collector diteruskan sebagai satu alasan `[FAIL]` tanpa nilai register.
+2. **Revisi microcode.** Tool membaca nilai registry `Update Revision` dan `Previous Update Revision` di `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\N`.
+   - Subkey harus tepat 0..N-1, dengan N sama dengan jumlah LP yang di-capture. `Update Revision` harus `REG_BINARY` 8 byte dengan tepat satu doubleword nonzero, dan harus sama di semua LP. `Previous Update Revision` boleh tidak ada; bila ada, ia juga harus `REG_BINARY`. Nilai kosong atau nol dianggap tidak ada.
+   - LapisID berjalan sebelum Windows, jadi profil harus memuat revisi yang dimuat firmware, bukan revisi yang mungkin dimuat Windows sesudahnya. Windows mencatat revisi sebelum update-nya sendiri sebagai `Previous Update Revision`. Pada prosesor SMT, kedua thread satu core berbagi satu mesin microcode. Thread yang dicapai Windows sesudah saudaranya mungkin sudah melaporkan revisi baru di sana, atau tidak punya nilai sama sekali. Karena itu LP yang `Previous Update Revision`-nya tidak ada atau sama dengan revisi yang berjalan tidak menyebut revisi lebih lama. Bila tidak ada LP yang menyebutnya, revisi firmware adalah revisi yang berjalan. Bila tepat satu revisi lebih lama disebut, itulah revisi firmware. Dua revisi lebih lama yang berbeda ditolak.
+   - Microsoft tidak mendokumentasikan isi `Previous Update Revision`, dan kesamaan hasilnya dengan PATCH_LEVEL pada waktu UEFI belum terbukti di hardware. Gate launch membandingkan profil dengan revisi yang dibaca per LP sebelum Windows berjalan, jadi kesimpulan yang salah gagal tertutup di sana, dan bundle dibuat ulang.
+3. **Identitas firmware.** Tool membaca tabel SMBIOS lewat `GetSystemFirmwareTable('RSMB')` dan menghitung `firmware_sha256` dari struktur type 0 (§1). Struktur lain tidak dibaca.
+4. **Payload.**
+   - Tidak ada LP yang boleh melaporkan hypervisor (Fn0000_0001_ECX[31]).
+   - Leaf 0, 80000000h, 80000008h dan setiap interface leaf harus sama persis di semua LP.
+   - Leaf 1 harus sama di luar field per-LP yang juga dimask gate SVM, yaitu APIC ID awal, OSXSAVE, bit hypervisor dan EDX.APIC. APIC ID awal harus berbeda antar LP. `capture.leaf1` diambil dari LP terendah.
+   - `topology` berisi jumlah LP yang di-capture dan Fn8000_0008_ECX.
+   - Sensitivitasnya `host-private`, dengan profile-id `lab-reference-svm` kecuali diganti `--profile-id`.
+   - Payload lalu melewati seluruh validasi v2 di §1, termasuk aturan topologi `svm`.
+5. **Key.** Bila `lab-output/ref-signing.hex` belum ada, tool membuat key baru berisi 32 byte acak dari modul `secrets` di file baru, dan hanya setelah payload valid. Key yang sudah ada dipakai apa adanya dan tidak pernah ditimpa. Agen tidak membaca file ini, karena key yang masuk konteks model dianggap terekspos dan harus dirotasi.
+6. **Tanda tangan.** Tool menandatangani dengan key-id `lab-ref-signer-v1` (dapat diganti `--key-id`) dan memverifikasi hasilnya di memori. Lalu ia menulis bundle ke file sementara, memverifikasinya dari file itu, dan baru kemudian memberinya nama `lab-output/ref-profile.json`. Bundle yang sudah ada ditolak sebelum capture dimulai.
 
-   Jangan membaca file tersebut dengan Read/cat/Get-Content dari sesi AI; key yang masuk konteks model dianggap terekspos dan harus dirotasi. Perintah di atas dijalankan pemilik lokal, bukan agen.
-5. Sign dan verifikasi bundle sebelum menyimpannya sebagai input future trusted profile bundle. Perbandingkan model/backend/microcode/firmware target sebelum dipilih.
+**Penulisan file.** Key dan bundle ditulis lebih dulu ke file baru di folder yang sama, dengan nama sementara `.<nama>.<32 digit hex acak>.tmp`. Setelah isinya lengkap, dan untuk bundle setelah lolos verifikasi, file itu diganti nama ke nama akhirnya tanpa menimpa apa pun: rename Windows menolak tujuan yang sudah ada.
+
+- Jadi `ref-signing.hex` dan `ref-profile.json` hanya pernah ada dalam keadaan utuh. Bundle hanya ada setelah lolos verifikasi. File yang sudah ada sebelumnya tidak pernah disentuh.
+- Bila run gagal atau dihentikan dengan Ctrl+C, file sementara dihapus lagi, termasuk bila Ctrl+C tiba tepat saat file itu dibuat.
+- Windows menolak menghapus atau mengganti nama file yang sedang dibuka program lain, misalnya antivirus, backup atau indexer. Penolakan itu biasanya hanya sebentar, jadi keduanya dicoba ulang selama sekitar satu detik. Bila penghapusan tetap ditolak, `[FAIL]` tetap menyebut alasan aslinya, lalu menyebut nama file sementara yang tersisa supaya dapat dihapus.
+- Menutup jendela, Ctrl+Break atau mati listrik dapat meninggalkan file sementara. File itu tidak menghalangi run berikutnya dan boleh dihapus; file sementara key berisi key yang belum pernah dipakai.
+- Bundle yang ada setelah run terinterupsi selalu utuh dan terverifikasi. Periksa dengan `verify` di bawah, atau pindahkan lalu jalankan ulang tool.
+
+Baris terakhir output adalah `[PASS] …` atau `[FAIL] <alasan tanpa nilai>`, juga bila output disalurkan ke file atau pipe dan bila run dihentikan dengan Ctrl+C. Pengecualiannya Ctrl+C sebelum baris langkah pertama muncul, saat Python masih memuat tool: run itu dapat berakhir dengan traceback Python, dan saat itu belum ada yang dibaca atau ditulis. Pemeriksaan ulang terpisah:
+
+```sh
+python tools/lapisid_reference_profiles.py verify lab-output/ref-profile.json \
+  --key-file lab-output/ref-signing.hex --key-id lab-ref-signer-v1
+```
+
+Test host-side (`tests/unit/test_lab_reference.py`) menjalankan collector hanya dalam build sintetis `LAPISID_CAPTURE_FAKE`, dengan kegagalan yang disuntikkan per langkah.
+
+- Sebelum setiap run, test memeriksa bahwa program memuat penanda build sintetis (nama variabel `LAPISID_CAPTURE_FAKE_FAIL`, yang hanya dibaca build itu). Jadi build sebenarnya tidak dijalankan meskipun flag build salah.
+- `main()` diuji di dalam sandbox: PATH kosong, `subprocess` ditolak, dan `winreg` serta kedua cara memuat kernel32 diganti stand-in yang gagal keras. Dengan begitu, salah sambung provider tidak pernah mencapai host.
+- Build sebenarnya di-link dengan flag dan folder yang sama seperti run pemilik, tetapi tidak pernah dijalankan.
+
+Fungsi Win32 build sebenarnya (affinity, nomor LP dan jenis handle) belum pernah dijalankan, jadi run pemilik adalah uji pertamanya. Run itu gagal tertutup bila salah satunya tidak terpenuhi.
+
+Capture diambil dengan Hyper-V dan VBS mati; tool menolak capture yang melaporkan hypervisor. Bundle dibuat ulang setelah update BIOS atau microcode firmware dan setelah perubahan jumlah LP aktif. Bundle lama dipindahkan lebih dulu, karena tool tidak menimpanya. Tidak ada scanner atau filler otomatis: setiap entri berasal dari leaf yang benar-benar dieksekusi, dan kegagalan diperbaiki sebagai input yang hilang, bukan diisi nol. Jangan menempelkan hasil mentah atau identifier capture ke komunikasi atau repo. Agen hanya boleh membaca `baseline*.json` sesuai `CLAUDE.md`, sedangkan bundle, payload dan key tidak dibuka. Perbandingan di gate deployment memakai `lapisid_reference_capture_matches()` dan feature mask native antar LP.
+
+Untuk `sign` manual (§2), pemilik dapat membuat key di sesi lokalnya, bukan lewat keluaran terminal yang masuk transcript:
+
+```sh
+python -c "from pathlib import Path; from secrets import token_hex; stream=Path('lab-output/ref-signing.hex').open('x', encoding='ascii'); stream.write(token_hex(32)+'\n'); stream.close()"
+```
+
+Jangan membaca file tersebut dengan Read/cat/Get-Content dari sesi AI. Perintah di atas dijalankan pemilik lokal, bukan agen. Primitive `lapisid_cpuid_read_through()` tetap dipakai test native untuk leaf 0 user mode tanpa mencetak nilai.
 
 Scaffold C di `src/cpu/reference_profile/` bekerja pada struct in-memory yang sudah lengkap dan dibinding ke prosesor; bukan parser JSON/authenticated-runtime decoder. Sejak 2026-12-17, struct itu memuat topologi profil v2: jumlah LP (1..4096, divalidasi) dan Fn8000_0008_ECX, yang diikat gate SVM (`docs/18` §12). Bundle v2 di §1 membawa dan menandatangani field yang sama. Belum ada decoder runtime yang mengisi struct dari bundle. Loader runtime berikutnya harus mengautentikasi bundle melalui trusted provisioning path, memvalidasi kembali model dan length, membentuk immutable per-model table di protected memory, dan menolak seluruh LP yang tidak matching. Jangan membawa string input host atau parser umum ke guest exit hot path.
 

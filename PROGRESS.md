@@ -1613,6 +1613,8 @@ python tools/lapisid_reference_profiles.py migrate-v1 <bundle-v1> --key-file <ke
 python tools/lapisid_reference_profiles.py verify lab-output/ref-profile-v2.json --key-file <key> --key-id <key-id>
 ```
 
+**Koreksi pada hari yang sama:** perintah di atas tidak berlaku untuk PC lab, karena bundle v1, key dan key-id lab tidak pernah ada. Penggantinya ada di bagian "GATE4-01 (b) — alat pemilik pembuat bundle referensi lab v2" di bawah.
+
 ### Yang tersisa
 
 - Handler IOIO bersama dispatcher exit dan EVENTINJ, serta kebijakan port per kelas, perangkat dan revisi firmware setelah biaya handler diukur.
@@ -1643,6 +1645,157 @@ Hasil gate di live:
 | Perintah | Hasil |
 |---|---|
 | `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## GATE4-01 (b) — alat pemilik pembuat bundle referensi lab v2 (2026-12-17)
+
+### Latar belakang
+
+Pemilik tidak menemukan bundle v1, file key dan key-id yang diminta perintah E2 (`migrate-v1`). Ketiganya memang tidak pernah ada. Pencarian berdasarkan nama file saja, tanpa membuka isi, di folder pengguna, `lab-output` dan drive D tidak menemukan apa pun, dan riwayat Git serta dokumen tidak mencatat penandatanganan. Catatan sebelumnya salah mengasumsikan bundle v1 lab sudah ada. Penggantinya adalah tool yang dijalankan pemilik dan membuat bundle v2 langsung (`docs/18` §18.6).
+
+### Perubahan
+
+- **`tools/lapisid_lab_reference.py` (baru).** Satu perintah tanpa argumen wajib.
+  - Clang dicari hanya di entri PATH absolut. Collector di-build di folder sementara baru lalu dijalankan di sana dengan token run baru (16 byte acak, 32 digit hex) di `LAPISID_CAPTURE_RUN`. Output-nya dibaca lewat pipe tanpa dicetak, dan hanya capture yang memuat token run itu yang diterima.
+  - `parse_capture` hanya menerima bentuk yang persis: format, token, 1..64 LP dengan nomor naik, dan 260 baris per LP. Selain itu ditolak sebagai `[FAIL]`, termasuk JSON rusak, kunci ganda, nesting terlalu dalam dan angka di atas batas digit `int()`.
+  - Revisi microcode dibaca dari registry (`Update Revision`, `Previous Update Revision`), dan identitas BIOS dari SMBIOS type 0 (`GetSystemFirmwareTable('RSMB')`).
+  - Payload v2 dibangun dengan syarat: tidak ada hypervisor, semua LP seragam dengan masker leaf 1 yang sama dengan gate SVM, APIC ID awal unik, dan seluruh validasi v2 terpenuhi, termasuk aturan topologi `svm`.
+  - Key dibuat bila belum ada (32 byte dari `secrets`). Bundle ditandatangani dengan key-id `lab-ref-signer-v1` dan diverifikasi di memori.
+  - Setiap file ditulis ke nama sementara di folder yang sama. Ia diganti nama tanpa menimpa hanya bila sudah utuh; bundle juga harus lolos verifikasi dari file itu lebih dulu.
+  - Output hanya menyebut langkah, jumlah LP dan nama file. Setiap kegagalan, termasuk Ctrl+C, berakhir dengan satu baris `[FAIL]` sebagai baris terakhir.
+- **`tools/cpu_reference_capture/lapisid_cpu_capture.c` (baru).** Collector Windows user mode yang hanya mengeksekusi CPUID.
+  - Collector menolak berjalan sebelum CPUID dieksekusi bila token tidak berbentuk sah atau standard output bukan pipe.
+  - Ia menuntut satu processor group, affinity proses yang sama dengan sistem, dan jumlah LP yang sama dengan `GetActiveProcessorCount`.
+  - Thread dikunci ke setiap LP, dan posisinya diperiksa sebelum dan sesudah capture.
+  - Build `LAPISID_CAPTURE_FAKE` menggantikan CPUID dan affinity dengan prosesor sintetis empat LP. Kegagalan dapat disuntikkan per langkah untuk test.
+- **`tests/unit/test_lab_reference.py` (baru):** 76 test.
+- **`CLAUDE.md`:** agen tidak menjalankan tool itu (kecuali `--help`) maupun build sebenarnya dari collector, dan tidak menyetel `LAPISID_CAPTURE_RUN`.
+- **Dokumen:**
+  - `docs/16` §1 (firmware digest), §2 (koreksi) dan §3 (ditulis ulang);
+  - `docs/18` §12.7, §18.1, §18.5 dan §18.6 yang baru;
+  - `CHECKPOINT.md`.
+
+### Definisi baru
+
+- **`firmware_sha256`** = SHA-256(`b"LAPISID-FIRMWARE-SMBIOS0-V1\x00"` + Vendor + NUL + BIOS Version + NUL + BIOS Release Date + NUL). Nilai diambil dari satu-satunya struktur SMBIOS type 0, dengan formatted area paling sedikit 12h byte (`docs/16` §1). Struktur lain tidak dibaca.
+- **Revisi microcode firmware:**
+  - `Update Revision` harus sama di semua LP.
+  - LP yang `Previous Update Revision`-nya tidak ada, kosong, nol, atau sama dengan revisi yang berjalan dianggap tidak menyebut revisi lebih lama.
+  - Bila tepat satu revisi lebih lama disebut, itulah revisi firmware. Dua revisi lebih lama yang berbeda ditolak.
+  - Tanpa revisi lebih lama, revisi yang berjalan dipakai (`docs/16` §3).
+- **Token run:** 32 digit hex huruf kecil, diulang di output collector dan diperiksa `parse_capture`. Token mengikat output ke run, tetapi bukan bukti siapa yang menjalankan collector.
+
+### Review pertama
+
+| Sudut pandang | Temuan | Hasil verifikasi | Tindak lanjut |
+|---|---|---|---|
+| Ketepatan | 2 | 2 terkonfirmasi | `REG_BINARY` kosong kini `[FAIL]`, bukan traceback; file yang terpotong dihapus |
+| Privasi dan keamanan | 4 | 3 terkonfirmasi, 1 dibantah | Clang hanya dari PATH absolut; penjaga konsol diganti token run dan pemeriksaan pipe; temuan file terpotong sama dengan temuan ketepatan; prompt konfirmasi (dibantah) tidak ditambahkan |
+| Perilaku Windows/AMD | 2 | 1 terkonfirmasi, 1 tidak pasti | Penjaga konsol, sama dengan temuan privasi; aturan microcode SMT diputuskan (`docs/18` §18.6) |
+| Kecukupan test | 11 | 11 terkonfirmasi | Semua celah ditutup; test naik dari 24 ke 57 |
+
+Satu masalah ditemukan sendiri sebelum review: angka JSON di atas batas digit `int()` lolos sebagai `ValueError` biasa dari `parse_capture`. Kini hasilnya `[FAIL]`, dengan regression test.
+
+Mutasi pertama (`lapisid-work/round17/mutation/run21-labref-*.txt`, prediksi ditulis sebelum run): 72 dari 74 mutan mati. Dua yang bertahan, L52 dan C05, memang diprediksi ekuivalen.
+
+### Review kedua
+
+Review kedua punya dua sudut pandang: verifikasi perbaikan dan perburuan regresi, masing-masing dengan verifikator adversarial.
+
+- Ketujuh perbaikan review pertama terkonfirmasi.
+- Empat temuan baru terkonfirmasi, semuanya berderajat rendah:
+  - Ctrl+C yang tiba di dalam `open()`, atau di antara penulisan dan verifikasi bundle, melewati penghapusan. Key 0 byte lalu menghalangi run berikutnya.
+  - Penghapusan gagal bila program lain membuka file. WinError 32 lalu menggantikan alasan aslinya.
+  - Klaim token terlalu kuat.
+  - `[FAIL]` tidak menjadi baris terakhir bila stdout berupa pipe atau file.
+- Dua temuan tentang test yang dapat mencapai host bila sambungan kode berubah dibantah sebagai defect. Keduanya tetap dipasang sebagai pengaman.
+
+Perbaikannya:
+
+- **Penulisan file.** File ditulis ke nama sementara `.<nama>.<32 hex>.tmp` dan diganti nama tanpa menimpa. Di Windows dipakai `os.rename`; di luar Windows dipakai hard link lalu unlink. Pembersihan memakai nama itu, dan rename serta penghapusan dicoba ulang 10 kali dengan jeda 0,1 detik bila Windows melaporkan file sedang dipakai. Sisa file sementara disebut dalam catatan di baris `[FAIL]` tanpa menggantikan alasan aslinya.
+- **Baris terakhir.** `_fail` mem-flush stdout sebelum menulis `[FAIL]`. Teks interupsi kini "only ever created complete".
+- **Token.** Klaim dipersempit di header collector dan di `docs/16` §3, dan aturan agen ditambahkan ke `CLAUDE.md`.
+- **Pengaman test:**
+  - sandbox `main`: PATH kosong, `subprocess.run` dan `Popen` ditolak, stand-in `winreg`, `ctypes.WinDLL` dan `ctypes.windll`;
+  - penanda build sintetis diperiksa sebelum setiap run collector;
+  - build sebenarnya di-link tanpa dijalankan;
+  - test registry membandingkan tanpa diff dan mewajibkan fake terbukti dipakai;
+  - test SMBIOS memalsukan kedua cara memuat kernel32.
+
+Repro (`run22_repro.py`, `run22-repro.txt`, data sintetis), kode lama dibanding kode baru:
+
+| Skenario | Kode lama | Kode baru |
+|---|---|---|
+| Ctrl+C saat file dibuat | `ref-signing.hex` 0 byte tertinggal | tidak ada file |
+| Penulisan gagal sementara program lain membuka file | WinError 32 menggantikan "No space left on device"; file 16 byte tertinggal dengan nama akhir | alasan asli dipertahankan, ada catatan berisi nama file sementara, nama akhir tidak ada |
+| stdout dan stderr pada satu pipe | `[FAIL]` di baris pertama, baris langkah di akhir | `[FAIL]` di baris terakhir |
+
+Test baru terhadap tool dan collector lama: 23 dari 75 test gagal (`run22-repro-oldcode.txt`). Sebagian gagal karena API berubah, sehingga bukti utamanya adalah repro di atas.
+
+### Mutasi kedua
+
+Alatnya `lapisid-work/round17/mutation/run_mutants_labref22.py`, di luar repo. Prediksi ditulis sebelum run (`run22-labref-predictions.txt`), dan analisisnya ada di `run22-labref-analysis.txt`.
+
+- Ada 99 mutan: 66 mutan run 21 untuk kode yang tidak berubah, 30 mutan baru (N01–N30) dan 3 mutan sambungan (W1–W3). Sebanyak 96 mati.
+- Ketiga yang bertahan sudah diprediksi:
+  - L52 dan C05 ekuivalen.
+  - W3 membuat pembaca SMBIOS memuat kernel32 lewat `ctypes.windll`. Kedua cara memuat kernel32 kini mendapat fake, jadi kalau mutan ini mati, artinya host sempat terbaca.
+- W1 dan W2 sengaja tidak dijalankan di run 21. Kini keduanya mati oleh pengaman test tanpa akses host. Pada W1, collector sebenarnya di-link tetapi tidak dijalankan, karena penanda build sintetisnya tidak ada.
+- Satu prediksi meleset. N12 (`wb` alih-alih `xb` untuk file sementara) diperkirakan ekuivalen, tetapi mati, karena fake penyuntik kegagalan di test hanya bekerja pada mode `x`. Pembuatan eksklusif sengaja dipertahankan.
+- Dua jenis mutan tidak dijalankan, karena pengaman yang gagal akan membuat test membaca host: `import winreg` di tingkat modul, dan perubahan struktur `#if LAPISID_CAPTURE_FAKE`.
+
+### Perintah untuk pemilik
+
+Dari root repo, di PowerShell atau Git Bash:
+
+```sh
+python tools/lapisid_lab_reference.py
+```
+
+Pemilik melaporkan baris terakhirnya, `[PASS]` atau `[FAIL]`. Pemeriksaan ulang opsional:
+
+```sh
+python tools/lapisid_reference_profiles.py verify lab-output/ref-profile.json --key-file lab-output/ref-signing.hex --key-id lab-ref-signer-v1
+```
+
+### Yang tersisa
+
+- Hasil run pemilik. Fungsi Win32 build sebenarnya serta pembaca registry dan SMBIOS yang sebenarnya belum pernah dijalankan, jadi run itu adalah uji pertamanya.
+- Decoder runtime yang mengisi struct profil dari bundle v2 (`docs/18` §12.7), dan pembanding `firmware_sha256` di sisi UEFI.
+- Langkah berikutnya yang tidak menunggu pemilik tetap mengikuti `docs/18` §16.7: pengklasifikasi memory map dan pengikatan zona ke `check_launch`.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+Di luar test, build sebenarnya dari collector juga di-link dengan Clang dan GCC tanpa dijalankan. Keduanya hanya mengimpor `KERNEL32.dll` dan `ucrtbase.dll`.
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Kelima file live lama yang berubah dicadangkan ke `lapisid-work/live_backup_33` beserta SHA-256-nya. Checksum itu diperiksa terhadap cadangan dan terhadap live sebelum penyalinan, dan hasilnya OK untuk kelima file.
+- Kedelapan file potongan ini disalin, yaitu lima file yang berubah dan tiga file baru. `diff -rq` (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
 | `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
 | `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
 | `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |

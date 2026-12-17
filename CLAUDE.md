@@ -46,6 +46,7 @@ Ini adalah pekerjaan engineering penuh, bukan hanya collector atau pembacaan pas
 - Uji boot hanya pada disk lab kosong melalui `docs/07-recovery.md`, dengan recovery dan approval pemilik untuk tindakan tersebut. Disk produksi serta firmware/security settings—termasuk Secure Boot, TPM, IOMMU, dan VBS—tidak boleh disentuh atas dasar izin pengembangan umum.
 - Pemilik telah mengizinkan pembacaan **hanya `lab-output/baseline*.json`**, dan hanya field hardware yang dibutuhkan tugas: model/signature/microcode, jumlah LP, CPUID/SVM capability, IOMMU/VBS/Secure Boot, atau memory map. Hindari dump isi mentah ke komunikasi; pilih field yang diperlukan.
 - Jangan membaca `ref-signing.hex`, bundle profil, atau credential lain. Jangan menempatkan private key atau bundle tersebut dalam request. Pemilik menjalankan penandatanganan secara lokal.
+- Capture referensi lab juga dijalankan pemilik. Jangan menjalankan `tools/lapisid_lab_reference.py` (kecuali `--help`) atau build sebenarnya dari collector `tools/cpu_reference_capture/`, dan jangan menyetel `LAPISID_CAPTURE_RUN`. Test hanya menjalankan build sintetis `LAPISID_CAPTURE_FAKE` (`docs/16` §3).
 - Jangan mencetak serial, UUID, MAC, EK, atau hostname. Jangan menyalin evidence/profil asli ke Git, test, atau dokumen; gunakan nilai sintetis maupun tingkat model. Ringkasan tanpa nilai boleh digunakan dengan aturan yang sama terhadap `case_id` dan digest.
 - Private key, sertifikat produksi, profil asli, dan artefak boot tidak disimpan di Git.
 
