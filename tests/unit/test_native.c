@@ -5,6 +5,10 @@
 #include "../../src/vmm/core/lapisid_vmm.h"
 #include "../../src/vmm/core/lp_state.h"
 #include "../../src/vmm/ept_npt/translation_builder.h"
+#include "../../src/vmm/ept_npt/page_ownership.h"
+#include "../../src/vmm/svm/svm_capability.h"
+#include "../../src/vmm/svm/vmcb.h"
+#include "../../src/vmm/svm/permission_maps.h"
 #include "../../src/vmm/vmexit/dispatch_policy.h"
 #include "../../src/vmm/vmexit/latency_policy.h"
 #include "../../src/tpm/identity_mediator/tpm_command_policy.h"
@@ -704,8 +708,10 @@ static int test_translation_npt_mappings(void)
     const uint64_t pat6 = (UINT64_C(1) << 4) | (UINT64_C(1) << 7);
     const uint64_t nx = UINT64_C(1) << 63;
     REQUIRE(setup_translation(&fixture, LAPISID_BACKEND_SVM, 16) == LAPISID_STATUS_OK);
-    /* PAT index 6 selects PCD=1/PAT=1. A non-executable NPT leaf also
-     * carries NX; P/RW/US remain set for nested guest page-table walks. */
+    /* PAT index 6 selects PCD=1/PAT=1. Intermediate entries keep P/RW/US so
+     * nested guest page-table walks can proceed. The leaf carries the
+     * mapping's own permissions (AMD64 APM Vol. 2 section 5.3.3): this
+     * read-only, non-executable page has P/US (5) and NX set, R/W clear. */
     REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder,
             UINT64_C(0x2000), UINT64_C(0x00500000),
             LAPISID_MEMORY_READ, 6, 0) == LAPISID_STATUS_OK);
@@ -713,7 +719,7 @@ static int test_translation_npt_mappings(void)
             fixture.tables[1].entries[0] == (UINT64_C(0x08002000) | UINT64_C(7)) &&
             fixture.tables[2].entries[0] == (UINT64_C(0x08003000) | UINT64_C(7)));
     REQUIRE(fixture.tables[3].entries[2] ==
-            (UINT64_C(0x00500000) | UINT64_C(7) | pat6 | nx));
+            (UINT64_C(0x00500000) | UINT64_C(5) | pat6 | nx));
     REQUIRE(lapisid_translation_lookup(&fixture.builder, UINT64_C(0x2000),
             LAPISID_MEMORY_READ, &physical) == LAPISID_STATUS_OK &&
             physical == UINT64_C(0x00500000));
@@ -732,8 +738,10 @@ static int test_translation_npt_mappings(void)
     REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder,
             UINT64_C(0x4000), UINT64_C(0x00600000),
             LAPISID_MEMORY_READ | LAPISID_MEMORY_EXECUTE, 0, 0) == LAPISID_STATUS_OK);
+    /* Read-execute without the W^X audit flag stays non-writable: P/US set,
+     * R/W and NX clear. It is never emitted as a W+X page. */
     REQUIRE(fixture.tables[3].entries[4] ==
-            (UINT64_C(0x00600000) | UINT64_C(7)));
+            (UINT64_C(0x00600000) | UINT64_C(5)));
     REQUIRE(lapisid_translation_builder_audit(&fixture.builder) == LAPISID_STATUS_OK);
     fixture.builder.mappings[1].cache_attribute = 8;
     REQUIRE(lapisid_translation_builder_audit(&fixture.builder) ==
@@ -745,6 +753,96 @@ static int test_translation_npt_mappings(void)
             LAPISID_STATUS_AUDIT_REQUIRED);
     fixture.tables[3].entries[5] = 0;
     REQUIRE(lapisid_translation_builder_audit(&fixture.builder) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+/* Regression: an NPT leaf carries the requested write permission. The
+ * earlier encoder ORed P/RW/US into every leaf, so read-only pages were
+ * emitted guest-writable and an unaudited read-execute request became a
+ * W+X page that neither the request gate nor the audit detected. */
+static int test_translation_npt_leaf_permissions(void)
+{
+    static translation_fixture fixture;
+    const uint64_t present = UINT64_C(1);
+    const uint64_t writable = UINT64_C(1) << 1;
+    const uint64_t user = UINT64_C(1) << 2;
+    const uint64_t nx = UINT64_C(1) << 63;
+    size_t i;
+    REQUIRE(setup_translation(&fixture, LAPISID_BACKEND_SVM, 16) == LAPISID_STATUS_OK);
+    /* All four GPAs share the three intermediate tables; PAT index 0. */
+    REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder,
+            UINT64_C(0x1000), UINT64_C(0x00500000),
+            LAPISID_MEMORY_READ, 0, 0) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder,
+            UINT64_C(0x2000), UINT64_C(0x00600000),
+            LAPISID_MEMORY_READ | LAPISID_MEMORY_WRITE, 0, 0) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder,
+            UINT64_C(0x3000), UINT64_C(0x00700000),
+            LAPISID_MEMORY_READ | LAPISID_MEMORY_EXECUTE, 0, 0) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder,
+            UINT64_C(0x5000), UINT64_C(0x00800000),
+            LAPISID_MEMORY_READ | LAPISID_MEMORY_WRITE | LAPISID_MEMORY_EXECUTE,
+            0, 0) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder,
+            UINT64_C(0x5000), UINT64_C(0x00800000),
+            LAPISID_MEMORY_READ | LAPISID_MEMORY_WRITE | LAPISID_MEMORY_EXECUTE,
+            0, 1) == LAPISID_STATUS_OK);
+    REQUIRE(fixture.tables[3].entries[1] ==
+            (UINT64_C(0x00500000) | present | user | nx));
+    REQUIRE(fixture.tables[3].entries[2] ==
+            (UINT64_C(0x00600000) | present | writable | user | nx));
+    REQUIRE(fixture.tables[3].entries[3] ==
+            (UINT64_C(0x00700000) | present | user));
+    REQUIRE(fixture.tables[3].entries[5] ==
+            (UINT64_C(0x00800000) | present | writable | user));
+    /* For every mapping the emitted leaf grants exactly the requested write
+     * and execute access, and W+X appears only with the audit flag. */
+    for (i = 0; i < fixture.builder.mapping_count; ++i) {
+        const lapisid_mapping_record *mapping = &fixture.builder.mappings[i];
+        const uint64_t leaf = fixture.tables[3].entries[
+            (size_t)((mapping->guest_physical_address >> 12) & UINT64_C(511))];
+        const int leaf_writable = (leaf & writable) != 0;
+        const int leaf_executable = (leaf & nx) == 0;
+        REQUIRE(leaf_writable ==
+                ((mapping->permissions & LAPISID_MEMORY_WRITE) != 0));
+        REQUIRE(leaf_executable ==
+                ((mapping->permissions & LAPISID_MEMORY_EXECUTE) != 0));
+        REQUIRE(!(leaf_writable && leaf_executable) ||
+                mapping->writable_executable_audited == 1);
+    }
+    REQUIRE(fixture.builder.mapping_count == 4 &&
+            fixture.builder.table_count == 4);
+    REQUIRE(lapisid_translation_builder_audit(&fixture.builder) == LAPISID_STATUS_OK);
+    /* The audit and lookup compare every owned leaf with its mapping: a leaf
+     * made writable or executable behind the builder's back is reported, not
+     * accepted as a valid translation. */
+    {
+        uint64_t spa = UINT64_C(0xfeed);
+        const uint64_t read_only = fixture.tables[3].entries[1];
+        const uint64_t read_execute = fixture.tables[3].entries[3];
+        fixture.tables[3].entries[1] = read_only | writable;
+        REQUIRE(lapisid_translation_builder_audit(&fixture.builder) ==
+                LAPISID_STATUS_AUDIT_REQUIRED);
+        REQUIRE(lapisid_translation_lookup(&fixture.builder, UINT64_C(0x1000),
+                LAPISID_MEMORY_READ, &spa) == LAPISID_STATUS_AUDIT_REQUIRED &&
+                spa == UINT64_C(0xfeed));
+        fixture.tables[3].entries[1] = read_only & ~nx;
+        REQUIRE(lapisid_translation_builder_audit(&fixture.builder) ==
+                LAPISID_STATUS_AUDIT_REQUIRED);
+        fixture.tables[3].entries[1] = read_only;
+        fixture.tables[3].entries[3] = read_execute | writable;
+        REQUIRE(lapisid_translation_builder_audit(&fixture.builder) ==
+                LAPISID_STATUS_AUDIT_REQUIRED);
+        REQUIRE(lapisid_translation_lookup(&fixture.builder, UINT64_C(0x3000),
+                LAPISID_MEMORY_EXECUTE, &spa) == LAPISID_STATUS_AUDIT_REQUIRED &&
+                spa == UINT64_C(0xfeed));
+        fixture.tables[3].entries[3] = read_execute;
+        REQUIRE(lapisid_translation_builder_audit(&fixture.builder) ==
+                LAPISID_STATUS_OK);
+        REQUIRE(lapisid_translation_lookup(&fixture.builder, UINT64_C(0x3000),
+                LAPISID_MEMORY_EXECUTE, &spa) == LAPISID_STATUS_OK &&
+                spa == UINT64_C(0x00700000));
+    }
     return 0;
 }
 
@@ -979,6 +1077,3789 @@ static int test_lp_state_all_lp_rollback_and_retry(void)
     return 0;
 }
 
+typedef struct {
+    uint32_t fail_mask;
+    size_t calls;
+} lp_mask_cleanup;
+
+/* Cleanup whose result is chosen per LP: bit i of fail_mask fails LP i. */
+static lapisid_status mask_lp_cleanup(uint32_t index,
+    const lapisid_lp_state *state, void *context)
+{
+    lp_mask_cleanup *control = (lp_mask_cleanup *)context;
+    if (index >= 32u || state->phase == LAPISID_LP_EMPTY ||
+        state->immutable_policy == (const void *)0)
+        return LAPISID_STATUS_INVALID_ARGUMENT;
+    control->calls++;
+    if (((control->fail_mask >> index) & 1u) != 0u)
+        return LAPISID_STATUS_UNSUPPORTED;
+    return LAPISID_STATUS_OK;
+}
+
+/* Regression: an LP whose cleanup failed while ACTIVE keeps counting in
+ * active_count until a later cleanup of it succeeds. The earlier rollback
+ * lost that fact when it rewrote the phase to CLEANUP_FAILED, so a retry
+ * that released such an LP while another LP failed again left active_count
+ * too high. Releasing a prepared-only LP must not decrement it either. */
+static int test_lp_state_retry_keeps_active_count(void)
+{
+    static lapisid_lp_state states[3];
+    lapisid_lp_group group;
+    lp_mask_cleanup control;
+    uint8_t policy = 0x5a;
+    uint32_t i;
+    memset(&control, 0, sizeof(control));
+    REQUIRE(lapisid_lp_group_initialize(states, 3, LAPISID_BACKEND_SVM,
+            &policy, UINT64_C(0x60000), &group) == LAPISID_STATUS_OK);
+    for (i = 0; i < 3; ++i) {
+        REQUIRE(lapisid_lp_group_mark_prepared(&group, i,
+                UINT64_C(0x70000) + UINT64_C(0x1000) * i) == LAPISID_STATUS_OK);
+    }
+    /* LP 0 and LP 1 were launched; LP 2 was only prepared. */
+    REQUIRE(lapisid_lp_group_mark_active(&group, 0) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_lp_group_mark_active(&group, 1) == LAPISID_STATUS_OK);
+    REQUIRE(group.prepared_count == 3 && group.active_count == 2);
+    REQUIRE(lapisid_lp_group_fail(&group, 2,
+            LAPISID_STATUS_UNSUPPORTED) == LAPISID_STATUS_OK);
+    /* Pass 1: every cleanup fails and every resource is retained. */
+    control.fail_mask = 0x7u;
+    REQUIRE(lapisid_lp_group_rollback(&group, mask_lp_cleanup, &control) ==
+            LAPISID_STATUS_UNSUPPORTED);
+    REQUIRE(group.phase == LAPISID_LP_GROUP_ROLLBACK_FAILED &&
+            group.prepared_count == 3 && group.active_count == 2);
+    for (i = 0; i < 3; ++i)
+        REQUIRE(states[i].phase == LAPISID_LP_CLEANUP_FAILED);
+    /* Pass 1b: every cleanup fails again. Records already in CLEANUP_FAILED
+     * keep their launch history: LP 2 never ran, so it is still not active. */
+    REQUIRE(lapisid_lp_group_rollback(&group, mask_lp_cleanup, &control) ==
+            LAPISID_STATUS_UNSUPPORTED);
+    REQUIRE(group.phase == LAPISID_LP_GROUP_ROLLBACK_FAILED &&
+            group.prepared_count == 3 && group.active_count == 2);
+    REQUIRE(states[0].rollback_was_active != 0u &&
+            states[1].rollback_was_active != 0u &&
+            states[2].rollback_was_active == 0u);
+    /* Pass 2: LP 2 (prepared only) and LP 1 (was active) are released while
+     * LP 0 (was active) fails again: one prepared and active LP remains. */
+    control.fail_mask = 0x1u;
+    REQUIRE(lapisid_lp_group_rollback(&group, mask_lp_cleanup, &control) ==
+            LAPISID_STATUS_UNSUPPORTED);
+    REQUIRE(states[0].phase == LAPISID_LP_CLEANUP_FAILED &&
+            states[0].control_page_pa == UINT64_C(0x70000) &&
+            states[1].phase == LAPISID_LP_EMPTY &&
+            states[2].phase == LAPISID_LP_EMPTY);
+    REQUIRE(group.phase == LAPISID_LP_GROUP_ROLLBACK_FAILED &&
+            group.prepared_count == 1 && group.active_count == 1);
+    /* Pass 3: the last LP is released; the group is rolled back with both
+     * counters at zero and the first launch failure still on LP 2. */
+    control.fail_mask = 0;
+    REQUIRE(lapisid_lp_group_rollback(&group, mask_lp_cleanup, &control) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(group.phase == LAPISID_LP_GROUP_ROLLED_BACK &&
+            group.prepared_count == 0 && group.active_count == 0 &&
+            group.launch_failure == LAPISID_STATUS_UNSUPPORTED &&
+            group.failed_logical_processor == 2);
+    for (i = 0; i < 3; ++i) {
+        REQUIRE(states[i].phase == LAPISID_LP_EMPTY &&
+                states[i].control_page_pa == 0 &&
+                states[i].immutable_policy == (const void *)0);
+    }
+    REQUIRE(control.calls == 3u + 3u + 3u + 1u);
+    return 0;
+}
+
+/* SVM capability gate. Register values are synthetic except model-level
+ * facts of the lab processor model (Family 19h Model 21h stepping 2,
+ * signature 00A20F12h): they are the same on every part of that model and
+ * carry no host identity. The fixture is written with literals, not with the
+ * svm_capability.h macros, so a wrong macro cannot move the input together
+ * with the check. The microcode revision is synthetic; the real one is bound
+ * by the authenticated profile. */
+static lapisid_cpuid_reference_profile svm_profile;
+static lapisid_svm_lp_capture svm_captures[LAPISID_LP_MAX_COUNT];
+
+static void svm_test_profile(void)
+{
+    static const char vendor[13] = "AuthenticAMD";
+    memset(&svm_profile, 0, sizeof(svm_profile));
+    memcpy(svm_profile.model.vendor_id, vendor, 12);
+    svm_profile.model.signature = UINT32_C(0x00a20f12);
+    svm_profile.model.microcode_revision = UINT32_C(0x0a2012f0);
+    svm_profile.model.backend = LAPISID_BACKEND_SVM;
+    svm_profile.leaf0.eax = UINT32_C(0x10);
+    svm_profile.leaf0.ebx = UINT32_C(0x68747541);
+    svm_profile.leaf0.ecx = UINT32_C(0x444d4163);
+    svm_profile.leaf0.edx = UINT32_C(0x69746e65);
+    /* Fn0000_0001 of the model as an OS reports it: CLFLUSH 8 quadwords and
+     * 16 logical processors in EBX, OSXSAVE (ECX bit 27) set. */
+    svm_profile.leaf1.eax = svm_profile.model.signature;
+    svm_profile.leaf1.ebx = UINT32_C(0x00100800);
+    svm_profile.leaf1.ecx = UINT32_C(0x7ef8320b);
+    svm_profile.leaf1.edx = UINT32_C(0x178bfbff);
+}
+
+/* count LPs in packages of threads LPs: Fn8000_0008_ECX holds NC =
+ * threads - 1 and the given ApicIdSize, and the profile's Fn0000_0001
+ * states the package as Vol. 3 Table E-5 does: HTT set and
+ * LogicalProcessorCount = threads (EBX[23:16]) for two or more threads, HTT
+ * clear for one (LogicalProcessorCount is then reserved; 16 is left there).
+ * LP i has initial APIC ID i & FFh and x2APIC ID i. Before an OS sets
+ * CR4.OSXSAVE, leaf 1 ECX lacks bit 27. */
+static void svm_test_packages(uint32_t count, uint32_t threads,
+                              uint32_t apic_id_size)
+{
+    uint32_t i;
+    if (threads > 1u) {
+        svm_profile.leaf1.ebx = ((threads & 0xffu) << 16) | UINT32_C(0x00000800);
+        svm_profile.leaf1.edx = UINT32_C(0x178bfbff);
+    } else {
+        svm_profile.leaf1.ebx = UINT32_C(0x00100800);
+        svm_profile.leaf1.edx = UINT32_C(0x078bfbff);
+    }
+    for (i = 0; i < count; ++i) {
+        lapisid_svm_lp_capture *capture = &svm_captures[i];
+        memset(capture, 0, sizeof(*capture));
+        capture->leaf0 = svm_profile.leaf0;
+        capture->leaf1 = svm_profile.leaf1;
+        capture->leaf1.ebx = ((i & 0xffu) << 24) | svm_profile.leaf1.ebx;
+        capture->leaf1.ecx = UINT32_C(0x76f8320b);
+        capture->ext_leaf0.eax = UINT32_C(0x80000023);
+        capture->ext_leaf0.ebx = svm_profile.leaf0.ebx;
+        capture->ext_leaf0.ecx = svm_profile.leaf0.ecx;
+        capture->ext_leaf0.edx = svm_profile.leaf0.edx;
+        capture->ext_leaf1.eax = UINT32_C(0x00a20f12);
+        capture->ext_leaf1.ecx = UINT32_C(0x00000005); /* SVM (2), LahfSahf (0) */
+        capture->address_leaf.eax = UINT32_C(0x00003030);
+        capture->address_leaf.ecx = (apic_id_size << 12) | (threads - 1u);
+        capture->svm_leaf.eax = 1;
+        capture->svm_leaf.ebx = UINT32_C(0x8000);
+        /* NP (0), SVML (2), NRIPS (3), VmcbClean (5), FlushByAsid (6),
+         * DecodeAssists (7) and bit 11, which is reserved in APM Vol. 3
+         * rev. 3.39 but reported set by Family 19h Model 21h; reserved bits
+         * must not cause rejection. */
+        capture->svm_leaf.edx = UINT32_C(0x000008ed);
+        capture->memory_encryption_leaf.eax = UINT32_C(0x00000001); /* SME */
+        /* PhysAddrReduction 5 (EBX[11:6]) and C-bit 51 (EBX[5:0]). */
+        capture->memory_encryption_leaf.ebx = (UINT32_C(5) << 6) | UINT32_C(51);
+        capture->vm_cr = UINT64_C(0x8); /* LOCK */
+        capture->efer = UINT64_C(0xd01);
+        capture->syscfg = 0;
+        capture->microcode_revision = svm_profile.model.microcode_revision;
+        capture->x2apic_id = i;
+    }
+}
+
+/* count LPs in one package of count threads, or in 128-thread packages
+ * above 128 LPs, with the smallest ApicIdSize that holds a package. Sixteen
+ * LPs are the lab model: NC 15, ApicIdSize 4 (Fn8000_0008_ECX 400Fh). */
+static void svm_test_captures(uint32_t count)
+{
+    const uint32_t threads = count < 128u ? count : 128u;
+    uint32_t apic_id_size = 0;
+    while ((UINT32_C(1) << apic_id_size) < threads)
+        ++apic_id_size;
+    svm_test_packages(count, threads, apic_id_size);
+}
+
+/* Requires the given failure, with and without a report, and no write to
+ * the capability output. */
+static int svm_gate_fails(uint32_t count, lapisid_status status,
+                          lapisid_svm_gate_reason reason, uint32_t lp)
+{
+    lapisid_svm_capability capability;
+    lapisid_svm_capability sentinel;
+    lapisid_svm_gate_report report;
+    memset(&capability, 0xa5, sizeof(capability));
+    memcpy(&sentinel, &capability, sizeof(sentinel));
+    report.reason = (lapisid_svm_gate_reason)99;
+    report.logical_processor_index = UINT32_C(0x1234);
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, count,
+            &capability, &report) == status);
+    REQUIRE(report.reason == reason && report.logical_processor_index == lp);
+    REQUIRE(memcmp(&capability, &sentinel, sizeof(capability)) == 0);
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, count,
+            &capability, (lapisid_svm_gate_report *)0) == status);
+    REQUIRE(memcmp(&capability, &sentinel, sizeof(capability)) == 0);
+    return 0;
+}
+
+static int svm_gate_passes(uint32_t count, lapisid_svm_capability *capability)
+{
+    lapisid_svm_gate_report report;
+    report.reason = (lapisid_svm_gate_reason)99;
+    report.logical_processor_index = 0;
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, count,
+            capability, &report) == LAPISID_STATUS_OK);
+    REQUIRE(report.reason == LAPISID_SVM_GATE_OK &&
+            report.logical_processor_index == LAPISID_LP_INDEX_UNKNOWN);
+    return 0;
+}
+
+static int test_svm_capability_gate(void)
+{
+    static lapisid_svm_lp_capture captures_before[16];
+    lapisid_cpuid_reference_profile profile_before;
+    lapisid_svm_capability capability;
+    lapisid_svm_capability sentinel;
+    lapisid_svm_gate_report report;
+    struct {
+        lapisid_svm_capability capability;
+        lapisid_svm_gate_report report;
+    } adjacent;
+    uint32_t i;
+    svm_test_profile();
+    svm_test_captures(16);
+    /* Sixteen uniform LPs, as on the lab processor. Inputs stay unchanged. */
+    memcpy(captures_before, svm_captures, sizeof(captures_before));
+    memcpy(&profile_before, &svm_profile, sizeof(profile_before));
+    memset(&capability, 0, sizeof(capability));
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    REQUIRE(capability.logical_processor_count == 16 &&
+            capability.svm_revision == 1 && capability.asid_count == 0x8000u &&
+            capability.svm_feature_ecx == 0 &&
+            capability.svm_feature_edx == svm_captures[0].svm_leaf.edx &&
+            capability.physical_address_bits == 48 &&
+            capability.effective_physical_address_bits == 48 &&
+            capability.guest_physical_address_bits == 48 &&
+            capability.memory_encryption_enabled == 0 &&
+            capability.c_bit_position == 0 &&
+            capability.npt_change_tlb_control ==
+                LAPISID_SVM_TLB_CONTROL_FLUSH_GUEST);
+    REQUIRE(memcmp(captures_before, svm_captures, sizeof(captures_before)) == 0);
+    REQUIRE(memcmp(&profile_before, &svm_profile, sizeof(profile_before)) == 0);
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, 16,
+            &capability, (lapisid_svm_gate_report *)0) == LAPISID_STATUS_OK);
+    /* SME enabled: the top PhysAddrReduction bits stop being address bits
+     * (APM sections 7.10.1 and 7.10.2). */
+    for (i = 0; i < 16; ++i)
+        svm_captures[i].syscfg = LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN;
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    REQUIRE(capability.physical_address_bits == 48 &&
+            capability.effective_physical_address_bits == 43 &&
+            capability.memory_encryption_enabled == 1 &&
+            capability.c_bit_position == 51);
+    /* Without FlushByAsid, 01h (entire TLB) is the only flush encoding; 03h
+     * and 07h need FlushByAsid (section 15.16.1, Table 15-9). */
+    svm_test_captures(16);
+    for (i = 0; i < 16; ++i)
+        svm_captures[i].svm_leaf.edx &= ~LAPISID_SVM_EDX_FLUSH_BY_ASID;
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    REQUIRE(capability.npt_change_tlb_control ==
+            LAPISID_SVM_TLB_CONTROL_FLUSH_ALL);
+    /* Boundaries that remain valid: GuestPhysAddrSize, NASID 2, 52 bits,
+     * reserved CPUID bits, and Fn8000_000A as the last extended leaf while
+     * memory encryption is off. */
+    svm_test_captures(16);
+    for (i = 0; i < 16; ++i) {
+        svm_captures[i].address_leaf.eax = UINT32_C(0x00283034);
+        svm_captures[i].svm_leaf.ebx = 2;
+        svm_captures[i].svm_leaf.edx |= UINT32_C(1) << 31;
+        svm_captures[i].ext_leaf0.eax = UINT32_C(0x8000000a);
+    }
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    REQUIRE(capability.physical_address_bits == 52 &&
+            capability.effective_physical_address_bits == 52 &&
+            capability.guest_physical_address_bits == 40 &&
+            capability.asid_count == 2);
+    /* Fields documented as per-LP may differ: OSXSAVE, which the captures
+     * clear and the profile sets, and APIC. The APIC ID differs on every
+     * LP already. */
+    svm_test_captures(16);
+    svm_captures[5].leaf1.ecx ^= UINT32_C(1) << 27;
+    svm_captures[5].leaf1.edx ^= UINT32_C(1) << 9;
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    /* LP count boundaries. */
+    svm_test_captures(LAPISID_LP_MAX_COUNT);
+    REQUIRE(svm_gate_passes(LAPISID_LP_MAX_COUNT, &capability) == 0);
+    REQUIRE(capability.logical_processor_count == LAPISID_LP_MAX_COUNT);
+    REQUIRE(svm_gate_fails(LAPISID_LP_MAX_COUNT + 1u,
+            LAPISID_STATUS_INVALID_ARGUMENT, LAPISID_SVM_GATE_INVALID_ARGUMENT,
+            LAPISID_LP_INDEX_UNKNOWN) == 0);
+    REQUIRE(svm_gate_fails(0, LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_SVM_GATE_INVALID_ARGUMENT, LAPISID_LP_INDEX_UNKNOWN) == 0);
+    /* NULL arguments. */
+    svm_test_captures(16);
+    memset(&capability, 0xa5, sizeof(capability));
+    memcpy(&sentinel, &capability, sizeof(sentinel));
+    REQUIRE(lapisid_svm_capability_evaluate(
+            (const lapisid_cpuid_reference_profile *)0, svm_captures, 16,
+            &capability, &report) == LAPISID_STATUS_INVALID_ARGUMENT &&
+            report.reason == LAPISID_SVM_GATE_INVALID_ARGUMENT &&
+            report.logical_processor_index == LAPISID_LP_INDEX_UNKNOWN);
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile,
+            (const lapisid_svm_lp_capture *)0, 16, &capability, &report) ==
+            LAPISID_STATUS_INVALID_ARGUMENT &&
+            report.reason == LAPISID_SVM_GATE_INVALID_ARGUMENT);
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, 16,
+            (lapisid_svm_capability *)0, &report) ==
+            LAPISID_STATUS_INVALID_ARGUMENT &&
+            report.reason == LAPISID_SVM_GATE_INVALID_ARGUMENT);
+    REQUIRE(memcmp(&capability, &sentinel, sizeof(capability)) == 0);
+    /* Overlapping outputs are rejected before anything is written. */
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, 16,
+            &capability, (lapisid_svm_gate_report *)(void *)&capability) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(memcmp(&capability, &sentinel, sizeof(capability)) == 0);
+    memcpy(captures_before, svm_captures, sizeof(captures_before));
+    memcpy(&profile_before, &svm_profile, sizeof(profile_before));
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, 16,
+            &capability, (lapisid_svm_gate_report *)(void *)&svm_captures[3]) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, 16,
+            &capability,
+            (lapisid_svm_gate_report *)(void *)&svm_profile.interface_responses[7]) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    report.reason = (lapisid_svm_gate_reason)99;
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, 16,
+            (lapisid_svm_capability *)(void *)&svm_captures[2], &report) ==
+            LAPISID_STATUS_INVALID_ARGUMENT &&
+            report.reason == LAPISID_SVM_GATE_INVALID_ARGUMENT);
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, 16,
+            (lapisid_svm_capability *)(void *)&svm_profile.interface_responses[9],
+            &report) == LAPISID_STATUS_INVALID_ARGUMENT &&
+            report.reason == LAPISID_SVM_GATE_INVALID_ARGUMENT);
+    REQUIRE(memcmp(captures_before, svm_captures, sizeof(captures_before)) == 0);
+    REQUIRE(memcmp(&profile_before, &svm_profile, sizeof(profile_before)) == 0);
+    /* Adjacent, non-overlapping outputs are accepted. */
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, 16,
+            &adjacent.capability, &adjacent.report) == LAPISID_STATUS_OK &&
+            adjacent.report.reason == LAPISID_SVM_GATE_OK &&
+            adjacent.capability.logical_processor_count == 16);
+    /* Profile-level failures carry no LP index. */
+    svm_profile.leaf0.eax = 0;
+    REQUIRE(svm_gate_fails(16, LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_SVM_GATE_PROFILE_INVALID, LAPISID_LP_INDEX_UNKNOWN) == 0);
+    svm_test_profile();
+    svm_profile.model.signature++;
+    REQUIRE(svm_gate_fails(16, LAPISID_STATUS_UNSUPPORTED,
+            LAPISID_SVM_GATE_PROFILE_INVALID, LAPISID_LP_INDEX_UNKNOWN) == 0);
+    svm_test_profile();
+    svm_profile.model.backend = LAPISID_BACKEND_VMX;
+    REQUIRE(svm_gate_fails(16, LAPISID_STATUS_UNSUPPORTED,
+            LAPISID_SVM_GATE_PROFILE_NOT_SVM, LAPISID_LP_INDEX_UNKNOWN) == 0);
+    svm_test_profile();
+    memcpy(svm_profile.model.vendor_id, "GenuineIntel", 12);
+    svm_profile.leaf0.ebx = UINT32_C(0x756e6547);
+    svm_profile.leaf0.ecx = UINT32_C(0x6c65746e);
+    svm_profile.leaf0.edx = UINT32_C(0x49656e69);
+    REQUIRE(lapisid_reference_profile_validate(&svm_profile) == LAPISID_STATUS_OK);
+    REQUIRE(svm_gate_fails(16, LAPISID_STATUS_UNSUPPORTED,
+            LAPISID_SVM_GATE_VENDOR_NOT_AMD, LAPISID_LP_INDEX_UNKNOWN) == 0);
+    svm_test_profile();
+    return 0;
+}
+
+/* Every LP-local rule, applied to LP 5 of eight LPs, and the uniformity
+ * rule. The first failing LP in ascending order is reported. */
+#define SVM_LP_CASE(mutation, status, reason) do { \
+    svm_test_captures(8); mutation; \
+    REQUIRE(svm_gate_fails(8, status, reason, 5) == 0); \
+} while (0)
+
+static int test_svm_capability_gate_per_lp(void)
+{
+    const lapisid_status unsupported = LAPISID_STATUS_UNSUPPORTED;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    lapisid_svm_lp_capture *lp5 = &svm_captures[5];
+    svm_test_profile();
+    SVM_LP_CASE(lp5->leaf1.ecx |= UINT32_C(0x80000000), audit,
+                LAPISID_SVM_GATE_HYPERVISOR_PRESENT);
+    SVM_LP_CASE(lp5->microcode_revision++, unsupported,
+                LAPISID_SVM_GATE_MODEL_MISMATCH);
+    SVM_LP_CASE(lp5->leaf1.eax++, unsupported, LAPISID_SVM_GATE_MODEL_MISMATCH);
+    SVM_LP_CASE(lp5->leaf0.ebx ^= 1u, unsupported,
+                LAPISID_SVM_GATE_MODEL_MISMATCH);
+    SVM_LP_CASE(lp5->ext_leaf0.ecx ^= 1u, unsupported,
+                LAPISID_SVM_GATE_MODEL_MISMATCH);
+    SVM_LP_CASE(lp5->ext_leaf0.eax = UINT32_C(0x80000009), unsupported,
+                LAPISID_SVM_GATE_LEAF_RANGE);
+    SVM_LP_CASE(lp5->ext_leaf0.eax = UINT32_C(0x80010000), unsupported,
+                LAPISID_SVM_GATE_LEAF_RANGE);
+    SVM_LP_CASE(lp5->ext_leaf1.ecx &= ~LAPISID_CPUID_EXT1_ECX_SVM, unsupported,
+                LAPISID_SVM_GATE_SVM_NOT_AVAILABLE);
+    SVM_LP_CASE(lp5->vm_cr |= UINT64_C(1) << 5, audit,
+                LAPISID_SVM_GATE_VM_CR_RESERVED);
+    SVM_LP_CASE(lp5->vm_cr |= UINT64_C(1) << 63, audit,
+                LAPISID_SVM_GATE_VM_CR_RESERVED);
+    SVM_LP_CASE(lp5->vm_cr |= LAPISID_VM_CR_SVMDIS, unsupported,
+                LAPISID_SVM_GATE_DISABLED_WITH_KEY);
+    SVM_LP_CASE((lp5->vm_cr |= LAPISID_VM_CR_SVMDIS,
+                 lp5->svm_leaf.edx &= ~LAPISID_SVM_EDX_SVML), unsupported,
+                LAPISID_SVM_GATE_DISABLED_BY_FIRMWARE);
+    SVM_LP_CASE(lp5->efer |= LAPISID_EFER_SVME, audit,
+                LAPISID_SVM_GATE_ALREADY_ENABLED);
+    SVM_LP_CASE(lp5->syscfg |= LAPISID_SYSCFG_SECURE_NESTED_PAGING_EN, audit,
+                LAPISID_SVM_GATE_SECURE_NESTED_PAGING);
+    SVM_LP_CASE(lp5->syscfg |= LAPISID_SYSCFG_VMPL_EN, audit,
+                LAPISID_SVM_GATE_SECURE_NESTED_PAGING);
+    SVM_LP_CASE(lp5->syscfg |= LAPISID_SYSCFG_HOST_MULTI_KEY_EN, audit,
+                LAPISID_SVM_GATE_SECURE_NESTED_PAGING);
+    SVM_LP_CASE((lp5->syscfg |= LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN,
+                 lp5->memory_encryption_leaf.eax &= ~LAPISID_SME_EAX_SME),
+                audit, LAPISID_SVM_GATE_MEMORY_ENCRYPTION_INCONSISTENT);
+    SVM_LP_CASE((lp5->syscfg |= LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN,
+                 lp5->ext_leaf0.eax = UINT32_C(0x8000001e)),
+                audit, LAPISID_SVM_GATE_MEMORY_ENCRYPTION_INCONSISTENT);
+    SVM_LP_CASE(lp5->svm_leaf.edx &= ~LAPISID_SVM_EDX_NP, unsupported,
+                LAPISID_SVM_GATE_NESTED_PAGING_MISSING);
+    SVM_LP_CASE(lp5->svm_leaf.edx &= ~LAPISID_SVM_EDX_NRIPS, unsupported,
+                LAPISID_SVM_GATE_NRIP_SAVE_MISSING);
+    SVM_LP_CASE(lp5->svm_leaf.ebx = 1, unsupported,
+                LAPISID_SVM_GATE_ASID_UNAVAILABLE);
+    SVM_LP_CASE(lp5->svm_leaf.ebx = 0, unsupported,
+                LAPISID_SVM_GATE_ASID_UNAVAILABLE);
+    SVM_LP_CASE(lp5->address_leaf.eax = UINT32_C(0x00003000), unsupported,
+                LAPISID_SVM_GATE_ADDRESS_WIDTH_INVALID);
+    SVM_LP_CASE(lp5->address_leaf.eax = UINT32_C(0x00003035), unsupported,
+                LAPISID_SVM_GATE_ADDRESS_WIDTH_INVALID);
+    SVM_LP_CASE(lp5->address_leaf.eax = UINT32_C(0x00353030), unsupported,
+                LAPISID_SVM_GATE_ADDRESS_WIDTH_INVALID);
+    SVM_LP_CASE((lp5->syscfg |= LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN,
+                 lp5->memory_encryption_leaf.ebx =
+                     (UINT32_C(48) << 6) | UINT32_C(51)),
+                audit, LAPISID_SVM_GATE_MEMORY_ENCRYPTION_INCONSISTENT);
+    /* A defined reduction that leaves no address bit. */
+    SVM_LP_CASE((lp5->syscfg |= LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN,
+                 lp5->address_leaf.eax = UINT32_C(0x00003005)),
+                unsupported, LAPISID_SVM_GATE_ADDRESS_WIDTH_INVALID);
+    /* Uniformity: every compared register, reserved bits included. */
+    SVM_LP_CASE(lp5->svm_leaf.edx ^= LAPISID_SVM_EDX_DECODE_ASSISTS,
+                unsupported, LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->svm_leaf.edx |= UINT32_C(1) << 31, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->svm_leaf.ebx = UINT32_C(0x4000), unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->vm_cr = 0, unsupported, LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->syscfg |= UINT64_C(1) << 18, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->syscfg |= LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN,
+                unsupported, LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->address_leaf.ecx ^= 1u, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->memory_encryption_leaf.ecx ^= 1u, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->ext_leaf1.edx ^= 1u, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->ext_leaf0.eax = UINT32_C(0x80000022), unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    /* Registers no LP-local check reads are compared too: Fn8000_0001 EBX
+     * and ECX outside SVM, Fn8000_0008 EBX and EDX, and Fn8000_001F EAX and
+     * EDX while memory encryption is off. */
+    SVM_LP_CASE(lp5->ext_leaf1.ebx ^= 1u, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->ext_leaf1.ecx ^= 1u, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->address_leaf.ebx ^= UINT32_C(1) << 24, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->address_leaf.edx ^= 1u, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->memory_encryption_leaf.eax ^= UINT32_C(1) << 1, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->memory_encryption_leaf.eax &= ~UINT32_C(1), unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->memory_encryption_leaf.edx ^= 1u, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    /* Ordering: the lowest failing LP wins; LP 0 is the uniformity anchor. */
+    svm_test_captures(8);
+    svm_captures[3].svm_leaf.edx &= ~LAPISID_SVM_EDX_NP;
+    svm_captures[1].microcode_revision++;
+    REQUIRE(svm_gate_fails(8, LAPISID_STATUS_UNSUPPORTED,
+            LAPISID_SVM_GATE_MODEL_MISMATCH, 1) == 0);
+    svm_test_captures(8);
+    svm_captures[0].svm_leaf.edx &= ~LAPISID_SVM_EDX_NRIPS;
+    REQUIRE(svm_gate_fails(8, LAPISID_STATUS_UNSUPPORTED,
+            LAPISID_SVM_GATE_NRIP_SAVE_MISSING, 0) == 0);
+    svm_test_captures(8);
+    svm_captures[0].svm_leaf.edx ^= LAPISID_SVM_EDX_DECODE_ASSISTS;
+    REQUIRE(svm_gate_fails(8, LAPISID_STATUS_UNSUPPORTED,
+            LAPISID_SVM_GATE_LP_NOT_UNIFORM, 1) == 0);
+    return 0;
+}
+
+/* Every architectural constant the SVM gate uses, pinned to its manual
+ * value. Some cases build inputs with these macros, so a wrong macro would
+ * otherwise move the input and the check together. */
+static int test_svm_capability_constants(void)
+{
+    /* CPUID leaves, APM Vol. 3 Appendix E. */
+    REQUIRE(LAPISID_CPUID_TOPOLOGY_LEAF == UINT32_C(0x0000000b) &&
+            LAPISID_CPUID_EXT_MAX_LEAF == UINT32_C(0x80000000) &&
+            LAPISID_CPUID_EXT_FEATURE_LEAF == UINT32_C(0x80000001) &&
+            LAPISID_CPUID_EXT_ADDRESS_LEAF == UINT32_C(0x80000008) &&
+            LAPISID_CPUID_SVM_LEAF == UINT32_C(0x8000000a) &&
+            LAPISID_CPUID_MEMORY_ENCRYPTION_LEAF == UINT32_C(0x8000001f) &&
+            LAPISID_CPUID_EXT_LEAF_LAST == UINT32_C(0x8000ffff));
+    /* Fn0000_0001 fields that may differ per LP (E.3.2). */
+    REQUIRE(LAPISID_CPUID_LEAF1_EBX_APIC_ID == UINT32_C(0xff000000) &&
+            LAPISID_CPUID_LEAF1_ECX_OSXSAVE == UINT32_C(0x08000000) &&
+            LAPISID_CPUID_LEAF1_ECX_HYPERVISOR == UINT32_C(0x80000000) &&
+            LAPISID_CPUID_LEAF1_EDX_APIC == UINT32_C(0x00000200));
+    /* Fn0000_0001_EDX[HTT], read with Table E-5. */
+    REQUIRE(LAPISID_CPUID_LEAF1_EDX_HTT == UINT32_C(0x10000000));
+    /* Fn8000_0001_ECX[SVM] (E.4.2) and Fn8000_000A (E.4.9). */
+    REQUIRE(LAPISID_CPUID_EXT1_ECX_SVM == UINT32_C(0x00000004));
+    REQUIRE(LAPISID_SVM_EDX_NP == UINT32_C(0x00000001) &&
+            LAPISID_SVM_EDX_SVML == UINT32_C(0x00000004) &&
+            LAPISID_SVM_EDX_NRIPS == UINT32_C(0x00000008) &&
+            LAPISID_SVM_EDX_VMCB_CLEAN == UINT32_C(0x00000020) &&
+            LAPISID_SVM_EDX_FLUSH_BY_ASID == UINT32_C(0x00000040) &&
+            LAPISID_SVM_EDX_DECODE_ASSISTS == UINT32_C(0x00000080) &&
+            LAPISID_SVM_EDX_ROGPT == UINT32_C(0x00200000) &&
+            LAPISID_SVM_ECX_PAGING_WRITE == UINT32_C(0x00000002));
+    /* Fn8000_001F_EAX[SME] (E.4.17); reductions 00h..05h as listed by PPR
+     * 56569 (Model 51h), not checked for Model 21h. */
+    REQUIRE(LAPISID_SME_EAX_SME == UINT32_C(0x00000001) &&
+            LAPISID_SME_REDUCTION_MAX == 5u);
+    /* EFER (Vol. 2 section 3.1.7), VM_CR (Figure 15-27) and SYSCFG
+     * (Figure 3-11). */
+    REQUIRE(LAPISID_MSR_EFER == UINT32_C(0xc0000080) &&
+            LAPISID_EFER_SVME == UINT64_C(0x1000));
+    REQUIRE(LAPISID_MSR_VM_CR == UINT32_C(0xc0010114) &&
+            LAPISID_VM_CR_SKINIT_MASK == UINT64_C(0x7) &&
+            LAPISID_VM_CR_LOCK == UINT64_C(0x8) &&
+            LAPISID_VM_CR_SVMDIS == UINT64_C(0x10) &&
+            LAPISID_VM_CR_RESERVED_MASK == UINT64_C(0xffffffffffffffe0));
+    REQUIRE(LAPISID_MSR_SYSCFG == UINT32_C(0xc0010010) &&
+            LAPISID_SYSCFG_DEFINED_MASK == UINT64_C(0x07fc0000) &&
+            LAPISID_SYSCFG_MTRR_FIX_DRAM_MOD_EN == UINT64_C(0x00080000) &&
+            LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN == UINT64_C(0x00800000) &&
+            LAPISID_SYSCFG_SECURE_NESTED_PAGING_EN == UINT64_C(0x01000000) &&
+            LAPISID_SYSCFG_VMPL_EN == UINT64_C(0x02000000) &&
+            LAPISID_SYSCFG_HOST_MULTI_KEY_EN == UINT64_C(0x04000000));
+    /* Table 15-9 encodings and the long-mode physical address limit. */
+    REQUIRE(LAPISID_SVM_TLB_CONTROL_FLUSH_ALL == 0x01u &&
+            LAPISID_SVM_TLB_CONTROL_FLUSH_GUEST == 0x03u &&
+            LAPISID_PHYSICAL_ADDRESS_BITS_MAX == 52u);
+    return 0;
+}
+
+static uint32_t svm_vendor_word(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+        ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+}
+
+static void svm_profile_vendor(const char *vendor)
+{
+    memcpy(svm_profile.model.vendor_id, vendor, 12);
+    svm_profile.leaf0.ebx = svm_vendor_word(&svm_profile.model.vendor_id[0]);
+    svm_profile.leaf0.edx = svm_vendor_word(&svm_profile.model.vendor_id[4]);
+    svm_profile.leaf0.ecx = svm_vendor_word(&svm_profile.model.vendor_id[8]);
+}
+
+/* Cases from the review of these tests: failures on the last LP, two
+ * failures on one LP, Fn0000_0000 bound to the profile, each vendor word,
+ * the registers the capability is derived from, overlap from below and
+ * every byte of the vendor string. */
+static int test_svm_capability_gate_review(void)
+{
+    static lapisid_svm_lp_capture captures_before[16];
+    const lapisid_status unsupported = LAPISID_STATUS_UNSUPPORTED;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    lapisid_svm_lp_capture *lp5 = &svm_captures[5];
+    lapisid_cpuid_reference_profile profile_before;
+    lapisid_svm_capability capability;
+    struct {
+        lapisid_svm_gate_report report;
+        lapisid_svm_capability capability;
+    } below;
+    unsigned char below_before[sizeof(below)];
+    uint32_t i;
+    svm_test_profile();
+
+    /* Failures on the last LP and past LP 7 are found. */
+    svm_test_captures(8);
+    svm_captures[7].svm_leaf.edx &= ~LAPISID_SVM_EDX_NP;
+    REQUIRE(svm_gate_fails(8, unsupported, LAPISID_SVM_GATE_NESTED_PAGING_MISSING, 7) == 0);
+    svm_test_captures(8);
+    svm_captures[7].svm_leaf.edx ^= LAPISID_SVM_EDX_DECODE_ASSISTS;
+    REQUIRE(svm_gate_fails(8, unsupported, LAPISID_SVM_GATE_LP_NOT_UNIFORM, 7) == 0);
+    svm_test_captures(16);
+    svm_captures[15].microcode_revision++;
+    REQUIRE(svm_gate_fails(16, unsupported, LAPISID_SVM_GATE_MODEL_MISMATCH, 15) == 0);
+    svm_test_captures(1);
+    svm_captures[0].efer |= LAPISID_EFER_SVME;
+    REQUIRE(svm_gate_fails(1, audit, LAPISID_SVM_GATE_ALREADY_ENABLED, 0) == 0);
+    svm_test_captures(LAPISID_LP_MAX_COUNT);
+    svm_captures[LAPISID_LP_MAX_COUNT - 1u].svm_leaf.ebx = 1;
+    REQUIRE(svm_gate_fails(LAPISID_LP_MAX_COUNT, unsupported,
+            LAPISID_SVM_GATE_ASID_UNAVAILABLE, LAPISID_LP_MAX_COUNT - 1u) == 0);
+
+    /* Fn0000_0000 of each LP is bound to the profile, not only to that LP's
+     * own Fn8000_0000. */
+    SVM_LP_CASE(lp5->leaf0.eax++, unsupported, LAPISID_SVM_GATE_MODEL_MISMATCH);
+    SVM_LP_CASE((lp5->leaf0.ebx ^= 1u, lp5->ext_leaf0.ebx ^= 1u), unsupported,
+                LAPISID_SVM_GATE_MODEL_MISMATCH);
+
+    /* Fn8000_0000 repeats all three vendor words. */
+    SVM_LP_CASE(lp5->ext_leaf0.ebx ^= 1u, unsupported, LAPISID_SVM_GATE_MODEL_MISMATCH);
+    SVM_LP_CASE(lp5->ext_leaf0.edx ^= 1u, unsupported, LAPISID_SVM_GATE_MODEL_MISMATCH);
+
+    /* Two failures on one LP: the earlier check wins. */
+    SVM_LP_CASE((lp5->leaf1.ecx |= UINT32_C(0x80000000),
+                 lp5->ext_leaf1.ecx &= ~LAPISID_CPUID_EXT1_ECX_SVM),
+                audit, LAPISID_SVM_GATE_HYPERVISOR_PRESENT);
+    SVM_LP_CASE((lp5->microcode_revision++, lp5->ext_leaf0.eax = UINT32_C(0x80000009)),
+                unsupported, LAPISID_SVM_GATE_MODEL_MISMATCH);
+    /* Section 15.4 tests the SVM bit before the leaf range of Fn8000_000A. */
+    SVM_LP_CASE((lp5->ext_leaf0.eax = UINT32_C(0x80000009),
+                 lp5->ext_leaf1.ecx &= ~LAPISID_CPUID_EXT1_ECX_SVM),
+                unsupported, LAPISID_SVM_GATE_SVM_NOT_AVAILABLE);
+    SVM_LP_CASE((lp5->ext_leaf1.ecx &= ~LAPISID_CPUID_EXT1_ECX_SVM,
+                 lp5->vm_cr |= UINT64_C(1) << 5),
+                unsupported, LAPISID_SVM_GATE_SVM_NOT_AVAILABLE);
+    SVM_LP_CASE(lp5->vm_cr |= (UINT64_C(1) << 5) | LAPISID_VM_CR_SVMDIS,
+                audit, LAPISID_SVM_GATE_VM_CR_RESERVED);
+    /* SVMDIS with SVME set is no state firmware leaves (setting SVMDIS
+     * while SVME is 1 is #GP, section 15.30.1), so another SVM owner is
+     * reported, whatever SVML says; the SKINIT bits still come first. */
+    SVM_LP_CASE((lp5->vm_cr |= LAPISID_VM_CR_SVMDIS, lp5->efer |= LAPISID_EFER_SVME),
+                audit, LAPISID_SVM_GATE_ALREADY_ENABLED);
+    SVM_LP_CASE((lp5->vm_cr |= LAPISID_VM_CR_SVMDIS,
+                 lp5->svm_leaf.edx &= ~LAPISID_SVM_EDX_SVML,
+                 lp5->efer |= LAPISID_EFER_SVME),
+                audit, LAPISID_SVM_GATE_ALREADY_ENABLED);
+    SVM_LP_CASE((lp5->vm_cr |= UINT64_C(1), lp5->efer |= LAPISID_EFER_SVME),
+                audit, LAPISID_SVM_GATE_VM_CR_SKINIT_STATE);
+    SVM_LP_CASE((lp5->efer |= LAPISID_EFER_SVME,
+                 lp5->syscfg |= LAPISID_SYSCFG_SECURE_NESTED_PAGING_EN),
+                audit, LAPISID_SVM_GATE_ALREADY_ENABLED);
+    SVM_LP_CASE((lp5->syscfg |= LAPISID_SYSCFG_SECURE_NESTED_PAGING_EN |
+                     LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN,
+                 lp5->memory_encryption_leaf.eax &= ~LAPISID_SME_EAX_SME),
+                audit, LAPISID_SVM_GATE_SECURE_NESTED_PAGING);
+    SVM_LP_CASE((lp5->syscfg |= LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN,
+                 lp5->memory_encryption_leaf.eax &= ~LAPISID_SME_EAX_SME,
+                 lp5->svm_leaf.edx &= ~LAPISID_SVM_EDX_NP),
+                audit, LAPISID_SVM_GATE_MEMORY_ENCRYPTION_INCONSISTENT);
+    SVM_LP_CASE(lp5->svm_leaf.edx &= ~(LAPISID_SVM_EDX_NP | LAPISID_SVM_EDX_NRIPS),
+                unsupported, LAPISID_SVM_GATE_NESTED_PAGING_MISSING);
+    SVM_LP_CASE((lp5->svm_leaf.edx &= ~LAPISID_SVM_EDX_NRIPS, lp5->svm_leaf.ebx = 1),
+                unsupported, LAPISID_SVM_GATE_NRIP_SAVE_MISSING);
+    SVM_LP_CASE((lp5->svm_leaf.ebx = 1, lp5->address_leaf.eax = UINT32_C(0x00003000)),
+                unsupported, LAPISID_SVM_GATE_ASID_UNAVAILABLE);
+
+    /* A lower non-uniform LP wins over a higher LP-local failure: one
+     * ascending pass. */
+    svm_test_captures(8);
+    svm_captures[2].svm_leaf.edx ^= LAPISID_SVM_EDX_DECODE_ASSISTS;
+    svm_captures[6].leaf1.ecx |= UINT32_C(0x80000000);
+    REQUIRE(svm_gate_fails(8, unsupported, LAPISID_SVM_GATE_LP_NOT_UNIFORM, 2) == 0);
+
+    /* Uniformity covers the registers the capability is derived from. */
+    SVM_LP_CASE(lp5->address_leaf.eax = UINT32_C(0x00003028), unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->svm_leaf.eax = 2, unsupported, LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->svm_leaf.ecx ^= LAPISID_SVM_ECX_PAGING_WRITE, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->memory_encryption_leaf.ebx ^= 1u, unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+
+    /* SvmRev is EAX[7:0] (31:8 reserved) and ECX is copied. */
+    svm_test_captures(16);
+    for (i = 0; i < 16; ++i) {
+        svm_captures[i].svm_leaf.eax = UINT32_C(0xabcdefa5);
+        svm_captures[i].svm_leaf.ecx = LAPISID_SVM_ECX_PAGING_WRITE;
+    }
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    REQUIRE(capability.svm_revision == 0xa5 &&
+            capability.svm_feature_ecx == LAPISID_SVM_ECX_PAGING_WRITE);
+
+    /* GuestPhysAddrSize 52 is valid and Fn8000_0008_EAX[31:24] is
+     * reserved. */
+    svm_test_captures(16);
+    for (i = 0; i < 16; ++i)
+        svm_captures[i].address_leaf.eax = UINT32_C(0x00343030);
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    REQUIRE(capability.guest_physical_address_bits == 52);
+    svm_test_captures(16);
+    for (i = 0; i < 16; ++i)
+        svm_captures[i].address_leaf.eax = UINT32_C(0xff003030);
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    REQUIRE(capability.physical_address_bits == 48 &&
+            capability.guest_physical_address_bits == 48);
+
+    /* The largest accepted extended leaf, and Fn8000_001F as the last leaf
+     * while memory encryption is on. */
+    svm_test_captures(16);
+    for (i = 0; i < 16; ++i)
+        svm_captures[i].ext_leaf0.eax = UINT32_C(0x8000ffff);
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    svm_test_captures(16);
+    for (i = 0; i < 16; ++i) {
+        svm_captures[i].ext_leaf0.eax = UINT32_C(0x8000001f);
+        svm_captures[i].syscfg = UINT64_C(0x00800000);
+    }
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+
+    /* A report just below the capability is accepted; one overlapping it is
+     * refused without a write. A report on the last capture is refused,
+     * and an overlapping report wins over another invalid argument. */
+    svm_test_captures(16);
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, 16,
+            &below.capability, &below.report) == LAPISID_STATUS_OK &&
+            below.report.reason == LAPISID_SVM_GATE_OK);
+    memset(&below, 0x5a, sizeof(below));
+    memcpy(below_before, &below, sizeof(below));
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, 16,
+            &below.capability,
+            (lapisid_svm_gate_report *)(void *)((unsigned char *)&below + 4)) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(memcmp(below_before, &below, sizeof(below)) == 0);
+    memcpy(captures_before, svm_captures, sizeof(captures_before));
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, 16,
+            &capability, (lapisid_svm_gate_report *)(void *)&svm_captures[15]) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(memcmp(captures_before, svm_captures, sizeof(captures_before)) == 0);
+    memcpy(&profile_before, &svm_profile, sizeof(profile_before));
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, svm_captures, 16,
+            (lapisid_svm_capability *)0,
+            (lapisid_svm_gate_report *)(void *)&svm_profile.interface_responses[7]) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(memcmp(&profile_before, &svm_profile, sizeof(profile_before)) == 0);
+
+    /* Every byte of "AuthenticAMD" is compared, and the backend check comes
+     * before the vendor check. */
+    for (i = 0; i < 12; ++i) {
+        char vendor[13];
+        memcpy(vendor, "AuthenticAMD", 13);
+        vendor[i] = (char)(vendor[i] ^ 0x20);
+        svm_test_profile();
+        svm_profile_vendor(vendor);
+        REQUIRE(lapisid_reference_profile_validate(&svm_profile) == LAPISID_STATUS_OK);
+        REQUIRE(svm_gate_fails(16, unsupported, LAPISID_SVM_GATE_VENDOR_NOT_AMD,
+                LAPISID_LP_INDEX_UNKNOWN) == 0);
+    }
+    svm_test_profile();
+    svm_profile_vendor("GenuineIntel");
+    svm_profile.model.backend = LAPISID_BACKEND_VMX;
+    REQUIRE(svm_gate_fails(16, unsupported, LAPISID_SVM_GATE_PROFILE_NOT_SVM,
+            LAPISID_LP_INDEX_UNKNOWN) == 0);
+    svm_test_profile();
+
+    /* Every VM_CR bit 63:5 is reserved. */
+    for (i = 5; i < 64; ++i)
+        SVM_LP_CASE(lp5->vm_cr |= UINT64_C(1) << i, audit,
+                    LAPISID_SVM_GATE_VM_CR_RESERVED);
+    return 0;
+}
+
+static void svm_all_vm_cr(uint32_t count, uint64_t vm_cr)
+{
+    uint32_t i;
+    for (i = 0; i < count; ++i)
+        svm_captures[i].vm_cr = vm_cr;
+}
+
+static void svm_all_syscfg(uint32_t count, uint64_t syscfg)
+{
+    uint32_t i;
+    for (i = 0; i < count; ++i)
+        svm_captures[i].syscfg = syscfg;
+}
+
+static void svm_all_svm_edx(uint32_t count, uint32_t edx)
+{
+    uint32_t i;
+    for (i = 0; i < count; ++i)
+        svm_captures[i].svm_leaf.edx = edx;
+}
+
+/* Memory encryption on (SYSCFG bit 23) with the given PhysAddrReduction and
+ * C-bit on the first count captures. */
+static void svm_test_encryption(uint32_t count, uint32_t reduction,
+                                uint32_t c_bit)
+{
+    uint32_t i;
+    for (i = 0; i < count; ++i) {
+        svm_captures[i].syscfg = UINT64_C(0x00800000);
+        svm_captures[i].memory_encryption_leaf.ebx = (reduction << 6) | c_bit;
+    }
+}
+
+/* Sixteen LPs with the lab model's CPUID values (Family 19h Model 21h),
+ * all literals. VM_CR, EFER and SYSCFG were not measured on the lab machine:
+ * VM_CR 08h is the enable recipe (SvmeDisable 0, Lock 1) of PPR 56569,
+ * which covers Model 51h, not Model 21h, and SYSCFG 740000h has the MTRR
+ * and TOM2 bits 18, 20, 21 and 22 set. */
+static void svm_test_lab_model(void)
+{
+    uint32_t i;
+    svm_test_captures(16);
+    for (i = 0; i < 16; ++i) {
+        lapisid_svm_lp_capture *capture = &svm_captures[i];
+        capture->ext_leaf1.ebx = UINT32_C(0x20000000);
+        capture->ext_leaf1.ecx = UINT32_C(0x75c237ff);
+        capture->ext_leaf1.edx = UINT32_C(0x2fd3fbff);
+        capture->address_leaf.eax = UINT32_C(0x00003030);
+        capture->address_leaf.ebx = UINT32_C(0x111ef657);
+        capture->address_leaf.ecx = UINT32_C(0x0000400f);
+        capture->address_leaf.edx = UINT32_C(0x00010000);
+        capture->svm_leaf.eax = UINT32_C(0x00000001);
+        capture->svm_leaf.ebx = UINT32_C(0x00008000);
+        capture->svm_leaf.ecx = 0;
+        capture->svm_leaf.edx = UINT32_C(0x101bbcff);
+        capture->memory_encryption_leaf.eax = UINT32_C(0x0001780f);
+        capture->memory_encryption_leaf.ebx = UINT32_C(0x00000173);
+        capture->memory_encryption_leaf.ecx = UINT32_C(0x000001fd);
+        capture->memory_encryption_leaf.edx = UINT32_C(0x00000001);
+        capture->vm_cr = UINT64_C(0x8);
+        capture->efer = UINT64_C(0xd01);
+        capture->syscfg = UINT64_C(0x00740000);
+    }
+}
+
+/* Known answers with the lab model's register values, written as literals
+ * so that no svm_capability.h macro takes part in the input. */
+static int test_svm_capability_gate_lab_model(void)
+{
+    const lapisid_status unsupported = LAPISID_STATUS_UNSUPPORTED;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    lapisid_svm_capability capability;
+    svm_test_profile();
+    svm_test_lab_model();
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    REQUIRE(capability.logical_processor_count == 16 &&
+            capability.svm_revision == 1 && capability.asid_count == 0x8000u &&
+            capability.svm_feature_ecx == 0 &&
+            capability.svm_feature_edx == UINT32_C(0x101bbcff) &&
+            capability.physical_address_bits == 48 &&
+            capability.effective_physical_address_bits == 48 &&
+            capability.guest_physical_address_bits == 48 &&
+            capability.memory_encryption_enabled == 0 &&
+            capability.c_bit_position == 0 &&
+            capability.npt_change_tlb_control == 0x03);
+    /* SME enabled by firmware (SYSCFG bit 23): 48 bits become 43, C-bit 51. */
+    svm_all_syscfg(16, UINT64_C(0x00f40000));
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    REQUIRE(capability.physical_address_bits == 48 &&
+            capability.effective_physical_address_bits == 43 &&
+            capability.memory_encryption_enabled == 1 &&
+            capability.c_bit_position == 51);
+    /* FlushByAsid (EDX bit 6) clear: 01h is the only flush. */
+    svm_test_lab_model();
+    svm_all_svm_edx(16, UINT32_C(0x101bbcbf));
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    REQUIRE(capability.npt_change_tlb_control == 0x01);
+    /* PPR 56569 (Model 51h, not checked for Model 21h), "Disable AMD
+     * Virtualization": SvmLockKey 0, SvmeDisable 1, Lock 1, so VM_CR 18h.
+     * The lab part reports SVML (Fn8000_000A_EDX 101BBCFFh, bit 2), so the
+     * reason is DISABLED_WITH_KEY, as for 10h; with SVML clear it is
+     * DISABLED_BY_FIRMWARE. */
+    svm_test_lab_model();
+    svm_all_vm_cr(16, UINT64_C(0x18));
+    REQUIRE(svm_gate_fails(16, unsupported, LAPISID_SVM_GATE_DISABLED_WITH_KEY, 0) == 0);
+    svm_all_vm_cr(16, UINT64_C(0x10));
+    REQUIRE(svm_gate_fails(16, unsupported, LAPISID_SVM_GATE_DISABLED_WITH_KEY, 0) == 0);
+    svm_all_vm_cr(16, UINT64_C(0x18));
+    svm_all_svm_edx(16, UINT32_C(0x101bbcfb));
+    REQUIRE(svm_gate_fails(16, unsupported, LAPISID_SVM_GATE_DISABLED_BY_FIRMWARE, 0) == 0);
+    /* VM_CR after SKINIT, or with INIT redirected (R_INIT and LOCK, 0Ah). */
+    svm_test_lab_model();
+    svm_all_vm_cr(16, UINT64_C(0x0a));
+    REQUIRE(svm_gate_fails(16, audit, LAPISID_SVM_GATE_VM_CR_SKINIT_STATE, 0) == 0);
+    svm_all_vm_cr(16, UINT64_C(0x0f));
+    REQUIRE(svm_gate_fails(16, audit, LAPISID_SVM_GATE_VM_CR_SKINIT_STATE, 0) == 0);
+    svm_all_vm_cr(16, UINT64_C(0x28));
+    REQUIRE(svm_gate_fails(16, audit, LAPISID_SVM_GATE_VM_CR_RESERVED, 0) == 0);
+    svm_all_vm_cr(16, 0);
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    /* EFER.SVME is bit 12 (EFER 1D01h); bit 13 is not SVME. */
+    svm_test_lab_model();
+    svm_captures[0].efer = UINT64_C(0x1d01);
+    REQUIRE(svm_gate_fails(16, audit, LAPISID_SVM_GATE_ALREADY_ENABLED, 0) == 0);
+    svm_captures[0].efer = UINT64_C(0x2d01);
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    /* One cleared bit of the model's values: SVM (Fn8000_0001_ECX bit 2),
+     * NP (Fn8000_000A_EDX bit 0), NRIPS (bit 3), SME (Fn8000_001F_EAX bit
+     * 0) while SYSCFG bit 23 is set. */
+    svm_test_lab_model();
+    svm_captures[0].ext_leaf1.ecx = UINT32_C(0x75c237fb);
+    REQUIRE(svm_gate_fails(16, unsupported, LAPISID_SVM_GATE_SVM_NOT_AVAILABLE, 0) == 0);
+    svm_test_lab_model();
+    svm_captures[0].svm_leaf.edx = UINT32_C(0x101bbcfe);
+    REQUIRE(svm_gate_fails(16, unsupported, LAPISID_SVM_GATE_NESTED_PAGING_MISSING, 0) == 0);
+    svm_captures[0].svm_leaf.edx = UINT32_C(0x101bbcf7);
+    REQUIRE(svm_gate_fails(16, unsupported, LAPISID_SVM_GATE_NRIP_SAVE_MISSING, 0) == 0);
+    svm_test_lab_model();
+    svm_all_syscfg(16, UINT64_C(0x00f40000));
+    svm_captures[0].memory_encryption_leaf.eax = UINT32_C(0x0001780e);
+    REQUIRE(svm_gate_fails(16, audit,
+            LAPISID_SVM_GATE_MEMORY_ENCRYPTION_INCONSISTENT, 0) == 0);
+    /* SYSCFG bits 24, 25 and 26 (SNP, VMPL, multi-key), and MBZ bit 27. */
+    svm_test_lab_model();
+    svm_all_syscfg(16, UINT64_C(0x01740000));
+    REQUIRE(svm_gate_fails(16, audit, LAPISID_SVM_GATE_SECURE_NESTED_PAGING, 0) == 0);
+    svm_all_syscfg(16, UINT64_C(0x02740000));
+    REQUIRE(svm_gate_fails(16, audit, LAPISID_SVM_GATE_SECURE_NESTED_PAGING, 0) == 0);
+    svm_all_syscfg(16, UINT64_C(0x04740000));
+    REQUIRE(svm_gate_fails(16, audit, LAPISID_SVM_GATE_SECURE_NESTED_PAGING, 0) == 0);
+    svm_all_syscfg(16, UINT64_C(0x08740000));
+    REQUIRE(svm_gate_fails(16, audit, LAPISID_SVM_GATE_SYSCFG_RESERVED, 0) == 0);
+    /* The extended leaf limit is 8000_FFFFh. */
+    svm_test_lab_model();
+    svm_captures[0].ext_leaf0.eax = UINT32_C(0x80010000);
+    REQUIRE(svm_gate_fails(16, unsupported, LAPISID_SVM_GATE_LEAF_RANGE, 0) == 0);
+    return 0;
+}
+
+/* Rules added after the review of the gate: VM_CR SKINIT bits, SYSCFG MBZ
+ * bits, leaf 1 and Fn8000_0001_EAX bound to the profile, leaf ranges in
+ * section 15.4 order, C-bit and reduction limits, SYSCFG bit 19 and EFER per
+ * LP, the LP set, and reports placed in or next to the capture array. */
+static int test_svm_capability_gate_rules(void)
+{
+    static struct {
+        lapisid_svm_lp_capture captures[LAPISID_LP_MAX_COUNT + 1u];
+        lapisid_svm_gate_report report;
+    } oversized;
+    static struct {
+        lapisid_svm_gate_report report;
+        lapisid_svm_lp_capture captures[16];
+    } after_report;
+    static const uint32_t bad_encryption[][2] = {
+        {5u, 42u}, {5u, 40u}, {5u, 0u}, {5u, 52u}, {5u, 63u},
+        {0u, 47u}, {6u, 51u}, {47u, 51u}, {63u, 51u}
+    };
+    unsigned char after_before[sizeof(after_report)];
+    const lapisid_status unsupported = LAPISID_STATUS_UNSUPPORTED;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    lapisid_svm_lp_capture *lp5 = &svm_captures[5];
+    lapisid_svm_lp_capture entry_before;
+    lapisid_svm_capability capability;
+    uint32_t i;
+    svm_test_profile();
+
+    /* VM_CR DPD, R_INIT and DIS_A20M: SKINIT sets all three (section 15.27)
+     * and a VMM sets R_INIT to redirect INIT, so another SVM owner was
+     * here. */
+    for (i = 0; i < 3u; ++i)
+        SVM_LP_CASE(lp5->vm_cr |= UINT64_C(1) << i, audit,
+                    LAPISID_SVM_GATE_VM_CR_SKINIT_STATE);
+    /* SYSCFG bits 63:27 and 17:0 are MBZ (Figure 3-11). */
+    for (i = 0; i < 64u; ++i) {
+        if (i >= 18u && i <= 26u)
+            continue;
+        SVM_LP_CASE(lp5->syscfg |= UINT64_C(1) << i, audit,
+                    LAPISID_SVM_GATE_SYSCFG_RESERVED);
+    }
+
+    /* Fn0000_0001 outside APIC ID, OSXSAVE, bit 31 and APIC, and
+     * Fn8000_0001_EAX, are bound to the profile. */
+    for (i = 0; i < 32u; ++i) {
+        const uint32_t bit = UINT32_C(1) << i;
+        if (i < 24u)
+            SVM_LP_CASE(lp5->leaf1.ebx ^= bit, unsupported,
+                        LAPISID_SVM_GATE_MODEL_MISMATCH);
+        if (i != 27u && i != 31u)
+            SVM_LP_CASE(lp5->leaf1.ecx ^= bit, unsupported,
+                        LAPISID_SVM_GATE_MODEL_MISMATCH);
+        if (i != 9u)
+            SVM_LP_CASE(lp5->leaf1.edx ^= bit, unsupported,
+                        LAPISID_SVM_GATE_MODEL_MISMATCH);
+        SVM_LP_CASE(lp5->ext_leaf1.eax ^= bit, unsupported,
+                    LAPISID_SVM_GATE_MODEL_MISMATCH);
+    }
+    /* Also when every LP agrees on a value the profile does not have. */
+    svm_test_captures(8);
+    for (i = 0; i < 8u; ++i)
+        svm_captures[i].leaf1.ecx &= ~UINT32_C(0x00100000); /* SSE4.2 */
+    REQUIRE(svm_gate_fails(8, unsupported, LAPISID_SVM_GATE_MODEL_MISMATCH, 0) == 0);
+    svm_test_captures(8);
+    for (i = 0; i < 8u; ++i)
+        svm_captures[i].ext_leaf1.eax = UINT32_C(0x00870f10);
+    REQUIRE(svm_gate_fails(8, unsupported, LAPISID_SVM_GATE_MODEL_MISMATCH, 0) == 0);
+
+    /* Fn0000_0000_EAX must reach Fn0000_000B, the source of the x2APIC ID. */
+    svm_profile.leaf0.eax = UINT32_C(0x0a);
+    svm_test_captures(8);
+    REQUIRE(svm_gate_fails(8, unsupported, LAPISID_SVM_GATE_LEAF_RANGE, 0) == 0);
+    svm_profile.leaf0.eax = UINT32_C(0x0b);
+    svm_test_captures(8);
+    REQUIRE(svm_gate_passes(8, &capability) == 0);
+    svm_test_profile();
+    /* Section 15.4 tests Fn8000_0001_ECX[SVM] before anything in
+     * Fn8000_000A, so a part without SVM is SVM_NOT_AVAILABLE whatever its
+     * LFuncExt, as long as Fn8000_0001 exists. */
+    SVM_LP_CASE((lp5->ext_leaf0.eax = UINT32_C(0x80000001),
+                 lp5->ext_leaf1.ecx = 0), unsupported,
+                LAPISID_SVM_GATE_SVM_NOT_AVAILABLE);
+    SVM_LP_CASE(lp5->ext_leaf0.eax = UINT32_C(0x80000001), unsupported,
+                LAPISID_SVM_GATE_LEAF_RANGE);
+    SVM_LP_CASE((lp5->ext_leaf0.eax = UINT32_C(0x80000000),
+                 lp5->ext_leaf1.ecx = 0), unsupported,
+                LAPISID_SVM_GATE_LEAF_RANGE);
+    SVM_LP_CASE(lp5->ext_leaf0.eax = 0, unsupported, LAPISID_SVM_GATE_LEAF_RANGE);
+
+    /* Within one LP: reserved VM_CR bits, then SKINIT bits, then EFER.SVME,
+     * then SVMDIS; the SVM bit before any Fn8000_000A field; EFER before
+     * SYSCFG; MBZ SYSCFG bits before SEV-SNP; memory encryption consistency
+     * before the address widths. */
+    SVM_LP_CASE(lp5->vm_cr = UINT64_C(0x38), audit, LAPISID_SVM_GATE_VM_CR_RESERVED);
+    SVM_LP_CASE(lp5->vm_cr = UINT64_C(0x23), audit, LAPISID_SVM_GATE_VM_CR_RESERVED);
+    SVM_LP_CASE(lp5->vm_cr = UINT64_C(0x1a), audit, LAPISID_SVM_GATE_VM_CR_SKINIT_STATE);
+    SVM_LP_CASE((lp5->ext_leaf1.ecx = 0, lp5->vm_cr = UINT64_C(0x18),
+                 lp5->svm_leaf.eax = 0, lp5->svm_leaf.ebx = 0,
+                 lp5->svm_leaf.edx = 0), unsupported,
+                LAPISID_SVM_GATE_SVM_NOT_AVAILABLE);
+    SVM_LP_CASE((lp5->efer = UINT64_C(0x1d01), lp5->syscfg = UINT64_C(1)), audit,
+                LAPISID_SVM_GATE_ALREADY_ENABLED);
+    SVM_LP_CASE(lp5->syscfg = UINT64_C(0x01000001), audit,
+                LAPISID_SVM_GATE_SYSCFG_RESERVED);
+    SVM_LP_CASE((lp5->syscfg = UINT64_C(0x00800000),
+                 lp5->memory_encryption_leaf.eax = 0,
+                 lp5->memory_encryption_leaf.ebx = UINT32_C(63) << 6),
+                audit, LAPISID_SVM_GATE_MEMORY_ENCRYPTION_INCONSISTENT);
+
+    /* With memory encryption on, PhysAddrReduction is 0..5 (the range PPR
+     * 56569 lists for Model 51h) and the C-bit sits at or above the
+     * effective width and below bit 52. */
+    svm_test_captures(8);
+    svm_test_encryption(8, 5u, 43u);
+    REQUIRE(svm_gate_passes(8, &capability) == 0);
+    REQUIRE(capability.effective_physical_address_bits == 43 &&
+            capability.c_bit_position == 43);
+    svm_test_captures(8);
+    svm_test_encryption(8, 0u, 48u);
+    REQUIRE(svm_gate_passes(8, &capability) == 0);
+    REQUIRE(capability.effective_physical_address_bits == 48 &&
+            capability.c_bit_position == 48);
+    for (i = 0; i < sizeof(bad_encryption) / sizeof(bad_encryption[0]); ++i) {
+        svm_test_captures(8);
+        svm_test_encryption(8, bad_encryption[i][0], bad_encryption[i][1]);
+        REQUIRE(svm_gate_fails(8, audit,
+                LAPISID_SVM_GATE_MEMORY_ENCRYPTION_INCONSISTENT, 0) == 0);
+    }
+
+    /* SYSCFG values firmware leaves set pass when uniform. Bit 19
+     * (MtrrFixDramModEn) is per thread in PPR 56569 (Model 51h; not
+     * verified for Model 21h) and alone may differ; it hides no other
+     * difference. */
+    svm_test_captures(8);
+    svm_all_syscfg(8, UINT64_C(0x007c0000));
+    REQUIRE(svm_gate_passes(8, &capability) == 0);
+    svm_test_captures(8);
+    svm_captures[0].syscfg = UINT64_C(0x00080000);
+    REQUIRE(svm_gate_passes(8, &capability) == 0);
+    svm_test_captures(8);
+    lp5->syscfg = UINT64_C(0x00080000);
+    REQUIRE(svm_gate_passes(8, &capability) == 0);
+    SVM_LP_CASE(lp5->syscfg = UINT64_C(0x000c0000), unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE(lp5->syscfg = UINT64_C(0x00180000), unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    /* VM_CR must match in full: LOCK on LP 5 only, SVMDIS clear everywhere,
+     * is still a difference. */
+    svm_test_captures(8);
+    svm_all_vm_cr(8, 0);
+    lp5->vm_cr = UINT64_C(0x8);
+    REQUIRE(svm_gate_fails(8, unsupported, LAPISID_SVM_GATE_LP_NOT_UNIFORM, 5) == 0);
+    /* EFER may differ per LP while SVME is clear. */
+    svm_test_captures(8);
+    svm_captures[0].efer = UINT64_C(0x1);
+    svm_captures[4].efer = UINT64_C(0x501);
+    REQUIRE(svm_gate_passes(8, &capability) == 0);
+
+    /* Every LP exactly once. Sixteen copies of LP 0's capture: */
+    svm_test_captures(16);
+    for (i = 1; i < 16u; ++i)
+        svm_captures[i] = svm_captures[0];
+    REQUIRE(svm_gate_fails(16, audit, LAPISID_SVM_GATE_LP_SET_INVALID, 1) == 0);
+    /* Part of one 16-thread package (NC 15): */
+    svm_test_captures(16);
+    REQUIRE(svm_gate_fails(1, audit, LAPISID_SVM_GATE_LP_SET_INVALID,
+            LAPISID_LP_INDEX_UNKNOWN) == 0);
+    REQUIRE(svm_gate_fails(8, audit, LAPISID_SVM_GATE_LP_SET_INVALID,
+            LAPISID_LP_INDEX_UNKNOWN) == 0);
+    REQUIRE(svm_gate_fails(15, audit, LAPISID_SVM_GATE_LP_SET_INVALID,
+            LAPISID_LP_INDEX_UNKNOWN) == 0);
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    /* Two packages of 16 threads: 32 LPs pass, 24 do not, and an LP-local
+     * failure is reported before the count. */
+    svm_test_packages(32, 16, 4);
+    REQUIRE(svm_gate_passes(32, &capability) == 0);
+    REQUIRE(capability.logical_processor_count == 32);
+    REQUIRE(svm_gate_fails(24, audit, LAPISID_SVM_GATE_LP_SET_INVALID,
+            LAPISID_LP_INDEX_UNKNOWN) == 0);
+    svm_captures[5].svm_leaf.edx &= ~UINT32_C(0x1);
+    REQUIRE(svm_gate_fails(24, unsupported,
+            LAPISID_SVM_GATE_NESTED_PAGING_MISSING, 5) == 0);
+    /* The x2APIC ID's low byte is the initial APIC ID, and no ID repeats. */
+    SVM_LP_CASE(lp5->x2apic_id = 6, audit, LAPISID_SVM_GATE_LP_SET_INVALID);
+    SVM_LP_CASE(lp5->leaf1.ebx ^= UINT32_C(1) << 24, audit,
+                LAPISID_SVM_GATE_LP_SET_INVALID);
+    SVM_LP_CASE((lp5->leaf1.ebx = UINT32_C(0x04080800), lp5->x2apic_id = 4),
+                audit, LAPISID_SVM_GATE_LP_SET_INVALID);
+    /* Only the low byte must equal the initial APIC ID. With one LP per
+     * package (NC 0, ApicIdSize 0) every ID is a package of its own, so
+     * the high bits name no other package. */
+    svm_test_packages(8, 1, 0);
+    svm_captures[0].x2apic_id = UINT32_C(0x100);
+    REQUIRE(svm_gate_passes(8, &capability) == 0);
+    svm_captures[0].x2apic_id = 1;
+    REQUIRE(svm_gate_fails(8, audit, LAPISID_SVM_GATE_LP_SET_INVALID, 0) == 0);
+    /* On one LP the local checks come first, then uniformity, then the
+     * identity; across LPs the lowest failing LP is reported. */
+    SVM_LP_CASE((lp5->leaf1.ebx = UINT32_C(0x04080800), lp5->x2apic_id = 4,
+                 lp5->svm_leaf.ebx = UINT32_C(0x4000)), unsupported,
+                LAPISID_SVM_GATE_LP_NOT_UNIFORM);
+    SVM_LP_CASE((lp5->leaf1.ebx = UINT32_C(0x04080800), lp5->x2apic_id = 4,
+                 lp5->efer = UINT64_C(0x1d01)), audit,
+                LAPISID_SVM_GATE_ALREADY_ENABLED);
+    svm_test_captures(8);
+    svm_captures[3].leaf1.ebx = UINT32_C(0x02080800);
+    svm_captures[3].x2apic_id = 2;
+    svm_captures[5].svm_leaf.edx &= ~UINT32_C(0x1);
+    REQUIRE(svm_gate_fails(8, audit, LAPISID_SVM_GATE_LP_SET_INVALID, 3) == 0);
+    /* x2APIC IDs above 255 are compared in full. */
+    svm_test_captures(LAPISID_LP_MAX_COUNT);
+    svm_captures[300].x2apic_id = UINT32_C(44);
+    REQUIRE(svm_gate_fails(LAPISID_LP_MAX_COUNT, audit,
+            LAPISID_SVM_GATE_LP_SET_INVALID, 300) == 0);
+    svm_captures[300].x2apic_id = UINT32_C(0x1002c);
+    /* With ApicIdSize 7 the moved LP leaves its package one short and
+     * starts another. ApicIdSize 0 with NC 127 is refused, though 4096 is a
+     * multiple of 128: LapisID treats every LP as a package of its own,
+     * stricter than E.5.2's legacy NC+1. With one LP per package the moved
+     * ID passes. */
+    REQUIRE(svm_gate_fails(LAPISID_LP_MAX_COUNT, audit,
+            LAPISID_SVM_GATE_LP_SET_INVALID, LAPISID_LP_INDEX_UNKNOWN) == 0);
+    for (i = 0; i < LAPISID_LP_MAX_COUNT; ++i)
+        svm_captures[i].address_leaf.ecx = UINT32_C(0x7f);
+    REQUIRE(svm_gate_fails(LAPISID_LP_MAX_COUNT, audit,
+            LAPISID_SVM_GATE_LP_SET_INVALID, LAPISID_LP_INDEX_UNKNOWN) == 0);
+    svm_test_packages(LAPISID_LP_MAX_COUNT, 1, 0);
+    svm_captures[300].x2apic_id = UINT32_C(0x1002c);
+    REQUIRE(svm_gate_passes(LAPISID_LP_MAX_COUNT, &capability) == 0);
+
+    /* A report inside the caller's capture array is refused even past
+     * LAPISID_LP_MAX_COUNT entries, and nothing is written. Just past the
+     * array the report is the caller's own memory and is written. */
+    memset(&oversized, 0x5a, sizeof(oversized));
+    memcpy(&entry_before, &oversized.captures[LAPISID_LP_MAX_COUNT],
+           sizeof(entry_before));
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, oversized.captures,
+            LAPISID_LP_MAX_COUNT + 1u, &capability,
+            (lapisid_svm_gate_report *)(void *)
+                &oversized.captures[LAPISID_LP_MAX_COUNT]) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(memcmp(&entry_before, &oversized.captures[LAPISID_LP_MAX_COUNT],
+                   sizeof(entry_before)) == 0);
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, oversized.captures,
+            LAPISID_LP_MAX_COUNT + 1u, &capability, &oversized.report) ==
+            LAPISID_STATUS_INVALID_ARGUMENT &&
+            oversized.report.reason == LAPISID_SVM_GATE_INVALID_ARGUMENT &&
+            oversized.report.logical_processor_index == LAPISID_LP_INDEX_UNKNOWN);
+    /* A report that starts below the capture array and reaches into it is
+     * refused; one that ends where the array starts is accepted. */
+    svm_test_captures(16);
+    memcpy(after_report.captures, svm_captures, sizeof(after_report.captures));
+    memset(&after_report.report, 0x5a, sizeof(after_report.report));
+    memcpy(after_before, &after_report, sizeof(after_report));
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, after_report.captures,
+            16, &capability,
+            (lapisid_svm_gate_report *)(void *)
+                ((unsigned char *)after_report.captures - 4)) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(memcmp(after_before, &after_report, sizeof(after_report)) == 0);
+    REQUIRE(lapisid_svm_capability_evaluate(&svm_profile, after_report.captures,
+            16, &capability, &after_report.report) == LAPISID_STATUS_OK &&
+            after_report.report.reason == LAPISID_SVM_GATE_OK);
+    return 0;
+}
+
+/* Sets Fn0000_0001 EBX[23:0] and EDX in the profile and in captures
+ * 0 .. count - 1, keeping each capture's initial APIC ID. */
+static void svm_test_leaf1(uint32_t count, uint32_t ebx, uint32_t edx)
+{
+    uint32_t i;
+    svm_profile.leaf1.ebx = ebx;
+    svm_profile.leaf1.edx = edx;
+    for (i = 0; i < count; ++i) {
+        svm_captures[i].leaf1.ebx =
+            (svm_captures[i].leaf1.ebx & UINT32_C(0xff000000)) | ebx;
+        svm_captures[i].leaf1.edx = edx;
+    }
+}
+
+static void svm_all_address_ecx(uint32_t count, uint32_t ecx)
+{
+    uint32_t i;
+    for (i = 0; i < count; ++i)
+        svm_captures[i].address_leaf.ecx = ecx;
+}
+
+/* Gives capture index the x2APIC ID id, and its low byte as the initial
+ * APIC ID. */
+static void svm_test_move_lp(uint32_t index, uint32_t id)
+{
+    svm_captures[index].x2apic_id = id;
+    svm_captures[index].leaf1.ebx =
+        (svm_captures[index].leaf1.ebx & UINT32_C(0x00ffffff)) |
+        ((id & 0xffu) << 24);
+}
+
+/* Vol. 3 Table E-5 and section E.5.2: the captured LPs are whole packages
+ * of NC+1 threads. Fn0000_0001 HTT and LogicalProcessorCount must agree
+ * with NC, and the x2APIC ID above its low ApicIdSize bits names the
+ * package. With ApicIdSize 0, the legacy method, LapisID treats every LP
+ * as a package of its own, which is stricter than E.5.2 (MNLP = NC+1).
+ * Each failure is LP_SET_INVALID for the set, with no LP index. */
+static int test_svm_capability_gate_topology(void)
+{
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const lapisid_svm_gate_reason set_invalid = LAPISID_SVM_GATE_LP_SET_INVALID;
+    const uint32_t none = LAPISID_LP_INDEX_UNKNOWN;
+    lapisid_svm_capability capability;
+    uint32_t i;
+    svm_test_profile();
+
+    /* One LP per package: HTT clear and NC 0, whatever the reserved
+     * LogicalProcessorCount holds (16, then 0). */
+    svm_test_packages(1, 1, 0);
+    REQUIRE(svm_gate_passes(1, &capability) == 0);
+    REQUIRE(capability.logical_processor_count == 1);
+    svm_test_leaf1(1, UINT32_C(0x00000800), UINT32_C(0x078bfbff));
+    REQUIRE(svm_gate_passes(1, &capability) == 0);
+    svm_test_packages(4, 1, 0);
+    REQUIRE(svm_gate_passes(4, &capability) == 0);
+    /* HTT clear with NC 1, and HTT set with NC 0 and LogicalProcessorCount
+     * 1: neither is a package Table E-5 describes. */
+    svm_test_packages(2, 2, 1);
+    svm_test_leaf1(2, UINT32_C(0x00020800), UINT32_C(0x078bfbff));
+    REQUIRE(svm_gate_fails(2, audit, set_invalid, none) == 0);
+    svm_test_packages(1, 1, 0);
+    svm_test_leaf1(1, UINT32_C(0x00010800), UINT32_C(0x178bfbff));
+    REQUIRE(svm_gate_fails(1, audit, set_invalid, none) == 0);
+    /* With HTT set LogicalProcessorCount is NC+1: an NC that understates the
+     * 16-thread package fails even for a set that would fill the smaller
+     * package (eight LPs with NC 7), and so does one that overstates it. */
+    svm_test_packages(16, 16, 4);
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    svm_all_address_ecx(16, UINT32_C(0x3007));
+    REQUIRE(svm_gate_fails(16, audit, set_invalid, none) == 0);
+    REQUIRE(svm_gate_fails(8, audit, set_invalid, none) == 0);
+    svm_all_address_ecx(16, UINT32_C(0x4000));
+    REQUIRE(svm_gate_fails(16, audit, set_invalid, none) == 0);
+    svm_all_address_ecx(16, UINT32_C(0x401f));
+    REQUIRE(svm_gate_fails(16, audit, set_invalid, none) == 0);
+    /* LogicalProcessorCount has eight bits, so a 256-thread package cannot
+     * state its size and is refused; 144 threads with ApicIdSize 8 pass. */
+    svm_test_packages(256, 256, 8);
+    REQUIRE(svm_gate_fails(256, audit, set_invalid, none) == 0);
+    svm_test_packages(144, 144, 8);
+    REQUIRE(svm_gate_passes(144, &capability) == 0);
+    /* Half of those 144 moved to the next package (IDs 100h..147h): the
+     * count still fits, the packages do not. */
+    for (i = 72; i < 144u; ++i)
+        svm_test_move_lp(i, i + 184u);
+    REQUIRE(svm_gate_fails(144, audit, set_invalid, none) == 0);
+    /* Eight LPs from each of two 16-thread packages (IDs 0..7, 10h..17h);
+     * as two 8-thread packages the same IDs pass. */
+    svm_test_packages(16, 16, 4);
+    for (i = 8; i < 16u; ++i)
+        svm_test_move_lp(i, i + 8u);
+    REQUIRE(svm_gate_fails(16, audit, set_invalid, none) == 0);
+    svm_test_packages(16, 8, 3);
+    for (i = 8; i < 16u; ++i)
+        svm_test_move_lp(i, i + 8u);
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    /* NC 7 with ApicIdSize 4: IDs 0..15 are one package of sixteen. */
+    svm_test_packages(16, 8, 4);
+    REQUIRE(svm_gate_fails(16, audit, set_invalid, none) == 0);
+    /* Two 16-thread packages grouped by ID: 32 LPs pass and 24 do not.
+     * Captured interleaved (capture i is ID (i % 2) * 16 + i / 2) they
+     * still pass: membership goes by ID, not by capture order. */
+    svm_test_packages(32, 16, 4);
+    REQUIRE(svm_gate_passes(32, &capability) == 0);
+    REQUIRE(svm_gate_fails(24, audit, set_invalid, none) == 0);
+    for (i = 0; i < 32u; ++i)
+        svm_test_move_lp(i, (i % 2u) * 16u + i / 2u);
+    REQUIRE(svm_gate_passes(32, &capability) == 0);
+    /* Every package is counted, not only one holding local ID 0: package 1
+     * without ID 10h (31 LPs), and the lab's package without ID 0 (IDs
+     * 1..15). */
+    svm_test_packages(32, 16, 4);
+    for (i = 16; i < 31u; ++i)
+        svm_test_move_lp(i, i + 1u);
+    REQUIRE(svm_gate_fails(31, audit, set_invalid, none) == 0);
+    svm_test_packages(16, 16, 4);
+    for (i = 0; i < 15u; ++i)
+        svm_test_move_lp(i, i + 1u);
+    REQUIRE(svm_gate_fails(15, audit, set_invalid, none) == 0);
+    /* ApicIdSize 5: 20 LPs in package 0 (IDs 0..13h) and 12 in package 1
+     * (IDs 20h..2Bh) are two packages and 32 LPs, but neither holds 16. */
+    svm_test_packages(32, 16, 5);
+    for (i = 20; i < 32u; ++i)
+        svm_test_move_lp(i, i + 12u);
+    REQUIRE(svm_gate_fails(32, audit, set_invalid, none) == 0);
+    /* ApicIdSize 0 selects the legacy method, for which E.5.2 gives NC+1
+     * LPs per package but no package bits. LapisID treats every LP as a
+     * package of its own, so with NC above 0 the set is refused, even as
+     * whole multiples of NC+1 (the lab's IDs 0..15 among them) or part of
+     * one (24 of 32 LPs), and for the 8+8 split (IDs 0..7, 10h..17h) that
+     * ApicIdSize 4 refuses above. */
+    svm_test_packages(16, 16, 0);
+    REQUIRE(svm_gate_fails(16, audit, set_invalid, none) == 0);
+    svm_test_packages(32, 16, 0);
+    REQUIRE(svm_gate_fails(32, audit, set_invalid, none) == 0);
+    REQUIRE(svm_gate_fails(24, audit, set_invalid, none) == 0);
+    svm_test_packages(16, 8, 0);
+    REQUIRE(svm_gate_fails(16, audit, set_invalid, none) == 0);
+    svm_test_packages(16, 16, 0);
+    for (i = 8; i < 16u; ++i)
+        svm_test_move_lp(i, i + 8u);
+    REQUIRE(svm_gate_fails(16, audit, set_invalid, none) == 0);
+    /* An ApicIdSize too small for NC+1: the IDs are distinct, so a package
+     * holds at most 2^ApicIdSize of them. Nine threads need ApicIdSize 4. */
+    svm_test_packages(16, 16, 3);
+    REQUIRE(svm_gate_fails(16, audit, set_invalid, none) == 0);
+    svm_test_packages(9, 9, 3);
+    REQUIRE(svm_gate_fails(9, audit, set_invalid, none) == 0);
+    svm_test_packages(9, 9, 4);
+    REQUIRE(svm_gate_passes(9, &capability) == 0);
+    REQUIRE(capability.logical_processor_count == 9);
+    svm_test_profile();
+    return 0;
+}
+
+/* VMCB control area. Offsets and values are literals from APM Vol. 2
+ * rev. 3.46 Tables B-1, B-2 and 15-9, not the vmcb.h macros, so a wrong
+ * macro fails here. Physical addresses are synthetic. */
+static lapisid_vmcb vmcb_page;
+static uint8_t vmcb_image[LAPISID_VMCB_SIZE];
+
+static void vmcb_store(uint8_t *bytes, uint32_t offset, uint64_t value,
+                       uint32_t size)
+{
+    uint32_t i;
+    for (i = 0; i < size; ++i)
+        bytes[offset + i] = (uint8_t)(value >> (8u * i));
+}
+
+static void vmcb_test_layout(lapisid_vmcb_control_layout *layout)
+{
+    memset(layout, 0, sizeof(*layout));
+    layout->vmcb_pa = UINT64_C(0x0000000000100000);
+    layout->msrpm_pa = UINT64_C(0x00008a5b3c7d2000);
+    layout->iopm_pa = UINT64_C(0x0000123456789000);
+    layout->nested_cr3_pa = UINT64_C(0x00007edcba987000);
+    layout->guest_asid = UINT32_C(0x7ffe);
+}
+
+/* The image lapisid_vmcb_initialize_control must write. */
+static void vmcb_expected_image(const lapisid_vmcb_control_layout *layout,
+                                uint8_t tlb_control)
+{
+    memset(vmcb_image, 0, sizeof(vmcb_image));
+    /* 00Ch: INIT (3), CPUID (18), INVD (22), INVLPGA (26), MSR_PROT (28),
+     * SHUTDOWN (31). */
+    vmcb_store(vmcb_image, 0x00c, UINT64_C(0x94440008), 4);
+    /* 010h: VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT (bits 0..6). */
+    vmcb_store(vmcb_image, 0x010, UINT64_C(0x7f), 4);
+    vmcb_store(vmcb_image, 0x040, layout->iopm_pa, 8);
+    vmcb_store(vmcb_image, 0x048, layout->msrpm_pa, 8);
+    vmcb_store(vmcb_image, 0x058, layout->guest_asid, 4);
+    vmcb_image[0x05c] = tlb_control;
+    vmcb_image[0x090] = 0x01; /* NP_ENABLE */
+    vmcb_store(vmcb_image, 0x0b0, layout->nested_cr3_pa, 8);
+}
+
+/* Requires the given status and no write to the page. */
+static int vmcb_initialize_fails(const lapisid_svm_capability *capability,
+                                 const lapisid_vmcb_control_layout *layout,
+                                 lapisid_status status)
+{
+    uint32_t i;
+    memset(&vmcb_page, 0x5a, sizeof(vmcb_page));
+    REQUIRE(lapisid_vmcb_initialize_control(capability, layout, &vmcb_page) == status);
+    for (i = 0; i < LAPISID_VMCB_SIZE; ++i)
+        REQUIRE(vmcb_page.bytes[i] == 0x5a);
+    return 0;
+}
+
+/* Requires the exact image from a junk-filled page, then a clean check. */
+static int vmcb_initialize_passes(const lapisid_svm_capability *capability,
+                                  const lapisid_vmcb_control_layout *layout,
+                                  uint8_t tlb_control)
+{
+    memset(&vmcb_page, 0xa5, sizeof(vmcb_page));
+    REQUIRE(lapisid_vmcb_initialize_control(capability, layout, &vmcb_page) == LAPISID_STATUS_OK);
+    vmcb_expected_image(layout, tlb_control);
+    REQUIRE(memcmp(vmcb_page.bytes, vmcb_image, sizeof(vmcb_image)) == 0);
+    REQUIRE(lapisid_vmcb_check_control(capability, layout, &vmcb_page) == LAPISID_STATUS_OK);
+    REQUIRE(memcmp(vmcb_page.bytes, vmcb_image, sizeof(vmcb_image)) == 0);
+    return 0;
+}
+
+/* Requires both functions to reject the layout, without a write. */
+static int vmcb_layout_rejected(const lapisid_svm_capability *capability,
+                                const lapisid_vmcb_control_layout *layout)
+{
+    REQUIRE(vmcb_initialize_fails(capability, layout, LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    REQUIRE(lapisid_vmcb_check_control(capability, layout, &vmcb_page) == LAPISID_STATUS_INVALID_ARGUMENT);
+    return 0;
+}
+
+/* Requires both functions to refuse a capability the gate could not have
+ * returned: UNSUPPORTED, before the layout is judged, with no write. */
+static int vmcb_capability_rejected(const lapisid_svm_capability *capability,
+                                    const lapisid_vmcb_control_layout *layout)
+{
+    REQUIRE(vmcb_initialize_fails(capability, layout, LAPISID_STATUS_UNSUPPORTED) == 0);
+    REQUIRE(lapisid_vmcb_check_control(capability, layout, &vmcb_page) == LAPISID_STATUS_UNSUPPORTED);
+    return 0;
+}
+
+/* Two capabilities from the gate, as at boot: the lab model with
+ * FlushByAsid (first flush 03h), and the same without it (01h). */
+static int vmcb_test_capabilities(lapisid_svm_capability *capability,
+                                  lapisid_svm_capability *legacy)
+{
+    uint32_t i;
+    svm_test_profile();
+    svm_test_captures(16);
+    REQUIRE(svm_gate_passes(16, capability) == 0);
+    REQUIRE(capability->npt_change_tlb_control == 0x03);
+    REQUIRE(capability->effective_physical_address_bits == 48);
+    REQUIRE(capability->asid_count == 0x8000);
+    for (i = 0; i < 16; ++i)
+        svm_captures[i].svm_leaf.edx &= ~LAPISID_SVM_EDX_FLUSH_BY_ASID;
+    REQUIRE(svm_gate_passes(16, legacy) == 0);
+    REQUIRE(legacy->npt_change_tlb_control == 0x01);
+    return 0;
+}
+
+static int test_vmcb_control_initialize(void)
+{
+    static union {
+        lapisid_vmcb vmcb;
+        lapisid_vmcb_control_layout layout;
+    } layout_alias;
+    static union {
+        lapisid_vmcb vmcb;
+        lapisid_svm_capability capability;
+    } capability_alias;
+    static const uint64_t sizes[4] = {0x1000, 0x2000, 0x3000, 0x1000};
+    static const uint64_t misalignments[3] = {0x8, 0x800, 0xfff};
+    const uint64_t limit = UINT64_C(1) << 48;
+    const uint64_t sme_limit = UINT64_C(1) << 43;
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_svm_capability sme;
+    lapisid_svm_capability bad;
+    lapisid_vmcb_control_layout layout;
+    lapisid_vmcb_control_layout edge;
+    uint64_t *const fields[4] = {
+        &edge.vmcb_pa, &edge.msrpm_pa, &edge.iopm_pa, &edge.nested_cr3_pa
+    };
+    uint32_t i;
+    uint32_t j;
+
+    REQUIRE(vmcb_test_capabilities(&capability, &legacy) == 0);
+    svm_test_captures(16);
+    for (i = 0; i < 16; ++i)
+        svm_captures[i].syscfg = LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN;
+    REQUIRE(svm_gate_passes(16, &sme) == 0);
+    REQUIRE(sme.effective_physical_address_bits == 43);
+
+    /* Table B-2 state-save offsets, absolute (400h + table offset). */
+    REQUIRE(sizeof(lapisid_vmcb) == 4096 && LAPISID_VMCB_SIZE == 4096);
+    REQUIRE(LAPISID_VMCB_SAVE_ES == 0x400 && LAPISID_VMCB_SAVE_CS == 0x410 &&
+            LAPISID_VMCB_SAVE_SS == 0x420 && LAPISID_VMCB_SAVE_DS == 0x430 &&
+            LAPISID_VMCB_SAVE_FS == 0x440 && LAPISID_VMCB_SAVE_GS == 0x450);
+    REQUIRE(LAPISID_VMCB_SAVE_GDTR == 0x460 && LAPISID_VMCB_SAVE_LDTR == 0x470 &&
+            LAPISID_VMCB_SAVE_IDTR == 0x480 && LAPISID_VMCB_SAVE_TR == 0x490 &&
+            LAPISID_VMCB_SAVE_CPL == 0x4cb && LAPISID_VMCB_SAVE_EFER == 0x4d0);
+    REQUIRE(LAPISID_VMCB_SAVE_CR4 == 0x548 && LAPISID_VMCB_SAVE_CR3 == 0x550 &&
+            LAPISID_VMCB_SAVE_CR0 == 0x558 && LAPISID_VMCB_SAVE_DR7 == 0x560 &&
+            LAPISID_VMCB_SAVE_DR6 == 0x568 && LAPISID_VMCB_SAVE_RFLAGS == 0x570 &&
+            LAPISID_VMCB_SAVE_RIP == 0x578 && LAPISID_VMCB_SAVE_RSP == 0x5d8 &&
+            LAPISID_VMCB_SAVE_RAX == 0x5f8);
+    REQUIRE(LAPISID_VMCB_SAVE_STAR == 0x600 && LAPISID_VMCB_SAVE_LSTAR == 0x608 &&
+            LAPISID_VMCB_SAVE_CSTAR == 0x610 && LAPISID_VMCB_SAVE_SFMASK == 0x618 &&
+            LAPISID_VMCB_SAVE_KERNEL_GS_BASE == 0x620 &&
+            LAPISID_VMCB_SAVE_SYSENTER_CS == 0x628 &&
+            LAPISID_VMCB_SAVE_SYSENTER_ESP == 0x630 &&
+            LAPISID_VMCB_SAVE_SYSENTER_EIP == 0x638);
+    REQUIRE(LAPISID_VMCB_SAVE_CR2 == 0x640 && LAPISID_VMCB_SAVE_G_PAT == 0x668 &&
+            LAPISID_VMCB_SAVE_DBGCTL == 0x670 && LAPISID_VMCB_SAVE_SPEC_CTRL == 0x6e0);
+    /* Table B-1 control-area offsets, intercept bits and field masks. */
+    REQUIRE(_Alignof(lapisid_vmcb) == 4096);
+    REQUIRE(LAPISID_VMCB_CONTROL_SIZE == 0x400 && LAPISID_VMCB_STATE_SAVE == 0x400 &&
+            LAPISID_VMCB_CR_INTERCEPTS == 0x000 && LAPISID_VMCB_DR_INTERCEPTS == 0x004 &&
+            LAPISID_VMCB_EXCEPTION_INTERCEPTS == 0x008 &&
+            LAPISID_VMCB_INTERCEPT_VECTOR3 == 0x00c &&
+            LAPISID_VMCB_INTERCEPT_VECTOR4 == 0x010 &&
+            LAPISID_VMCB_INTERCEPT_VECTOR5 == 0x014 &&
+            LAPISID_VMCB_PAUSE_FILTER_THRESHOLD == 0x03c &&
+            LAPISID_VMCB_PAUSE_FILTER_COUNT == 0x03e);
+    REQUIRE(LAPISID_VMCB_IOPM_BASE_PA == 0x040 && LAPISID_VMCB_MSRPM_BASE_PA == 0x048 &&
+            LAPISID_VMCB_TSC_OFFSET == 0x050 && LAPISID_VMCB_GUEST_ASID == 0x058 &&
+            LAPISID_VMCB_TLB_CONTROL == 0x05c && LAPISID_VMCB_VIRTUAL_INTERRUPT == 0x060 &&
+            LAPISID_VMCB_INTERRUPT_SHADOW == 0x068 && LAPISID_VMCB_EXITCODE == 0x070 &&
+            LAPISID_VMCB_EXITINFO1 == 0x078 && LAPISID_VMCB_EXITINFO2 == 0x080 &&
+            LAPISID_VMCB_EXITINTINFO == 0x088);
+    REQUIRE(LAPISID_VMCB_NESTED_CONTROL == 0x090 && LAPISID_VMCB_EVENTINJ == 0x0a8 &&
+            LAPISID_VMCB_N_CR3 == 0x0b0 && LAPISID_VMCB_VIRTUALIZATION_EXT == 0x0b8 &&
+            LAPISID_VMCB_CLEAN_BITS == 0x0c0 && LAPISID_VMCB_NRIP == 0x0c8 &&
+            LAPISID_VMCB_GUEST_INSTRUCTION == 0x0d0 &&
+            LAPISID_VMCB_HOST_RESERVED == 0x3e0);
+    REQUIRE(LAPISID_VMCB_V3_INIT == UINT32_C(0x00000008) &&
+            LAPISID_VMCB_V3_CPUID == UINT32_C(0x00040000) &&
+            LAPISID_VMCB_V3_INVD == UINT32_C(0x00400000) &&
+            LAPISID_VMCB_V3_INVLPGA == UINT32_C(0x04000000) &&
+            LAPISID_VMCB_V3_IOIO_PROT == UINT32_C(0x08000000) &&
+            LAPISID_VMCB_V3_MSR_PROT == UINT32_C(0x10000000) &&
+            LAPISID_VMCB_V3_SHUTDOWN == UINT32_C(0x80000000) &&
+            LAPISID_VMCB_V4_VMRUN == UINT32_C(0x00000001) &&
+            LAPISID_VMCB_V4_SVM_INSTRUCTIONS == UINT32_C(0x0000007f));
+    REQUIRE(LAPISID_VMCB_INTERRUPT_STATE_MASK == UINT64_C(0x3) &&
+            LAPISID_VMCB_NP_ENABLE == UINT64_C(0x1) &&
+            LAPISID_VMCB_V_TPR_MASK == UINT64_C(0xf) &&
+            LAPISID_SVM_TLB_CONTROL_NONE == 0x00 &&
+            LAPISID_SVM_TLB_CONTROL_FLUSH_GUEST_NON_GLOBAL == 0x07 &&
+            LAPISID_SVM_MSRPM_SIZE == UINT64_C(0x2000) &&
+            LAPISID_SVM_IOPM_SIZE == UINT64_C(0x3000));
+
+    /* Exact image; the first flush is 03h with FlushByAsid and 01h, which
+     * Table 15-9 reserves for legacy hardware, only without it. */
+    vmcb_test_layout(&layout);
+    REQUIRE(vmcb_initialize_passes(&capability, &layout, 0x03) == 0);
+    REQUIRE(vmcb_initialize_passes(&legacy, &layout, 0x01) == 0);
+
+    /* NULL arguments. */
+    REQUIRE(vmcb_initialize_fails((const lapisid_svm_capability *)0, &layout,
+                                  LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    REQUIRE(vmcb_initialize_fails(&capability, (const lapisid_vmcb_control_layout *)0,
+                                  LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    REQUIRE(lapisid_vmcb_initialize_control(&capability, &layout, (lapisid_vmcb *)0) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+
+    /* A capability the gate could not produce is UNSUPPORTED, and is
+     * checked before the layout. */
+    bad = capability; bad.logical_processor_count = 0;
+    REQUIRE(vmcb_initialize_fails(&bad, &layout, LAPISID_STATUS_UNSUPPORTED) == 0);
+    bad = capability; bad.asid_count = 1;
+    REQUIRE(vmcb_initialize_fails(&bad, &layout, LAPISID_STATUS_UNSUPPORTED) == 0);
+    bad = capability; bad.svm_feature_edx &= ~LAPISID_SVM_EDX_NP;
+    REQUIRE(vmcb_initialize_fails(&bad, &layout, LAPISID_STATUS_UNSUPPORTED) == 0);
+    bad = capability; bad.effective_physical_address_bits = 0;
+    REQUIRE(vmcb_initialize_fails(&bad, &layout, LAPISID_STATUS_UNSUPPORTED) == 0);
+    bad = capability; bad.effective_physical_address_bits = 49;
+    REQUIRE(vmcb_initialize_fails(&bad, &layout, LAPISID_STATUS_UNSUPPORTED) == 0);
+    bad = capability; bad.physical_address_bits = 53;
+    REQUIRE(vmcb_initialize_fails(&bad, &layout, LAPISID_STATUS_UNSUPPORTED) == 0);
+    bad = capability; bad.npt_change_tlb_control = 0x01;
+    REQUIRE(vmcb_initialize_fails(&bad, &layout, LAPISID_STATUS_UNSUPPORTED) == 0);
+    bad = capability; bad.npt_change_tlb_control = 0x07;
+    REQUIRE(vmcb_initialize_fails(&bad, &layout, LAPISID_STATUS_UNSUPPORTED) == 0);
+    bad = capability; bad.npt_change_tlb_control = 0x00;
+    REQUIRE(vmcb_initialize_fails(&bad, &layout, LAPISID_STATUS_UNSUPPORTED) == 0);
+    bad = legacy; bad.npt_change_tlb_control = 0x03;
+    REQUIRE(vmcb_initialize_fails(&bad, &layout, LAPISID_STATUS_UNSUPPORTED) == 0);
+    edge = layout; edge.guest_asid = 0;
+    bad = capability; bad.asid_count = 1;
+    REQUIRE(vmcb_initialize_fails(&bad, &edge, LAPISID_STATUS_UNSUPPORTED) == 0);
+    /* NASID 2 leaves exactly guest ASID 1 (ASID 0 is the host). */
+    bad = capability; bad.asid_count = 2;
+    edge = layout; edge.guest_asid = 1;
+    REQUIRE(vmcb_initialize_passes(&bad, &edge, 0x03) == 0);
+    edge.guest_asid = 2;
+    REQUIRE(vmcb_layout_rejected(&bad, &edge) == 0);
+    edge = layout; edge.guest_asid = 0;
+    REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+    edge.guest_asid = 0x8000;
+    REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+    edge.guest_asid = UINT32_C(0xffffffff);
+    REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+    edge.guest_asid = 0x7fff;
+    REQUIRE(vmcb_initialize_passes(&capability, &edge, 0x03) == 0);
+    /* 058h holds a 32-bit ASID: with NASID above 64K, the upper bytes are
+     * written as well. */
+    bad = capability; bad.asid_count = UINT32_C(0x01000000);
+    edge = layout; edge.guest_asid = UINT32_C(0x00abcdef);
+    REQUIRE(vmcb_initialize_passes(&bad, &edge, 0x03) == 0);
+
+    /* Each range: nonzero, 4-KByte aligned, and its last byte below 2^48. */
+    for (i = 0; i < 4; ++i) {
+        edge = layout; *fields[i] = 0;
+        REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+        for (j = 0; j < 3; ++j) {
+            edge = layout; *fields[i] += misalignments[j];
+            REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+        }
+        edge = layout; *fields[i] = limit - sizes[i];
+        REQUIRE(vmcb_initialize_passes(&capability, &edge, 0x03) == 0);
+        edge = layout; *fields[i] = limit - sizes[i] + 0x1000;
+        REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+        edge = layout; *fields[i] = UINT64_C(0xfffffffffffff000);
+        REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+    }
+
+    /* With SME the usable width is 48 - 5 = 43 bits (section 7.10.1). */
+    edge.vmcb_pa = 0x100000;
+    edge.msrpm_pa = 0x200000;
+    edge.iopm_pa = 0x300000;
+    edge.nested_cr3_pa = sme_limit - 0x1000;
+    edge.guest_asid = 1;
+    REQUIRE(vmcb_initialize_passes(&sme, &edge, 0x03) == 0);
+    edge.nested_cr3_pa = sme_limit;
+    REQUIRE(vmcb_layout_rejected(&sme, &edge) == 0);
+    REQUIRE(vmcb_initialize_passes(&capability, &edge, 0x03) == 0);
+    REQUIRE(vmcb_layout_rejected(&sme, &layout) == 0);
+
+    /* Only a capability the gate could return is used: each invariant on
+     * its own, against a layout below 2^43 that every passing capability
+     * here accepts. */
+    edge.nested_cr3_pa = sme_limit - 0x1000;
+    bad = capability; bad.logical_processor_count = LAPISID_LP_MAX_COUNT + 1u;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    bad.logical_processor_count = LAPISID_LP_MAX_COUNT;
+    REQUIRE(vmcb_initialize_passes(&bad, &edge, 0x03) == 0);
+    bad = capability; bad.svm_revision = 0x100;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    bad.svm_revision = 0xff;
+    REQUIRE(vmcb_initialize_passes(&bad, &edge, 0x03) == 0);
+    bad = capability; bad.svm_feature_edx &= ~LAPISID_SVM_EDX_NRIPS;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    bad = capability; bad.guest_physical_address_bits = 0;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    bad.guest_physical_address_bits = 53;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    bad.guest_physical_address_bits = 52;
+    REQUIRE(vmcb_initialize_passes(&bad, &edge, 0x03) == 0);
+    bad = capability;
+    bad.physical_address_bits = 53; bad.effective_physical_address_bits = 53;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    bad.physical_address_bits = 52; bad.effective_physical_address_bits = 52;
+    REQUIRE(vmcb_initialize_passes(&bad, &edge, 0x03) == 0);
+    bad.physical_address_bits = 0; bad.effective_physical_address_bits = 0;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    /* Without memory encryption the width is whole and there is no C-bit. */
+    bad = capability; bad.effective_physical_address_bits = 47;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    bad = capability; bad.c_bit_position = 51;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    /* With it: the flag is 1, at most five bits are taken, and the C-bit
+     * lies at or above the effective width and below bit 52. */
+    bad = sme; bad.memory_encryption_enabled = 2;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    bad = sme; bad.effective_physical_address_bits = 42;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    bad = sme; bad.c_bit_position = 42;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    bad.c_bit_position = 43;
+    REQUIRE(vmcb_initialize_passes(&bad, &edge, 0x03) == 0);
+    bad.c_bit_position = 52;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    bad.c_bit_position = 0;
+    REQUIRE(vmcb_capability_rejected(&bad, &edge) == 0);
+    bad = sme; bad.effective_physical_address_bits = 48; bad.c_bit_position = 48;
+    REQUIRE(vmcb_initialize_passes(&bad, &edge, 0x03) == 0);
+
+    /* Ranges must be disjoint; adjacent ranges are fine. */
+    edge = layout; edge.msrpm_pa = layout.vmcb_pa - 0x1000;
+    REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+    edge.msrpm_pa = layout.vmcb_pa - 0x2000;
+    REQUIRE(vmcb_initialize_passes(&capability, &edge, 0x03) == 0);
+    edge = layout; edge.iopm_pa = layout.vmcb_pa - 0x2000;
+    REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+    edge.iopm_pa = layout.vmcb_pa - 0x3000;
+    REQUIRE(vmcb_initialize_passes(&capability, &edge, 0x03) == 0);
+    edge = layout; edge.nested_cr3_pa = layout.vmcb_pa;
+    REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+    edge.nested_cr3_pa = layout.vmcb_pa + 0x1000;
+    REQUIRE(vmcb_initialize_passes(&capability, &edge, 0x03) == 0);
+    edge = layout; edge.iopm_pa = layout.msrpm_pa + 0x1000;
+    REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+    edge.iopm_pa = layout.msrpm_pa + 0x2000;
+    REQUIRE(vmcb_initialize_passes(&capability, &edge, 0x03) == 0);
+    edge = layout; edge.msrpm_pa = layout.iopm_pa + 0x2000;
+    REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+    edge.msrpm_pa = layout.iopm_pa + 0x3000;
+    REQUIRE(vmcb_initialize_passes(&capability, &edge, 0x03) == 0);
+    edge = layout; edge.nested_cr3_pa = layout.iopm_pa + 0x2000;
+    REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+    edge.nested_cr3_pa = layout.iopm_pa + 0x3000;
+    REQUIRE(vmcb_initialize_passes(&capability, &edge, 0x03) == 0);
+    edge = layout; edge.nested_cr3_pa = layout.msrpm_pa + 0x1000;
+    REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+    edge.nested_cr3_pa = layout.msrpm_pa + 0x2000;
+    REQUIRE(vmcb_initialize_passes(&capability, &edge, 0x03) == 0);
+    edge = layout; edge.vmcb_pa = layout.nested_cr3_pa;
+    REQUIRE(vmcb_layout_rejected(&capability, &edge) == 0);
+
+    /* Inputs may lie inside the page being written: both are read first. */
+    memset(&layout_alias, 0xa5, sizeof(layout_alias));
+    layout_alias.layout = layout;
+    REQUIRE(lapisid_vmcb_initialize_control(&capability, &layout_alias.layout,
+            &layout_alias.vmcb) == LAPISID_STATUS_OK);
+    vmcb_expected_image(&layout, 0x03);
+    REQUIRE(memcmp(layout_alias.vmcb.bytes, vmcb_image, sizeof(vmcb_image)) == 0);
+    memset(&capability_alias, 0xa5, sizeof(capability_alias));
+    capability_alias.capability = capability;
+    REQUIRE(lapisid_vmcb_initialize_control(&capability_alias.capability, &layout,
+            &capability_alias.vmcb) == LAPISID_STATUS_OK);
+    REQUIRE(memcmp(capability_alias.vmcb.bytes, vmcb_image, sizeof(vmcb_image)) == 0);
+    return 0;
+}
+
+/* What may change after initialization: the processor writes 070h..08Fh,
+ * 0C8h..0DFh and the guest interrupt state in bits 1:0 of 068h (bits 63:2
+ * are SBZ), 3E0h..3FFh belongs to the host, V_TPR is bits 3:0 of 060h, and
+ * TLB_CONTROL may hold any defined encoding the capability supports. The
+ * state-save area is not examined. */
+static int vmcb_bit_may_change(uint32_t offset, uint32_t bit,
+                               uint8_t tlb_control, int flush_by_asid)
+{
+    uint8_t changed;
+    if (offset >= 0x400 || (offset >= 0x070 && offset < 0x090) ||
+        (offset >= 0x0c8 && offset < 0x0e0) || offset >= 0x3e0)
+        return 1;
+    if (offset == 0x060)
+        return bit < 4;
+    if (offset == 0x068)
+        return bit < 2;
+    if (offset != 0x05c)
+        return 0;
+    changed = (uint8_t)(tlb_control ^ (1u << bit));
+    return changed == 0x00 || changed == 0x01 ||
+        ((changed == 0x03 || changed == 0x07) && flush_by_asid);
+}
+
+/* Flips every bit of the page in turn and requires the check to reject
+ * each flip outside the fields above, and accept the others. */
+static int vmcb_flip_sweep(const lapisid_svm_capability *capability,
+                           const lapisid_vmcb_control_layout *layout,
+                           int flush_by_asid)
+{
+    const uint8_t tlb_control = vmcb_page.bytes[0x05c];
+    uint32_t offset;
+    uint32_t bit;
+    for (offset = 0; offset < LAPISID_VMCB_SIZE; ++offset) {
+        for (bit = 0; bit < 8; ++bit) {
+            const lapisid_status expected =
+                vmcb_bit_may_change(offset, bit, tlb_control, flush_by_asid) ?
+                LAPISID_STATUS_OK : LAPISID_STATUS_AUDIT_REQUIRED;
+            vmcb_page.bytes[offset] = (uint8_t)(vmcb_page.bytes[offset] ^ (1u << bit));
+            REQUIRE(lapisid_vmcb_check_control(capability, layout, &vmcb_page) == expected);
+            vmcb_page.bytes[offset] = (uint8_t)(vmcb_page.bytes[offset] ^ (1u << bit));
+        }
+    }
+    REQUIRE(memcmp(vmcb_page.bytes, vmcb_image, sizeof(vmcb_image)) == 0);
+    return 0;
+}
+
+static int test_vmcb_control_check(void)
+{
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_svm_capability bad;
+    lapisid_vmcb_control_layout layout;
+    lapisid_vmcb_control_layout other;
+
+    REQUIRE(vmcb_test_capabilities(&capability, &legacy) == 0);
+    vmcb_test_layout(&layout);
+
+    /* Every single-bit change, with and without FlushByAsid. */
+    REQUIRE(vmcb_initialize_passes(&capability, &layout, 0x03) == 0);
+    REQUIRE(vmcb_flip_sweep(&capability, &layout, 1) == 0);
+    REQUIRE(vmcb_initialize_passes(&legacy, &layout, 0x01) == 0);
+    REQUIRE(vmcb_flip_sweep(&legacy, &layout, 0) == 0);
+
+    /* After a #VMEXIT: an interrupt shadow and the guest interrupt mask in
+     * 068h, exit fields, nRIP, fetched bytes, host bytes and the state-save
+     * area all written, V_TPR 0Fh, TLB_CONTROL reset to 00h. */
+    REQUIRE(vmcb_initialize_passes(&capability, &layout, 0x03) == 0);
+    vmcb_page.bytes[0x068] = 0x03;
+    memset(vmcb_page.bytes + 0x070, 0xff, 0x090 - 0x070);
+    memset(vmcb_page.bytes + 0x0c8, 0xff, 0x0e0 - 0x0c8);
+    memset(vmcb_page.bytes + 0x3e0, 0xff, 0x400 - 0x3e0);
+    memset(vmcb_page.bytes + 0x400, 0xff, LAPISID_VMCB_SIZE - 0x400);
+    vmcb_page.bytes[0x060] = 0x0f;
+    vmcb_page.bytes[0x05c] = 0x00;
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_vmcb_check_control(&legacy, &layout, &vmcb_page) == LAPISID_STATUS_OK);
+    vmcb_page.bytes[0x05c] = 0x07; /* this guest, non-global entries */
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_vmcb_check_control(&legacy, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    vmcb_page.bytes[0x05c] = 0x02; /* reserved encoding */
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    vmcb_page.bytes[0x05c] = 0x00;
+    vmcb_page.bytes[0x060] = 0x10; /* V_TPR bits 7:4 are SBZ */
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    vmcb_page.bytes[0x060] = 0x0f;
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_OK);
+    /* 068h bits 63:2 are SBZ (Table B-1). */
+    vmcb_store(vmcb_page.bytes, 0x068, UINT64_C(0xfffffffffffffffc), 8);
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    vmcb_store(vmcb_page.bytes, 0x068, UINT64_C(0x8000000000000003), 8);
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    vmcb_store(vmcb_page.bytes, 0x068, UINT64_C(0x3), 8);
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_OK);
+
+    /* A pointer moved to another valid page, which a range check alone
+     * would accept. */
+    REQUIRE(vmcb_initialize_passes(&capability, &layout, 0x03) == 0);
+    vmcb_store(vmcb_page.bytes, 0x0b0, layout.nested_cr3_pa + 0x1000, 8);
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    vmcb_store(vmcb_page.bytes, 0x0b0, layout.nested_cr3_pa, 8);
+    vmcb_store(vmcb_page.bytes, 0x048, layout.iopm_pa, 8);
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    vmcb_store(vmcb_page.bytes, 0x048, layout.msrpm_pa, 8);
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_OK);
+
+    /* The same page against another valid layout. The VMCB does not hold
+     * its own address, so vmcb_pa is only placed, not compared. */
+    other = layout; other.guest_asid = layout.guest_asid - 1;
+    REQUIRE(lapisid_vmcb_check_control(&capability, &other, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    other = layout; other.nested_cr3_pa += 0x1000;
+    REQUIRE(lapisid_vmcb_check_control(&capability, &other, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    other = layout; other.iopm_pa += 0x3000;
+    REQUIRE(lapisid_vmcb_check_control(&capability, &other, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    other = layout; other.msrpm_pa += 0x2000;
+    REQUIRE(lapisid_vmcb_check_control(&capability, &other, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    other = layout; other.vmcb_pa += 0x1000;
+    REQUIRE(lapisid_vmcb_check_control(&capability, &other, &vmcb_page) == LAPISID_STATUS_OK);
+
+    /* A pending #GP(0) (vector 13, type 3, EV, V) is refused until an
+     * injection encoder exists. */
+    vmcb_store(vmcb_page.bytes, 0x0a8, UINT64_C(0x80000b0d), 8);
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    vmcb_store(vmcb_page.bytes, 0x0a8, 0, 8);
+    /* Dropping the VMRUN or INIT intercept. */
+    vmcb_page.bytes[0x010] = 0x7e;
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    vmcb_page.bytes[0x010] = 0x7f;
+    vmcb_page.bytes[0x00c] = 0x00;
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    vmcb_page.bytes[0x00c] = 0x08;
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_OK);
+
+    /* Arguments, capability and layout are judged before the page. */
+    REQUIRE(lapisid_vmcb_check_control((const lapisid_svm_capability *)0, &layout,
+            &vmcb_page) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_vmcb_check_control(&capability, (const lapisid_vmcb_control_layout *)0,
+            &vmcb_page) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout,
+            (const lapisid_vmcb *)0) == LAPISID_STATUS_INVALID_ARGUMENT);
+    bad = capability; bad.svm_feature_edx &= ~LAPISID_SVM_EDX_NP;
+    REQUIRE(lapisid_vmcb_check_control(&bad, &layout, &vmcb_page) == LAPISID_STATUS_UNSUPPORTED);
+    bad = capability; bad.npt_change_tlb_control = 0x01;
+    REQUIRE(lapisid_vmcb_check_control(&bad, &layout, &vmcb_page) == LAPISID_STATUS_UNSUPPORTED);
+    other = layout; other.guest_asid = 0;
+    REQUIRE(lapisid_vmcb_check_control(&capability, &other, &vmcb_page) == LAPISID_STATUS_INVALID_ARGUMENT);
+    bad = capability; bad.asid_count = 1;
+    REQUIRE(lapisid_vmcb_check_control(&bad, &other, &vmcb_page) == LAPISID_STATUS_UNSUPPORTED);
+    vmcb_expected_image(&layout, 0x03);
+    REQUIRE(memcmp(vmcb_page.bytes, vmcb_image, sizeof(vmcb_image)) == 0);
+    return 0;
+}
+
+/* SVM MSR and I/O permission maps. Offsets, bits and MSR numbers are
+ * literals from APM Vol. 2 rev. 3.46 Table 15-8 and section 15.10.1, not
+ * the header macros. Each map sits between guard bytes: 4096 in front,
+ * which keeps the map's 4096 alignment, and 64 behind. The 5Ah guards of
+ * the first map of each kind show a write outside the map, and a read
+ * outside it that changes check's answer. The FFh guards of the second
+ * show an initialize that reads outside its map and skips work on FFh;
+ * other reads outside the map by initialize do not show. */
+static struct {
+    uint8_t front[4096];
+    lapisid_svm_msrpm map;
+    uint8_t guard[64];
+} msrpm_box, msrpm_other;
+static struct {
+    uint8_t front[4096];
+    lapisid_svm_iopm map;
+    uint8_t guard[64];
+} iopm_box, iopm_other;
+static uint8_t map_snapshot[0x3000];
+static uint8_t msrpm_seen[0x2000];
+
+static int test_svm_permission_map_layout(void)
+{
+    REQUIRE(sizeof(lapisid_svm_msrpm) == 0x2000);
+    REQUIRE(sizeof(lapisid_svm_iopm) == 0x3000);
+    REQUIRE(_Alignof(lapisid_svm_msrpm) == 4096);
+    REQUIRE(_Alignof(lapisid_svm_iopm) == 4096);
+    return 0;
+}
+
+static int map_bytes_are(const uint8_t *bytes, size_t first, size_t end,
+                         uint8_t value)
+{
+    size_t i;
+    for (i = first; i < end; ++i) {
+        if (bytes[i] != value)
+            return 0;
+    }
+    return 1;
+}
+
+/* Builds the MSRPM over junk: the junk is refused first, then the image
+ * is all FFh, both guards are untouched, the check passes and writes
+ * nothing. */
+static int msrpm_builds(uint8_t junk)
+{
+    memset(&msrpm_box, junk, sizeof(msrpm_box));
+    memset(msrpm_box.front, 0x5a, sizeof(msrpm_box.front));
+    memset(msrpm_box.guard, 0x5a, sizeof(msrpm_box.guard));
+    if (junk != 0xff)
+        REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+                LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_msrpm_initialize(&msrpm_box.map) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff));
+    REQUIRE(map_bytes_are(msrpm_box.front, 0, 4096, 0x5a));
+    REQUIRE(map_bytes_are(msrpm_box.guard, 0, 64, 0x5a));
+    memcpy(map_snapshot, msrpm_box.map.bytes, 0x2000);
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(memcmp(map_snapshot, msrpm_box.map.bytes, 0x2000) == 0);
+    REQUIRE(map_bytes_are(msrpm_box.front, 0, 4096, 0x5a));
+    REQUIRE(map_bytes_are(msrpm_box.guard, 0, 64, 0x5a));
+    return 0;
+}
+
+/* One bit of a built MSRPM: set; clearing it alone is AUDIT_REQUIRED and
+ * the check writes nothing; restoring it is OK. */
+static int msrpm_bit_required(uint32_t byte, uint32_t bit)
+{
+    REQUIRE(byte < 0x2000 && bit < 8);
+    REQUIRE(((msrpm_box.map.bytes[byte] >> bit) & 1u) == 1u);
+    msrpm_box.map.bytes[byte] =
+        (uint8_t)(msrpm_box.map.bytes[byte] & ~(1u << bit));
+    memcpy(map_snapshot, msrpm_box.map.bytes, 0x2000);
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(memcmp(map_snapshot, msrpm_box.map.bytes, 0x2000) == 0);
+    msrpm_box.map.bytes[byte] =
+        (uint8_t)(msrpm_box.map.bytes[byte] | (1u << bit));
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+static int test_svm_msrpm_image(void)
+{
+    static const uint32_t edges[8] = {
+        0x0000, 0x07ff, 0x0800, 0x0fff, 0x1000, 0x17ff, 0x1800, 0x1fff
+    };
+    static const uint8_t damage[3] = {0x00, 0x7f, 0xfe};
+    uint32_t i;
+    uint32_t j;
+    uint32_t bad;
+
+    /* In main's order these are the process's first MSRPM checks, before
+     * any initialize: all FFh passes and all 00h is refused, so a check
+     * that refuses until something was built, refuses its first call, or
+     * compares with an image that initialize leaves behind shows. */
+    memset(&msrpm_other, 0, sizeof(msrpm_other));
+    memset(msrpm_other.map.bytes, 0xff, sizeof(msrpm_other.map.bytes));
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_other.map) == LAPISID_STATUS_OK);
+    memset(&msrpm_other, 0, sizeof(msrpm_other));
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_other.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(msrpm_builds(0x00) == 0);
+    REQUIRE(msrpm_builds(0x5a) == 0);
+    REQUIRE(msrpm_builds(0xff) == 0); /* again, over a built map */
+    REQUIRE(lapisid_svm_msrpm_initialize((lapisid_svm_msrpm *)0) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_svm_msrpm_check((const lapisid_svm_msrpm *)0) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+
+    /* Whole bytes at the range edges and at the reserved vector's ends;
+     * initialize repairs each, so one that skips work when the last byte
+     * is FFh shows. */
+    for (i = 0; i < 8; ++i) {
+        for (j = 0; j < 3; ++j) {
+            msrpm_box.map.bytes[edges[i]] = damage[j];
+            REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+                    LAPISID_STATUS_AUDIT_REQUIRED);
+            REQUIRE(lapisid_svm_msrpm_initialize(&msrpm_box.map) ==
+                    LAPISID_STATUS_OK);
+            REQUIRE(map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff));
+            REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+                    LAPISID_STATUS_OK);
+        }
+    }
+    /* The reserved fourth vector alone, which no MSR uses. */
+    memset(msrpm_box.map.bytes + 0x1800, 0, 0x800);
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_msrpm_initialize(&msrpm_box.map) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff));
+    /* Damage that keeps the 8- and 16-bit sums of the bytes: 257 bytes
+     * from 0800h zeroed (EFER and TSC Ratio among them) and one more bit
+     * cleared take exactly 10000h off the sum. */
+    memset(msrpm_box.map.bytes + 0x0800, 0, 257);
+    msrpm_box.map.bytes[0x1800] = 0xfe;
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_msrpm_initialize(&msrpm_box.map) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff));
+    /* Damage that also keeps every XOR of the bytes or of 16-, 32- and
+     * 64-bit words: 256 bytes from 0800h zeroed (EFER among them) and bit
+     * 7 cleared in two bytes 8 apart, so the sums lose exactly 10000h and
+     * the XORs cancel. */
+    memset(msrpm_box.map.bytes + 0x0800, 0, 256);
+    msrpm_box.map.bytes[0x1000] = 0x7f;
+    msrpm_box.map.bytes[0x1008] = 0x7f;
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_msrpm_initialize(&msrpm_box.map) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff));
+
+    /* Every single bit. */
+    for (i = 0; i < 0x2000u * 8u; ++i) {
+        msrpm_box.map.bytes[i >> 3] =
+            (uint8_t)(msrpm_box.map.bytes[i >> 3] ^ (1u << (i & 7u)));
+        REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+                LAPISID_STATUS_AUDIT_REQUIRED);
+        msrpm_box.map.bytes[i >> 3] =
+            (uint8_t)(msrpm_box.map.bytes[i >> 3] ^ (1u << (i & 7u)));
+    }
+    REQUIRE(map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff));
+
+    /* One damaged byte at every position, right after a check passed on
+     * the same map: initialize repairs each, so one that samples bytes or
+     * trusts an earlier check shows. Counted, then required once. */
+    bad = 0;
+    for (i = 0; i < 0x2000u; ++i) {
+        if (lapisid_svm_msrpm_check(&msrpm_box.map) != LAPISID_STATUS_OK)
+            ++bad;
+        msrpm_box.map.bytes[i] = damage[i % 3u];
+        if (lapisid_svm_msrpm_initialize(&msrpm_box.map) !=
+                LAPISID_STATUS_OK ||
+            !map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff))
+            ++bad;
+    }
+    REQUIRE(bad == 0);
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(msrpm_box.front, 0, 4096, 0x5a));
+    REQUIRE(map_bytes_are(msrpm_box.guard, 0, 64, 0x5a));
+    return 0;
+}
+
+/* Table 15-8 from its literals, for these tests only: the byte and read
+ * bit of a covered MSR; 0 for an MSR outside the map. */
+static int msrpm_position(uint32_t msr, uint32_t *byte, uint32_t *read_bit)
+{
+    static const uint32_t base[3] = {0x00000000u, 0xc0000000u, 0xc0010000u};
+    static const uint32_t offset[3] = {0x0000u, 0x0800u, 0x1000u};
+    uint32_t r;
+    for (r = 0; r < 3; ++r) {
+        if (msr >= base[r] && msr - base[r] <= 0x1fffu) {
+            *byte = offset[r] + ((msr - base[r]) >> 2);
+            *read_bit = 2u * ((msr - base[r]) & 3u);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    uint32_t msr;
+    uint32_t write; /* 0 read, 1 write */
+    uint32_t byte;
+    uint32_t bit;
+} msrpm_floor_entry;
+
+static int test_svm_msrpm_floor(void)
+{
+    /* The accesses no later map may pass through (permission_maps.h,
+     * docs/18), then the range edges. Each entry: MSR, access, byte, bit. */
+    static const msrpm_floor_entry floor[] = {
+        /* writes */
+        {0x00000010u, 1, 0x0004, 1}, /* TSC */
+        {0x0000001bu, 1, 0x0006, 7}, /* APIC_BASE */
+        {0x000001d9u, 1, 0x0076, 3}, /* DebugCtl, LBR virtualization off */
+        {0x00000200u, 1, 0x0080, 1}, {0x00000201u, 1, 0x0080, 3},
+        {0x00000202u, 1, 0x0080, 5}, {0x00000203u, 1, 0x0080, 7},
+        {0x00000204u, 1, 0x0081, 1}, {0x00000205u, 1, 0x0081, 3},
+        {0x00000206u, 1, 0x0081, 5}, {0x00000207u, 1, 0x0081, 7},
+        {0x00000208u, 1, 0x0082, 1}, {0x00000209u, 1, 0x0082, 3},
+        {0x0000020au, 1, 0x0082, 5}, {0x0000020bu, 1, 0x0082, 7},
+        {0x0000020cu, 1, 0x0083, 1}, {0x0000020du, 1, 0x0083, 3},
+        {0x0000020eu, 1, 0x0083, 5}, {0x0000020fu, 1, 0x0083, 7},
+        {0x00000250u, 1, 0x0094, 1}, /* MTRRfix64K_00000 */
+        {0x00000258u, 1, 0x0096, 1}, {0x00000259u, 1, 0x0096, 3},
+        {0x00000268u, 1, 0x009a, 1}, {0x00000269u, 1, 0x009a, 3},
+        {0x0000026au, 1, 0x009a, 5}, {0x0000026bu, 1, 0x009a, 7},
+        {0x0000026cu, 1, 0x009b, 1}, {0x0000026du, 1, 0x009b, 3},
+        {0x0000026eu, 1, 0x009b, 5}, {0x0000026fu, 1, 0x009b, 7},
+        {0x000002ffu, 1, 0x00bf, 7}, /* MTRRdefType */
+        {0x00000830u, 1, 0x020c, 1}, /* x2APIC ICR */
+        {0xc0000080u, 1, 0x0820, 1}, /* EFER */
+        {0xc0000104u, 1, 0x0841, 1}, /* TSC Ratio */
+        {0xc0010010u, 1, 0x1004, 1}, /* SYSCFG */
+        {0xc0010015u, 1, 0x1005, 3}, /* HWCR */
+        {0xc0010016u, 1, 0x1005, 5}, {0xc0010017u, 1, 0x1005, 7}, /* IORR0 */
+        {0xc0010018u, 1, 0x1006, 1}, {0xc0010019u, 1, 0x1006, 3}, /* IORR1 */
+        {0xc001001au, 1, 0x1006, 5}, /* TOP_MEM */
+        {0xc001001du, 1, 0x1007, 3}, /* TOP_MEM2 */
+        {0xc0010020u, 1, 0x1008, 1}, /* microcode patch loader */
+        {0xc0010058u, 1, 0x1016, 1}, /* MMIO configuration base (PPR) */
+        {0xc0010111u, 1, 0x1044, 3}, /* SMBASE */
+        {0xc0010112u, 1, 0x1044, 5}, /* SMM_ADDR */
+        {0xc0010113u, 1, 0x1044, 7}, /* SMM_MASK */
+        {0xc0010114u, 1, 0x1045, 1}, /* VM_CR */
+        {0xc0010115u, 1, 0x1045, 3}, /* IGNNE */
+        {0xc0010116u, 1, 0x1045, 5}, /* SMM_CTL */
+        {0xc0010117u, 1, 0x1045, 7}, /* VM_HSAVE_PA */
+        {0xc0010118u, 1, 0x1046, 1}, /* SVM_KEY */
+        {0xc0010119u, 1, 0x1046, 3}, /* SMM_KEY */
+        {0xc001011bu, 1, 0x1046, 7}, /* Doorbell */
+        /* reads */
+        {0xc0000080u, 0, 0x0820, 0}, /* EFER: SVME is 1 in every guest */
+        {0xc0010114u, 0, 0x1045, 0}, /* VM_CR */
+        {0xc0010117u, 0, 0x1045, 6}, /* VM_HSAVE_PA */
+        {0xc0000104u, 0, 0x0841, 0}, /* TSC Ratio */
+        {0x00000830u, 0, 0x020c, 0}, /* x2APIC ICR */
+        /* msr_policy AUDIT_REQUIRED, both accesses */
+        {0x0000001bu, 0, 0x0006, 6},
+        {0x0000038du, 0, 0x00e3, 2}, {0x0000038du, 1, 0x00e3, 3},
+        {0x0000038fu, 0, 0x00e3, 6}, {0x0000038fu, 1, 0x00e3, 7},
+        /* range edges */
+        {0x00000000u, 0, 0x0000, 0}, {0x00001fffu, 1, 0x07ff, 7},
+        {0xc0000000u, 0, 0x0800, 0}, {0xc0001fffu, 1, 0x0fff, 7},
+        {0xc0010000u, 0, 0x1000, 0}, {0xc0011fffu, 1, 0x17ff, 7}
+    };
+    static const uint32_t outside[] = {
+        0x00002000u, 0x3fffffffu, 0x40000000u, 0x400000ffu, 0x80000000u,
+        0xbfffffffu, 0xc0002000u, 0xc000ffffu, 0xc0012000u, 0xffffffffu
+    };
+    static const uint32_t base[3] = {0x00000000u, 0xc0000000u, 0xc0010000u};
+    uint32_t i;
+    uint32_t r;
+    uint32_t byte;
+    uint32_t bit;
+
+    REQUIRE(msrpm_builds(0x5a) == 0);
+    for (i = 0; i < sizeof(floor) / sizeof(floor[0]); ++i) {
+        REQUIRE(msrpm_position(floor[i].msr, &byte, &bit) == 1);
+        REQUIRE(byte == floor[i].byte && bit + floor[i].write == floor[i].bit);
+        REQUIRE(msrpm_bit_required(floor[i].byte, floor[i].bit) == 0);
+    }
+    /* Clears inside a shared byte fail too: other MSRs only (0820h = 03h),
+     * one floor MSR only (0820h = FCh), the reads of floor MSRs that are
+     * not in the floor (1045h = EBh), and a byte without floor bits
+     * (0840h). */
+    msrpm_box.map.bytes[0x0820] = 0x03; /* STAR, LSTAR, CSTAR; EFER kept */
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    msrpm_box.map.bytes[0x0820] = 0xfc; /* EFER only */
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    msrpm_box.map.bytes[0x0820] = 0xff;
+    msrpm_box.map.bytes[0x1045] = 0xeb; /* IGNNE and SMM_CTL reads */
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    msrpm_box.map.bytes[0x1045] = 0xff;
+    msrpm_box.map.bytes[0x0840] = 0x00; /* FS/GS/KernelGS base, TSC_AUX */
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    msrpm_box.map.bytes[0x0840] = 0xff;
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) == LAPISID_STATUS_OK);
+
+    /* The three ranges tile bits 0..BFFFh once each; the reserved vector
+     * belongs to no MSR. */
+    memset(msrpm_seen, 0, sizeof(msrpm_seen));
+    for (r = 0; r < 3; ++r) {
+        for (i = 0; i < 0x2000u; ++i) {
+            REQUIRE(msrpm_position(base[r] + i, &byte, &bit) == 1);
+            REQUIRE(((msrpm_seen[byte] >> bit) & 3u) == 0u);
+            msrpm_seen[byte] = (uint8_t)(msrpm_seen[byte] | (3u << bit));
+        }
+    }
+    REQUIRE(map_bytes_are(msrpm_seen, 0, 0x1800, 0xff));
+    REQUIRE(map_bytes_are(msrpm_seen, 0x1800, 0x2000, 0x00));
+    for (i = 0; i < sizeof(outside) / sizeof(outside[0]); ++i)
+        REQUIRE(msrpm_position(outside[i], &byte, &bit) == 0);
+
+    /* P3 decisions: the synthetic range lies outside the map, so it always
+     * exits; a covered MSR with any decision but UNSUPPORTED is
+     * intercepted both ways. */
+    for (i = 0x40000000u; i <= 0x400000ffu; ++i) {
+        REQUIRE(lapisid_msr_access_decision(i) ==
+                LAPISID_MSR_INJECT_GENERAL_PROTECTION);
+        REQUIRE(msrpm_position(i, &byte, &bit) == 0);
+    }
+    REQUIRE(lapisid_msr_access_decision(0x1bu) == LAPISID_MSR_AUDIT_REQUIRED);
+    REQUIRE(lapisid_msr_access_decision(0x38du) == LAPISID_MSR_AUDIT_REQUIRED);
+    REQUIRE(lapisid_msr_access_decision(0x38fu) == LAPISID_MSR_AUDIT_REQUIRED);
+    for (r = 0; r < 3; ++r) {
+        for (i = 0; i < 0x2000u; ++i) {
+            if (lapisid_msr_access_decision(base[r] + i) ==
+                LAPISID_MSR_UNSUPPORTED)
+                continue;
+            REQUIRE(msrpm_position(base[r] + i, &byte, &bit) == 1);
+            REQUIRE(((msrpm_box.map.bytes[byte] >> bit) & 3u) == 3u);
+        }
+    }
+    return 0;
+}
+
+static int iopm_builds(uint8_t junk)
+{
+    memset(&iopm_box, junk, sizeof(iopm_box));
+    memset(iopm_box.front, 0x5a, sizeof(iopm_box.front));
+    memset(iopm_box.guard, 0x5a, sizeof(iopm_box.guard));
+    if (junk != 0xff)
+        REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) ==
+                LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_iopm_initialize(&iopm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(iopm_box.map.bytes, 0, 0x3000, 0xff));
+    REQUIRE(map_bytes_are(iopm_box.front, 0, 4096, 0x5a));
+    REQUIRE(map_bytes_are(iopm_box.guard, 0, 64, 0x5a));
+    memcpy(map_snapshot, iopm_box.map.bytes, 0x3000);
+    REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(memcmp(map_snapshot, iopm_box.map.bytes, 0x3000) == 0);
+    REQUIRE(map_bytes_are(iopm_box.front, 0, 4096, 0x5a));
+    REQUIRE(map_bytes_are(iopm_box.guard, 0, 64, 0x5a));
+    return 0;
+}
+
+static int iopm_bit_required(uint32_t byte, uint32_t bit)
+{
+    REQUIRE(byte < 0x3000 && bit < 8);
+    REQUIRE(((iopm_box.map.bytes[byte] >> bit) & 1u) == 1u);
+    iopm_box.map.bytes[byte] =
+        (uint8_t)(iopm_box.map.bytes[byte] & ~(1u << bit));
+    memcpy(map_snapshot, iopm_box.map.bytes, 0x3000);
+    REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(memcmp(map_snapshot, iopm_box.map.bytes, 0x3000) == 0);
+    iopm_box.map.bytes[byte] =
+        (uint8_t)(iopm_box.map.bytes[byte] | (1u << bit));
+    REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+static int test_svm_iopm_image(void)
+{
+    /* {byte, bit}: port 0, port 80h, ports CF8h..CFFh, port FFFFh, bits
+     * 10000h..10002h (a 2-byte access at FFFFh, 4-byte accesses at FFFDh,
+     * FFFEh and FFFFh), the first bit never consulted, the last bit. */
+    static const uint32_t named[][2] = {
+        {0x0000, 0}, {0x0010, 0},
+        {0x019f, 0}, {0x019f, 1}, {0x019f, 2}, {0x019f, 3},
+        {0x019f, 4}, {0x019f, 5}, {0x019f, 6}, {0x019f, 7},
+        {0x1fff, 7}, {0x2000, 0}, {0x2000, 1}, {0x2000, 2},
+        {0x2000, 3}, {0x2fff, 7}
+    };
+    static const uint32_t edges[5] = {0x0000, 0x1fff, 0x2000, 0x2001, 0x2fff};
+    static const uint8_t damage[3] = {0x00, 0x7f, 0xfe};
+    uint32_t i;
+    uint32_t j;
+    uint32_t bad;
+
+    /* The process's first IOPM checks, before any IOPM initialize, in the
+     * order opposite to the MSRPM's: all 00h is refused and all FFh
+     * passes, so a check that accepts its first call shows here. */
+    memset(&iopm_other, 0, sizeof(iopm_other));
+    REQUIRE(lapisid_svm_iopm_check(&iopm_other.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    memset(iopm_other.map.bytes, 0xff, sizeof(iopm_other.map.bytes));
+    REQUIRE(lapisid_svm_iopm_check(&iopm_other.map) == LAPISID_STATUS_OK);
+    memset(&iopm_other, 0, sizeof(iopm_other));
+    REQUIRE(iopm_builds(0x00) == 0);
+    REQUIRE(iopm_builds(0x5a) == 0);
+    REQUIRE(iopm_builds(0xff) == 0); /* again, over a built map */
+    REQUIRE(lapisid_svm_iopm_initialize((lapisid_svm_iopm *)0) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_svm_iopm_check((const lapisid_svm_iopm *)0) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    for (i = 0; i < sizeof(named) / sizeof(named[0]); ++i)
+        REQUIRE(iopm_bit_required(named[i][0], named[i][1]) == 0);
+    for (i = 0; i < 5; ++i) {
+        for (j = 0; j < 3; ++j) {
+            iopm_box.map.bytes[edges[i]] = damage[j];
+            REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) ==
+                    LAPISID_STATUS_AUDIT_REQUIRED);
+            REQUIRE(lapisid_svm_iopm_initialize(&iopm_box.map) ==
+                    LAPISID_STATUS_OK);
+            REQUIRE(map_bytes_are(iopm_box.map.bytes, 0, 0x3000, 0xff));
+            REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) ==
+                    LAPISID_STATUS_OK);
+        }
+    }
+    /* Damage that keeps the 8- and 16-bit sums: ports 0..807h passed
+     * through and bit 0 of the last byte cleared. */
+    memset(iopm_box.map.bytes, 0, 257);
+    iopm_box.map.bytes[0x2fff] = 0xfe;
+    REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_iopm_initialize(&iopm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(iopm_box.map.bytes, 0, 0x3000, 0xff));
+    /* Damage that also keeps every XOR of the bytes or of 16-, 32- and
+     * 64-bit words: ports 0..7FFh passed through and bit 7 cleared in two
+     * bytes 8 apart. */
+    memset(iopm_box.map.bytes, 0, 256);
+    iopm_box.map.bytes[0x1000] = 0x7f;
+    iopm_box.map.bytes[0x1008] = 0x7f;
+    REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_iopm_initialize(&iopm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(iopm_box.map.bytes, 0, 0x3000, 0xff));
+    /* Damage only where the processor never looks. */
+    iopm_box.map.bytes[0x2000] = 0x07;
+    REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    iopm_box.map.bytes[0x2000] = 0xff;
+    memset(iopm_box.map.bytes + 0x2001, 0, 0x3000 - 0x2001);
+    REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_iopm_initialize(&iopm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(iopm_box.map.bytes, 0, 0x3000, 0xff));
+
+    /* Every single bit. */
+    for (i = 0; i < 0x3000u * 8u; ++i) {
+        iopm_box.map.bytes[i >> 3] =
+            (uint8_t)(iopm_box.map.bytes[i >> 3] ^ (1u << (i & 7u)));
+        REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) ==
+                LAPISID_STATUS_AUDIT_REQUIRED);
+        iopm_box.map.bytes[i >> 3] =
+            (uint8_t)(iopm_box.map.bytes[i >> 3] ^ (1u << (i & 7u)));
+    }
+    REQUIRE(map_bytes_are(iopm_box.map.bytes, 0, 0x3000, 0xff));
+
+    /* One damaged byte at every position, right after a passing check. */
+    bad = 0;
+    for (i = 0; i < 0x3000u; ++i) {
+        if (lapisid_svm_iopm_check(&iopm_box.map) != LAPISID_STATUS_OK)
+            ++bad;
+        iopm_box.map.bytes[i] = damage[i % 3u];
+        if (lapisid_svm_iopm_initialize(&iopm_box.map) != LAPISID_STATUS_OK ||
+            !map_bytes_are(iopm_box.map.bytes, 0, 0x3000, 0xff))
+            ++bad;
+    }
+    REQUIRE(bad == 0);
+    REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(iopm_box.front, 0, 4096, 0x5a));
+    REQUIRE(map_bytes_are(iopm_box.guard, 0, 64, 0x5a));
+    return 0;
+}
+
+/* Each function works on the map it is given and on no other: a check
+ * judges the content of its own argument, whoever wrote it and whatever
+ * happened to the map built before, and initialize writes only its
+ * argument. */
+static int test_svm_permission_map_arguments(void)
+{
+    REQUIRE(msrpm_builds(0x5a) == 0);
+    memset(&msrpm_other, 0, sizeof(msrpm_other));
+    memset(msrpm_other.front, 0xff, sizeof(msrpm_other.front));
+    memset(msrpm_other.guard, 0xff, sizeof(msrpm_other.guard));
+    /* Never built: every byte 00h, so every MSR passed through. */
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_other.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) == LAPISID_STATUS_OK);
+    /* The content decides, not who wrote it: all FFh without initialize
+     * passes. */
+    memset(msrpm_other.map.bytes, 0xff, sizeof(msrpm_other.map.bytes));
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_other.map) == LAPISID_STATUS_OK);
+    memset(msrpm_other.map.bytes, 0x00, sizeof(msrpm_other.map.bytes));
+    msrpm_box.map.bytes[0x0820] = 0xfd; /* EFER writes passed through */
+    REQUIRE(lapisid_svm_msrpm_initialize(&msrpm_other.map) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(msrpm_other.map.bytes, 0, 0x2000, 0xff));
+    REQUIRE(map_bytes_are(msrpm_other.front, 0, 4096, 0xff));
+    REQUIRE(map_bytes_are(msrpm_other.guard, 0, 64, 0xff));
+    REQUIRE(msrpm_box.map.bytes[0x0820] == 0xfd);
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_other.map) == LAPISID_STATUS_OK);
+    msrpm_other.map.bytes[0x1004] = 0xfd; /* SYSCFG writes passed through */
+    REQUIRE(lapisid_svm_msrpm_initialize(&msrpm_box.map) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff));
+    REQUIRE(msrpm_other.map.bytes[0x1004] == 0xfd);
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_other.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) == LAPISID_STATUS_OK);
+    /* A good map stays OK after the map built last was damaged. */
+    REQUIRE(lapisid_svm_msrpm_initialize(&msrpm_other.map) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(msrpm_other.map.bytes, 0, 0x2000, 0xff));
+    msrpm_other.map.bytes[0x1004] = 0xfd;
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_svm_msrpm_check(&msrpm_other.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(map_bytes_are(msrpm_box.front, 0, 4096, 0x5a));
+    REQUIRE(map_bytes_are(msrpm_box.guard, 0, 64, 0x5a));
+    REQUIRE(map_bytes_are(msrpm_other.front, 0, 4096, 0xff));
+    REQUIRE(map_bytes_are(msrpm_other.guard, 0, 64, 0xff));
+
+    REQUIRE(iopm_builds(0x5a) == 0);
+    memset(&iopm_other, 0, sizeof(iopm_other));
+    memset(iopm_other.front, 0xff, sizeof(iopm_other.front));
+    memset(iopm_other.guard, 0xff, sizeof(iopm_other.guard));
+    REQUIRE(lapisid_svm_iopm_check(&iopm_other.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) == LAPISID_STATUS_OK);
+    memset(iopm_other.map.bytes, 0xff, sizeof(iopm_other.map.bytes));
+    REQUIRE(lapisid_svm_iopm_check(&iopm_other.map) == LAPISID_STATUS_OK);
+    memset(iopm_other.map.bytes, 0x00, sizeof(iopm_other.map.bytes));
+    iopm_box.map.bytes[0x019f] = 0x00; /* CF8h..CFFh passed through */
+    REQUIRE(lapisid_svm_iopm_initialize(&iopm_other.map) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(iopm_other.map.bytes, 0, 0x3000, 0xff));
+    REQUIRE(map_bytes_are(iopm_other.front, 0, 4096, 0xff));
+    REQUIRE(map_bytes_are(iopm_other.guard, 0, 64, 0xff));
+    REQUIRE(iopm_box.map.bytes[0x019f] == 0x00);
+    REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_iopm_check(&iopm_other.map) == LAPISID_STATUS_OK);
+    iopm_other.map.bytes[0x0010] = 0xfe; /* port 80h passed through */
+    REQUIRE(lapisid_svm_iopm_initialize(&iopm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(iopm_box.map.bytes, 0, 0x3000, 0xff));
+    REQUIRE(iopm_other.map.bytes[0x0010] == 0xfe);
+    REQUIRE(lapisid_svm_iopm_check(&iopm_other.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_svm_iopm_initialize(&iopm_other.map) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(map_bytes_are(iopm_other.map.bytes, 0, 0x3000, 0xff));
+    iopm_other.map.bytes[0x0010] = 0xfe;
+    REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_svm_iopm_check(&iopm_other.map) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(map_bytes_are(iopm_box.front, 0, 4096, 0x5a));
+    REQUIRE(map_bytes_are(iopm_box.guard, 0, 64, 0x5a));
+    REQUIRE(map_bytes_are(iopm_other.front, 0, 4096, 0xff));
+    REQUIRE(map_bytes_are(iopm_other.guard, 0, 64, 0xff));
+    return 0;
+}
+
+/* The maps beside a VMCB built from the synthetic layout: the baseline
+ * turns MSR_PROT on and IOIO_PROT off, and a map check still passes where
+ * check_control refuses the VMCB, so a map check alone proves nothing
+ * about it. */
+static int test_svm_permission_maps_with_vmcb(void)
+{
+    lapisid_svm_capability capabilities[2];
+    lapisid_vmcb_control_layout layout;
+    uint32_t i;
+
+    REQUIRE(vmcb_test_capabilities(&capabilities[0], &capabilities[1]) == 0);
+    vmcb_test_layout(&layout);
+    REQUIRE(lapisid_svm_msrpm_initialize(&msrpm_box.map) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_svm_iopm_initialize(&iopm_box.map) == LAPISID_STATUS_OK);
+    for (i = 0; i < 2; ++i) {
+        REQUIRE(lapisid_vmcb_initialize_control(&capabilities[i], &layout,
+                                                &vmcb_page) ==
+                LAPISID_STATUS_OK);
+        /* 00Ch = 94440008h: byte 00Fh has MSR_PROT (bit 28) set and
+         * IOIO_PROT (bit 27) clear; 040h and 048h hold the IOPM and MSRPM
+         * bases. */
+        vmcb_expected_image(&layout, i == 0 ? 0x03 : 0x01);
+        REQUIRE(vmcb_page.bytes[0x00f] == 0x94);
+        REQUIRE(memcmp(vmcb_page.bytes + 0x00c, vmcb_image + 0x00c, 4) == 0);
+        REQUIRE(memcmp(vmcb_page.bytes + 0x040, vmcb_image + 0x040, 16) == 0);
+        REQUIRE(lapisid_vmcb_check_control(&capabilities[i], &layout,
+                                           &vmcb_page) == LAPISID_STATUS_OK);
+        REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) == LAPISID_STATUS_OK);
+        REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) == LAPISID_STATUS_OK);
+        /* Without MSR_PROT the map decides nothing (section 15.11), yet
+         * its own check still passes: both checks are needed. */
+        vmcb_page.bytes[0x00f] = (uint8_t)(vmcb_page.bytes[0x00f] ^ 0x10u);
+        REQUIRE(lapisid_vmcb_check_control(&capabilities[i], &layout,
+                                           &vmcb_page) ==
+                LAPISID_STATUS_AUDIT_REQUIRED);
+        REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) == LAPISID_STATUS_OK);
+        /* MSR_PROT back, IOIO_PROT on (9C440008h): refused until an IOIO
+         * handler and its baseline exist, while the IOPM still passes. */
+        vmcb_page.bytes[0x00f] = (uint8_t)(vmcb_page.bytes[0x00f] ^ 0x18u);
+        REQUIRE(lapisid_vmcb_check_control(&capabilities[i], &layout,
+                                           &vmcb_page) ==
+                LAPISID_STATUS_AUDIT_REQUIRED);
+        REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) == LAPISID_STATUS_OK);
+        vmcb_page.bytes[0x00f] = (uint8_t)(vmcb_page.bytes[0x00f] ^ 0x08u);
+        REQUIRE(lapisid_vmcb_check_control(&capabilities[i], &layout,
+                                           &vmcb_page) == LAPISID_STATUS_OK);
+    }
+    return 0;
+}
+
+/* Protected-page ledger. Addresses are synthetic: 16 pages at 1 MiB, 8
+ * pages right after them, and 4 pages at 2 MiB (28 records). */
+static lapisid_page_record ledger_records[32];
+static lapisid_page_ledger page_ledger;
+static lapisid_protected_range ledger_ranges[3];
+static lapisid_page_ledger ledger_before;
+static lapisid_page_record records_before[32];
+
+static void ledger_test_ranges(void)
+{
+    memset(ledger_ranges, 0, sizeof(ledger_ranges));
+    ledger_ranges[0].base = UINT64_C(0x00100000);
+    ledger_ranges[0].size = UINT64_C(0x00010000);
+    ledger_ranges[1].base = UINT64_C(0x00110000);
+    ledger_ranges[1].size = UINT64_C(0x00008000);
+    ledger_ranges[2].base = UINT64_C(0x00200000);
+    ledger_ranges[2].size = UINT64_C(0x00004000);
+}
+
+static lapisid_status ledger_setup(lapisid_backend backend, uint32_t lp_count)
+{
+    ledger_test_ranges();
+    memset(&page_ledger, 0, sizeof(page_ledger));
+    memset(ledger_records, 0x5a, sizeof(ledger_records));
+    return lapisid_page_ledger_initialize(ledger_ranges, 3, backend, 48,
+        lp_count, ledger_records, 28, &page_ledger);
+}
+
+static void ledger_snapshot(void)
+{
+    memcpy(&ledger_before, &page_ledger, sizeof(ledger_before));
+    memcpy(records_before, ledger_records, sizeof(records_before));
+}
+
+static int ledger_unchanged(void)
+{
+    return memcmp(&ledger_before, &page_ledger, sizeof(ledger_before)) == 0 &&
+        memcmp(records_before, ledger_records, sizeof(records_before)) == 0;
+}
+
+static void ledger_restore(void)
+{
+    memcpy(&page_ledger, &ledger_before, sizeof(page_ledger));
+    memcpy(ledger_records, records_before, sizeof(ledger_records));
+}
+
+static int ledger_owner_is(uint64_t physical_address, lapisid_page_owner owner,
+                           uint32_t logical_processor_index)
+{
+    lapisid_page_owner found = (lapisid_page_owner)99;
+    uint32_t found_lp = UINT32_C(0x1234);
+    return lapisid_page_ledger_lookup(&page_ledger, physical_address, &found,
+            &found_lp) == LAPISID_STATUS_OK &&
+        found == owner && found_lp == logical_processor_index;
+}
+
+static int ledger_initialize_fails(const lapisid_protected_range *ranges,
+    uint32_t range_count, lapisid_backend backend, uint32_t bits,
+    uint32_t lp_count, size_t capacity)
+{
+    memset(&page_ledger, 0xa5, sizeof(page_ledger));
+    memset(ledger_records, 0x5a, sizeof(ledger_records));
+    ledger_snapshot();
+    REQUIRE(lapisid_page_ledger_initialize(ranges, range_count, backend, bits,
+            lp_count, ledger_records, capacity, &page_ledger) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(ledger_unchanged());
+    return 0;
+}
+
+static int ledger_claim_fails(uint64_t physical_address, uint32_t page_count,
+    lapisid_page_owner owner, uint32_t logical_processor_index,
+    lapisid_status status)
+{
+    ledger_snapshot();
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, physical_address,
+            page_count, owner, logical_processor_index) == status);
+    REQUIRE(ledger_unchanged());
+    return 0;
+}
+
+static int ledger_release_fails(uint64_t physical_address,
+    lapisid_page_owner owner, uint32_t logical_processor_index,
+    lapisid_status status)
+{
+    ledger_snapshot();
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, physical_address, owner,
+            logical_processor_index) == status);
+    REQUIRE(ledger_unchanged());
+    return 0;
+}
+
+/* Fills stack memory that the next call will reuse with a nonzero pattern,
+ * so a value that call leaves unwritten is unlikely to read as 0. Call it
+ * through a volatile function pointer: inlined, it would paint the caller's
+ * own frame instead (clang -O1 does inline a direct call). */
+static void paint_stack(void)
+{
+    volatile unsigned char paint[3072];
+    size_t i;
+    for (i = 0; i < sizeof(paint); ++i)
+        paint[i] = 0xa5;
+}
+
+static int test_page_ledger_initialize(void)
+{
+    static union {
+        lapisid_page_ledger ledger;
+        lapisid_page_record records[64];
+    } alias;
+    static struct {
+        lapisid_page_ledger ledger;
+        lapisid_page_record records[28];
+    } adjacent;
+    static unsigned char alias_before[sizeof(alias)];
+    static union {
+        lapisid_page_record records[256];
+        struct {
+            lapisid_page_record below[16];
+            lapisid_page_ledger ledger;
+        } inside;
+        struct {
+            lapisid_page_record below[28];
+            lapisid_page_ledger ledger;
+        } after;
+    } overlap;
+    static unsigned char overlap_before[sizeof(overlap)];
+    lapisid_protected_range edge[1];
+    lapisid_protected_range many[LAPISID_MAX_PROTECTED_RANGES + 1u];
+    uint32_t i;
+    REQUIRE(sizeof(lapisid_page_record) == 8);
+    /* 28 free pages over three ranges, the second adjacent to the first. */
+    REQUIRE(ledger_setup(LAPISID_BACKEND_SVM, 16) == LAPISID_STATUS_OK);
+    REQUIRE(page_ledger.record_count == 28 && page_ledger.range_count == 3 &&
+            page_ledger.first_record[0] == 0 && page_ledger.first_record[1] == 16 &&
+            page_ledger.first_record[2] == 24 && page_ledger.initialized == 1 &&
+            page_ledger.backend == LAPISID_BACKEND_SVM &&
+            page_ledger.physical_address_bits == 48 &&
+            page_ledger.logical_processor_count == 16);
+    for (i = 0; i < 28; ++i)
+        REQUIRE(ledger_records[i].owner == LAPISID_PAGE_FREE &&
+                ledger_records[i].claim_pages == 0 &&
+                ledger_records[i].reserved == 0 &&
+                ledger_records[i].logical_processor_index == LAPISID_LP_INDEX_UNKNOWN);
+    /* Records past the ranges' total are not touched. */
+    for (i = 28; i < 32; ++i)
+        REQUIRE(ledger_records[i].logical_processor_index == UINT32_C(0x5a5a5a5a));
+    REQUIRE(ledger_owner_is(UINT64_C(0x00100000), LAPISID_PAGE_FREE, LAPISID_LP_INDEX_UNKNOWN));
+    REQUIRE(ledger_owner_is(UINT64_C(0x00117fff), LAPISID_PAGE_FREE, LAPISID_LP_INDEX_UNKNOWN));
+    REQUIRE(ledger_owner_is(UINT64_C(0x00203fff), LAPISID_PAGE_FREE, LAPISID_LP_INDEX_UNKNOWN));
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == LAPISID_STATUS_OK);
+    /* The unused range slots are zero, not taken from the caller's ledger or
+     * from the stack. */
+    memset(&page_ledger, 0xa5, sizeof(page_ledger));
+    {
+        void (*volatile paint)(void) = paint_stack;
+        paint();
+    }
+    REQUIRE(lapisid_page_ledger_initialize(ledger_ranges, 3, LAPISID_BACKEND_SVM,
+            48, 16, ledger_records, 28, &page_ledger) == LAPISID_STATUS_OK);
+    for (i = 3; i < LAPISID_MAX_PROTECTED_RANGES; ++i)
+        REQUIRE(page_ledger.ranges[i].base == 0 && page_ledger.ranges[i].size == 0 &&
+                page_ledger.first_record[i] == 0);
+
+    /* Arguments. Each failure leaves the ledger and records unchanged. */
+    REQUIRE(ledger_initialize_fails((const lapisid_protected_range *)0, 3,
+            LAPISID_BACKEND_SVM, 48, 16, 28) == 0);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 0, LAPISID_BACKEND_SVM, 48, 16, 28) == 0);
+    /* Up to LAPISID_MAX_PROTECTED_RANGES ranges, here one page each. */
+    for (i = 0; i < LAPISID_MAX_PROTECTED_RANGES + 1u; ++i) {
+        many[i].base = UINT64_C(0x00100000) + UINT64_C(0x2000) * i;
+        many[i].size = UINT64_C(0x1000);
+    }
+    REQUIRE(lapisid_page_ledger_initialize(many, LAPISID_MAX_PROTECTED_RANGES,
+            LAPISID_BACKEND_SVM, 48, 1, ledger_records, 32, &page_ledger) ==
+            LAPISID_STATUS_OK && page_ledger.record_count == 16 &&
+            page_ledger.first_record[15] == 15);
+    REQUIRE(ledger_initialize_fails(many, LAPISID_MAX_PROTECTED_RANGES + 1u,
+            LAPISID_BACKEND_SVM, 48, 1, 32) == 0);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, (lapisid_backend)0, 48, 16, 28) == 0);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, (lapisid_backend)3, 48, 16, 28) == 0);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, LAPISID_BACKEND_SVM, 0, 16, 28) == 0);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, LAPISID_BACKEND_SVM, 53, 16, 28) == 0);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, LAPISID_BACKEND_SVM, 48, 0, 28) == 0);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, LAPISID_BACKEND_SVM, 48,
+            LAPISID_LP_MAX_COUNT + 1u, 28) == 0);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, LAPISID_BACKEND_SVM, 48, 16, 27) == 0);
+    REQUIRE(lapisid_page_ledger_initialize(ledger_ranges, 3, LAPISID_BACKEND_SVM,
+            48, 16, (lapisid_page_record *)0, 28, &page_ledger) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_page_ledger_initialize(ledger_ranges, 3, LAPISID_BACKEND_SVM,
+            48, 16, ledger_records, 28, (lapisid_page_ledger *)0) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    /* Boundaries that pass: 52 bits with LAPISID_LP_MAX_COUNT LPs, and the
+     * VMX backend with one LP and the narrowest width that holds 2 MiB +
+     * 16 KiB. */
+    REQUIRE(lapisid_page_ledger_initialize(ledger_ranges, 3, LAPISID_BACKEND_SVM,
+            52, LAPISID_LP_MAX_COUNT, ledger_records, 28, &page_ledger) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(lapisid_page_ledger_initialize(ledger_ranges, 3, LAPISID_BACKEND_VMX,
+            22, 1, ledger_records, 28, &page_ledger) == LAPISID_STATUS_OK);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, LAPISID_BACKEND_SVM, 21, 16, 28) == 0);
+    /* A range may end exactly at 2^bits, not one page past it; with SME
+     * the caller passes the reduced width (43 bits on the lab model). */
+    edge[0].base = UINT64_C(0x001ff000);
+    edge[0].size = UINT64_C(0x1000);
+    REQUIRE(lapisid_page_ledger_initialize(edge, 1, LAPISID_BACKEND_SVM, 21, 1,
+            ledger_records, 1, &page_ledger) == LAPISID_STATUS_OK);
+    edge[0].size = UINT64_C(0x2000);
+    REQUIRE(ledger_initialize_fails(edge, 1, LAPISID_BACKEND_SVM, 21, 1, 2) == 0);
+    edge[0].base = (UINT64_C(1) << 43) - UINT64_C(0x1000);
+    edge[0].size = UINT64_C(0x1000);
+    REQUIRE(lapisid_page_ledger_initialize(edge, 1, LAPISID_BACKEND_SVM, 43, 1,
+            ledger_records, 1, &page_ledger) == LAPISID_STATUS_OK);
+    REQUIRE(ledger_owner_is((UINT64_C(1) << 43) - 1u, LAPISID_PAGE_FREE,
+            LAPISID_LP_INDEX_UNKNOWN));
+    edge[0].base = UINT64_C(1) << 43;
+    REQUIRE(ledger_initialize_fails(edge, 1, LAPISID_BACKEND_SVM, 43, 1, 1) == 0);
+    edge[0].base = (UINT64_C(1) << 43) + UINT64_C(0x1000);
+    REQUIRE(ledger_initialize_fails(edge, 1, LAPISID_BACKEND_SVM, 43, 1, 1) == 0);
+    /* 2^52 bytes: the page count exceeds the capacity without overflow. */
+    edge[0].base = 0;
+    edge[0].size = UINT64_C(1) << 52;
+    REQUIRE(ledger_initialize_fails(edge, 1, LAPISID_BACKEND_SVM, 52, 1, 32) == 0);
+    /* Range shape: misaligned base or size, zero size. */
+    ledger_test_ranges();
+    ledger_ranges[1].base += UINT64_C(0x800);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, LAPISID_BACKEND_SVM, 48, 16, 28) == 0);
+    ledger_test_ranges();
+    ledger_ranges[1].size = UINT64_C(0x8800);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, LAPISID_BACKEND_SVM, 48, 16, 32) == 0);
+    ledger_test_ranges();
+    ledger_ranges[2].size = 0;
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, LAPISID_BACKEND_SVM, 48, 16, 28) == 0);
+    /* Order: descending, equal bases and a one-page overlap fail. */
+    ledger_test_ranges();
+    ledger_ranges[1] = ledger_ranges[2];
+    ledger_ranges[2].base = UINT64_C(0x00110000);
+    ledger_ranges[2].size = UINT64_C(0x00008000);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, LAPISID_BACKEND_SVM, 48, 16, 28) == 0);
+    ledger_test_ranges();
+    ledger_ranges[1].base = UINT64_C(0x00100000);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, LAPISID_BACKEND_SVM, 48, 16, 28) == 0);
+    ledger_test_ranges();
+    ledger_ranges[1].base = UINT64_C(0x0010f000);
+    REQUIRE(ledger_initialize_fails(ledger_ranges, 3, LAPISID_BACKEND_SVM, 48, 16, 28) == 0);
+    /* Records that would cover the ledger are refused without a write;
+     * records right after it are accepted. */
+    ledger_test_ranges();
+    memset(&alias, 0x33, sizeof(alias));
+    memcpy(alias_before, &alias, sizeof(alias));
+    REQUIRE(lapisid_page_ledger_initialize(ledger_ranges, 3, LAPISID_BACKEND_SVM,
+            48, 16, alias.records, 28, &alias.ledger) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(memcmp(alias_before, &alias, sizeof(alias)) == 0);
+    REQUIRE(lapisid_page_ledger_initialize(ledger_ranges, 3, LAPISID_BACKEND_SVM,
+            48, 16, adjacent.records, 28, &adjacent.ledger) == LAPISID_STATUS_OK &&
+            lapisid_page_ledger_audit(&adjacent.ledger) == LAPISID_STATUS_OK);
+    /* Records that end inside the ledger, or start inside it, are refused
+     * without a write; records that end where the ledger starts are
+     * accepted. */
+    memset(&overlap, 0x33, sizeof(overlap));
+    memcpy(overlap_before, &overlap, sizeof(overlap));
+    REQUIRE(lapisid_page_ledger_initialize(ledger_ranges, 3, LAPISID_BACKEND_SVM,
+            48, 16, overlap.records, 28, &overlap.inside.ledger) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_page_ledger_initialize(ledger_ranges, 3, LAPISID_BACKEND_SVM,
+            48, 16, &overlap.records[20], 28, &overlap.inside.ledger) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(memcmp(overlap_before, &overlap, sizeof(overlap)) == 0);
+    REQUIRE(lapisid_page_ledger_initialize(ledger_ranges, 3, LAPISID_BACKEND_SVM,
+            48, 16, overlap.records, 28, &overlap.after.ledger) == LAPISID_STATUS_OK &&
+            lapisid_page_ledger_audit(&overlap.after.ledger) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+static int test_page_ledger_claim(void)
+{
+    const uint32_t shared = LAPISID_LP_INDEX_UNKNOWN;
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    lapisid_page_ledger unusable;
+    uint32_t lp;
+    REQUIRE(ledger_setup(LAPISID_BACKEND_SVM, 4) == ok);
+    /* Section 15.11: one shared MSRPM of two contiguous pages. */
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00100000), 2,
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared) == ok);
+    REQUIRE(ledger_owner_is(UINT64_C(0x00100000), LAPISID_PAGE_MSR_PERMISSION_MAP, shared) &&
+            ledger_owner_is(UINT64_C(0x00101fff), LAPISID_PAGE_MSR_PERMISSION_MAP, shared) &&
+            ledger_owner_is(UINT64_C(0x00102000), LAPISID_PAGE_FREE, shared));
+    REQUIRE(ledger_records[0].claim_pages == 2 && ledger_records[1].claim_pages == 0 &&
+            ledger_records[1].owner == LAPISID_PAGE_MSR_PERMISSION_MAP);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00108000), 2, LAPISID_PAGE_MSR_PERMISSION_MAP, shared, audit) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00108000), 1, LAPISID_PAGE_MSR_PERMISSION_MAP, shared, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00108000), 3, LAPISID_PAGE_MSR_PERMISSION_MAP, shared, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00108000), 2, LAPISID_PAGE_MSR_PERMISSION_MAP, 0, invalid) == 0);
+    /* Section 15.10.1: one shared IOPM of 12 KBytes. */
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00102000), 3,
+            LAPISID_PAGE_IO_PERMISSION_MAP, shared) == ok);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00108000), 2, LAPISID_PAGE_IO_PERMISSION_MAP, shared, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00108000), 3, LAPISID_PAGE_IO_PERMISSION_MAP, shared, audit) == 0);
+    /* One VMCB and one host save area per LP, LPs 0..3 only. */
+    for (lp = 0; lp < 4u; ++lp) {
+        REQUIRE(lapisid_page_ledger_claim(&page_ledger,
+                UINT64_C(0x00105000) + UINT64_C(0x1000) * lp, 1,
+                LAPISID_PAGE_CONTROL_PAGE, lp) == ok);
+        REQUIRE(lapisid_page_ledger_claim(&page_ledger,
+                UINT64_C(0x00109000) + UINT64_C(0x1000) * lp, 1,
+                LAPISID_PAGE_HOST_STATE, lp) == ok);
+    }
+    REQUIRE(ledger_owner_is(UINT64_C(0x00107000), LAPISID_PAGE_CONTROL_PAGE, 2) &&
+            ledger_owner_is(UINT64_C(0x0010c000), LAPISID_PAGE_HOST_STATE, 3));
+    REQUIRE(ledger_claim_fails(UINT64_C(0x0010d000), 1, LAPISID_PAGE_CONTROL_PAGE, 4, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x0010d000), 1, LAPISID_PAGE_CONTROL_PAGE, shared, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x0010d000), 2, LAPISID_PAGE_CONTROL_PAGE, 1, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x0010d000), 1, LAPISID_PAGE_CONTROL_PAGE, 1, audit) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x0010d000), 1, LAPISID_PAGE_HOST_STATE, 3, audit) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x0010d000), 0, LAPISID_PAGE_HOST_STATE, 3, invalid) == 0);
+    /* A run may not cross a range end, even into an adjacent range. */
+    REQUIRE(ledger_claim_fails(UINT64_C(0x0010f000), 2, LAPISID_PAGE_HYPERVISOR_IMAGE, shared, audit) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00117000), 2, LAPISID_PAGE_HYPERVISOR_IMAGE, shared, audit) == 0);
+    /* Host stacks: 1..65535 pages, one per LP. */
+    REQUIRE(ledger_claim_fails(UINT64_C(0x0010d000), 0, LAPISID_PAGE_HOST_STACK, 0, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x0010d000), 65536u, LAPISID_PAGE_HOST_STACK, 0, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x0010d000), 3, LAPISID_PAGE_HOST_STACK, shared, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x0010d000), 65535u, LAPISID_PAGE_HOST_STACK, 0, audit) == 0);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x0010d000), 3,
+            LAPISID_PAGE_HOST_STACK, 0) == ok);
+    REQUIRE(ledger_records[13].claim_pages == 3 && ledger_records[15].claim_pages == 0 &&
+            ledger_records[15].logical_processor_index == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00110000), 1, LAPISID_PAGE_HOST_STACK, 0, audit) == 0);
+    /* Translation tables: any number of one-page shared claims. */
+    for (lp = 0; lp < 4u; ++lp)
+        REQUIRE(lapisid_page_ledger_claim(&page_ledger,
+                UINT64_C(0x00110000) + UINT64_C(0x1000) * lp, 1,
+                LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    /* A claim followed by another claim of its own owner: each stands
+     * alone, and releasing one leaves its neighbours. */
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00110000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared, 1) == ok &&
+            lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00111000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared, 1) == ok);
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x00111000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(ledger_owner_is(UINT64_C(0x00110000), LAPISID_PAGE_TRANSLATION_TABLE, shared) &&
+            ledger_owner_is(UINT64_C(0x00111000), LAPISID_PAGE_FREE, shared) &&
+            ledger_owner_is(UINT64_C(0x00112000), LAPISID_PAGE_TRANSLATION_TABLE, shared));
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00111000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00114000), 2, LAPISID_PAGE_TRANSLATION_TABLE, shared, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00114000), 1, LAPISID_PAGE_TRANSLATION_TABLE, 0, invalid) == 0);
+    /* The hypervisor image: shared, 1..65535 pages, any number of claims. */
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00114000), 2, LAPISID_PAGE_HYPERVISOR_IMAGE, 0, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00114000), 0, LAPISID_PAGE_HYPERVISOR_IMAGE, shared, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00114000), UINT32_MAX, LAPISID_PAGE_HYPERVISOR_IMAGE, shared, invalid) == 0);
+    /* claim_pages is 16 bits: 65536 pages is refused by the rule, 65535
+     * passes it and then fails the range. */
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00114000), 65536u, LAPISID_PAGE_HYPERVISOR_IMAGE, shared, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00114000), 65535u, LAPISID_PAGE_HYPERVISOR_IMAGE, shared, audit) == 0);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00114000), 2,
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00116000), 2,
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared) == ok);
+    /* Owners outside the table, unaligned and unprotected addresses, and
+     * pages already owned. */
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00200000), 1, LAPISID_PAGE_FREE, shared, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00200000), 1, (lapisid_page_owner)8, shared, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00200800), 1, LAPISID_PAGE_TRANSLATION_TABLE, shared, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00118000), 1, LAPISID_PAGE_TRANSLATION_TABLE, shared, audit) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x001ff000), 1, LAPISID_PAGE_TRANSLATION_TABLE, shared, audit) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00204000), 1, LAPISID_PAGE_TRANSLATION_TABLE, shared, audit) == 0);
+    REQUIRE(ledger_claim_fails(0, 1, LAPISID_PAGE_TRANSLATION_TABLE, shared, audit) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00101000), 1, LAPISID_PAGE_TRANSLATION_TABLE, shared, audit) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00203000), 2, LAPISID_PAGE_HYPERVISOR_IMAGE, shared, audit) == 0);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00202000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00201000), 2, LAPISID_PAGE_HYPERVISOR_IMAGE, shared, audit) == 0);
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == ok);
+    /* An unusable ledger. */
+    REQUIRE(lapisid_page_ledger_claim((lapisid_page_ledger *)0, UINT64_C(0x00200000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == invalid);
+    unusable = page_ledger;
+    unusable.initialized = 0;
+    REQUIRE(lapisid_page_ledger_claim(&unusable, UINT64_C(0x00200000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == invalid);
+    unusable = page_ledger;
+    unusable.range_count = LAPISID_MAX_PROTECTED_RANGES + 1u;
+    REQUIRE(lapisid_page_ledger_claim(&unusable, UINT64_C(0x00200000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == invalid);
+    /* VMX sizes: a one-page MSR bitmap and two I/O bitmaps. */
+    REQUIRE(ledger_setup(LAPISID_BACKEND_VMX, 1) == ok);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00100000), 2, LAPISID_PAGE_MSR_PERMISSION_MAP, shared, invalid) == 0);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00100000), 3, LAPISID_PAGE_IO_PERMISSION_MAP, shared, invalid) == 0);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00100000), 1,
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00101000), 2,
+            LAPISID_PAGE_IO_PERMISSION_MAP, shared) == ok);
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00103000), 1, LAPISID_PAGE_CONTROL_PAGE, 1, invalid) == 0);
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == ok);
+    return 0;
+}
+
+static int test_page_ledger_allocate_release(void)
+{
+    const uint32_t shared = LAPISID_LP_INDEX_UNKNOWN;
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    uint64_t pa = UINT64_C(0x1234);
+    lapisid_page_owner found_owner;
+    uint32_t found_lp;
+    REQUIRE(ledger_setup(LAPISID_BACKEND_SVM, 2) == ok);
+    /* First fit: each claim takes the lowest run that fits. */
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 1, LAPISID_PAGE_TRANSLATION_TABLE,
+            shared, &pa) == ok && pa == UINT64_C(0x00100000));
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 2, LAPISID_PAGE_MSR_PERMISSION_MAP,
+            shared, &pa) == ok && pa == UINT64_C(0x00101000));
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 3, LAPISID_PAGE_IO_PERMISSION_MAP,
+            shared, &pa) == ok && pa == UINT64_C(0x00103000));
+    /* A claim followed by a free page is intact. */
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00103000),
+            LAPISID_PAGE_IO_PERMISSION_MAP, shared, 3) == ok);
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x00100000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    /* The one-page hole is too small for two pages, then filled by one. */
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 2, LAPISID_PAGE_HOST_STACK,
+            0, &pa) == ok && pa == UINT64_C(0x00106000));
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 1, LAPISID_PAGE_CONTROL_PAGE,
+            0, &pa) == ok && pa == UINT64_C(0x00100000));
+    /* Pages 8..14 taken, page 15 free: two pages go to the adjacent range,
+     * never across the range end; one page then fills page 15. */
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00108000), 7,
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 2, LAPISID_PAGE_HYPERVISOR_IMAGE,
+            shared, &pa) == ok && pa == UINT64_C(0x00110000));
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 1, LAPISID_PAGE_TRANSLATION_TABLE,
+            shared, &pa) == ok && pa == UINT64_C(0x0010f000));
+    /* Range 1 has pages 18..23 free; five pages fit there, seven nowhere. */
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 5, LAPISID_PAGE_HOST_STACK,
+            1, &pa) == ok && pa == UINT64_C(0x00112000));
+    pa = UINT64_C(0x1234);
+    ledger_snapshot();
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 7, LAPISID_PAGE_HYPERVISOR_IMAGE,
+            shared, &pa) == LAPISID_STATUS_UNSUPPORTED && pa == UINT64_C(0x1234));
+    REQUIRE(ledger_unchanged());
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 4, LAPISID_PAGE_HYPERVISOR_IMAGE,
+            shared, &pa) == ok && pa == UINT64_C(0x00200000));
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 1, LAPISID_PAGE_TRANSLATION_TABLE,
+            shared, &pa) == ok && pa == UINT64_C(0x00117000));
+    /* Full: nothing is written and *pa is unchanged. */
+    pa = UINT64_C(0x1234);
+    ledger_snapshot();
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 1, LAPISID_PAGE_TRANSLATION_TABLE,
+            shared, &pa) == LAPISID_STATUS_UNSUPPORTED && pa == UINT64_C(0x1234));
+    REQUIRE(ledger_unchanged());
+    /* Limits and rules come before the search, with no write. */
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 2, LAPISID_PAGE_MSR_PERMISSION_MAP,
+            shared, &pa) == audit && pa == UINT64_C(0x1234));
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 1, LAPISID_PAGE_CONTROL_PAGE,
+            0, &pa) == audit);
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 1, LAPISID_PAGE_MSR_PERMISSION_MAP,
+            shared, &pa) == invalid);
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 1, LAPISID_PAGE_CONTROL_PAGE,
+            2, &pa) == invalid);
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 1, LAPISID_PAGE_TRANSLATION_TABLE,
+            shared, (uint64_t *)0) == invalid);
+    REQUIRE(lapisid_page_ledger_allocate((lapisid_page_ledger *)0, 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared, &pa) == invalid);
+    REQUIRE(ledger_unchanged() && pa == UINT64_C(0x1234));
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == ok);
+
+    /* check_claim: exactly this claim starts here. */
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00101000),
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared, 2) == ok);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00101000),
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared, 1) == audit);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00101000),
+            LAPISID_PAGE_MSR_PERMISSION_MAP, 0, 2) == audit);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00101000),
+            LAPISID_PAGE_IO_PERMISSION_MAP, shared, 2) == audit);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00102000),
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared, 2) == audit);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00118000),
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared, 2) == audit);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00101800),
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared, 2) == invalid);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00101000),
+            LAPISID_PAGE_FREE, shared, 2) == invalid);
+    REQUIRE(lapisid_page_ledger_check_claim((const lapisid_page_ledger *)0,
+            UINT64_C(0x00101000), LAPISID_PAGE_MSR_PERMISSION_MAP, shared, 2) == invalid);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00100000),
+            LAPISID_PAGE_CONTROL_PAGE, 0, 1) == ok);
+
+    /* Release: exact owner and LP, from the first page, whole claim. */
+    REQUIRE(ledger_release_fails(UINT64_C(0x00101000), LAPISID_PAGE_IO_PERMISSION_MAP, shared, audit) == 0);
+    REQUIRE(ledger_release_fails(UINT64_C(0x00101000), LAPISID_PAGE_MSR_PERMISSION_MAP, 0, audit) == 0);
+    REQUIRE(ledger_release_fails(UINT64_C(0x00102000), LAPISID_PAGE_MSR_PERMISSION_MAP, shared, audit) == 0);
+    REQUIRE(ledger_release_fails(UINT64_C(0x00101800), LAPISID_PAGE_MSR_PERMISSION_MAP, shared, invalid) == 0);
+    REQUIRE(ledger_release_fails(UINT64_C(0x00118000), LAPISID_PAGE_MSR_PERMISSION_MAP, shared, audit) == 0);
+    REQUIRE(ledger_release_fails(UINT64_C(0x00101000), LAPISID_PAGE_FREE, shared, invalid) == 0);
+    REQUIRE(lapisid_page_ledger_release((lapisid_page_ledger *)0, UINT64_C(0x00101000),
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared) == invalid);
+    /* The claim may be followed by another owner's claim, end its range, or
+     * fill a range; records past the ledger's are never read. */
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00110000),
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared, 2) == ok);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x0010f000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared, 1) == ok);
+    ledger_records[28].owner = LAPISID_PAGE_HYPERVISOR_IMAGE;
+    ledger_records[28].claim_pages = 0;
+    ledger_records[28].reserved = 0;
+    ledger_records[28].logical_processor_index = shared;
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00200000),
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared, 4) == ok);
+    /* A damaged claim is not released, not even partly: a reserved byte
+     * set, a later page that differs or claims to start a claim, a count
+     * past the range end, and a count cut short so a continuation follows
+     * it. */
+    ledger_records[1].reserved = 1;
+    REQUIRE(ledger_release_fails(UINT64_C(0x00101000), LAPISID_PAGE_MSR_PERMISSION_MAP, shared, audit) == 0);
+    ledger_records[1].reserved = 0;
+    ledger_records[2].reserved = 1;
+    REQUIRE(ledger_release_fails(UINT64_C(0x00101000), LAPISID_PAGE_MSR_PERMISSION_MAP, shared, audit) == 0);
+    ledger_records[2].reserved = 0;
+    ledger_records[2].owner = LAPISID_PAGE_IO_PERMISSION_MAP;
+    REQUIRE(ledger_release_fails(UINT64_C(0x00101000), LAPISID_PAGE_MSR_PERMISSION_MAP, shared, audit) == 0);
+    ledger_records[2].owner = LAPISID_PAGE_MSR_PERMISSION_MAP;
+    ledger_records[2].logical_processor_index = 0;
+    REQUIRE(ledger_release_fails(UINT64_C(0x00101000), LAPISID_PAGE_MSR_PERMISSION_MAP, shared, audit) == 0);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00101000),
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared, 2) == audit);
+    ledger_records[2].logical_processor_index = shared;
+    ledger_records[4].claim_pages = 1;
+    REQUIRE(ledger_release_fails(UINT64_C(0x00103000), LAPISID_PAGE_IO_PERMISSION_MAP, shared, audit) == 0);
+    ledger_records[4].claim_pages = 0;
+    ledger_records[15].claim_pages = 2;
+    REQUIRE(ledger_release_fails(UINT64_C(0x0010f000), LAPISID_PAGE_TRANSLATION_TABLE, shared, audit) == 0);
+    ledger_records[15].claim_pages = 1;
+    ledger_records[24].claim_pages = 5; /* record 28 would continue it */
+    REQUIRE(ledger_release_fails(UINT64_C(0x00200000), LAPISID_PAGE_HYPERVISOR_IMAGE, shared, audit) == 0);
+    ledger_records[24].claim_pages = 4;
+    ledger_records[6].claim_pages = 1;
+    REQUIRE(ledger_release_fails(UINT64_C(0x00106000), LAPISID_PAGE_HOST_STACK, 0, audit) == 0);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00106000),
+            LAPISID_PAGE_HOST_STACK, 0, 1) == audit);
+    ledger_records[6].claim_pages = 2;
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00106000),
+            LAPISID_PAGE_HOST_STACK, 0, 2) == ok);
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == ok);
+    /* A clean release frees every page and lifts the one-claim limit. */
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x00101000),
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared) == ok);
+    REQUIRE(ledger_owner_is(UINT64_C(0x00101000), LAPISID_PAGE_FREE, shared) &&
+            ledger_owner_is(UINT64_C(0x00102fff), LAPISID_PAGE_FREE, shared));
+    REQUIRE(ledger_records[1].claim_pages == 0 && ledger_records[2].owner == LAPISID_PAGE_FREE);
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 2, LAPISID_PAGE_MSR_PERMISSION_MAP,
+            shared, &pa) == ok && pa == UINT64_C(0x00101000));
+    /* Releasing a per-LP claim resets the LP index too. */
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x00100000),
+            LAPISID_PAGE_CONTROL_PAGE, 0) == ok);
+    REQUIRE(ledger_owner_is(UINT64_C(0x00100000), LAPISID_PAGE_FREE, shared));
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == ok);
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 1, LAPISID_PAGE_CONTROL_PAGE,
+            0, &pa) == ok && pa == UINT64_C(0x00100000));
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == ok);
+    /* Every operation decodes the whole ledger first: damage in one claim
+     * stops claims, allocations, releases and queries everywhere, with no
+     * write. The third page of the IOPM claim as a claim start of its own: */
+    ledger_records[5].claim_pages = 1;
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == audit);
+    REQUIRE(ledger_release_fails(UINT64_C(0x00105000), LAPISID_PAGE_IO_PERMISSION_MAP, shared, audit) == 0);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00105000),
+            LAPISID_PAGE_IO_PERMISSION_MAP, shared, 1) == audit);
+    REQUIRE(ledger_release_fails(UINT64_C(0x00200000), LAPISID_PAGE_HYPERVISOR_IMAGE, shared, audit) == 0);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00200000),
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared, 4) == audit);
+    ledger_records[5].claim_pages = 0;
+    /* The last five pages of the image claim at 108000h as a claim the
+     * image rule would allow: */
+    ledger_records[10].claim_pages = 5;
+    REQUIRE(ledger_release_fails(UINT64_C(0x0010a000), LAPISID_PAGE_HYPERVISOR_IMAGE, shared, audit) == 0);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x0010a000),
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared, 5) == audit);
+    ledger_records[10].claim_pages = 0;
+    /* The second page of the MSRPM claim reading as free: it is neither
+     * claimed, nor allocated, nor reported free. */
+    ledger_records[2].owner = LAPISID_PAGE_FREE;
+    REQUIRE(ledger_claim_fails(UINT64_C(0x00102000), 1, LAPISID_PAGE_TRANSLATION_TABLE, shared, audit) == 0);
+    pa = UINT64_C(0x1234);
+    ledger_snapshot();
+    REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 1, LAPISID_PAGE_TRANSLATION_TABLE,
+            shared, &pa) == audit && pa == UINT64_C(0x1234));
+    REQUIRE(ledger_unchanged());
+    found_owner = (lapisid_page_owner)99;
+    found_lp = UINT32_C(0x1234);
+    REQUIRE(lapisid_page_ledger_lookup(&page_ledger, UINT64_C(0x00102000), &found_owner,
+            &found_lp) == audit && found_owner == (lapisid_page_owner)99 &&
+            found_lp == UINT32_C(0x1234));
+    ledger_records[2].owner = LAPISID_PAGE_MSR_PERMISSION_MAP;
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == ok);
+    /* An address outside every range names no record, even one whose page
+     * number is the index of a claim start: page 0 would be record 0, the
+     * VMCB claim of LP 0 at 100000h. */
+    REQUIRE(ledger_release_fails(UINT64_C(0), LAPISID_PAGE_CONTROL_PAGE, 0, audit) == 0);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0),
+            LAPISID_PAGE_CONTROL_PAGE, 0, 1) == audit);
+    found_owner = (lapisid_page_owner)99;
+    found_lp = UINT32_C(0x1234);
+    REQUIRE(lapisid_page_ledger_lookup(&page_ledger, UINT64_C(0), &found_owner,
+            &found_lp) == audit && found_owner == (lapisid_page_owner)99 &&
+            found_lp == UINT32_C(0x1234));
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00100000),
+            LAPISID_PAGE_CONTROL_PAGE, 0, 1) == ok);
+    return 0;
+}
+
+static int test_page_ledger_audit(void)
+{
+    const uint32_t shared = LAPISID_LP_INDEX_UNKNOWN;
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    lapisid_page_ledger unusable;
+    lapisid_page_owner owner = (lapisid_page_owner)99;
+    uint32_t lp = UINT32_C(0x1234);
+    REQUIRE(ledger_setup(LAPISID_BACKEND_SVM, 2) == ok);
+    /* Records 0-1 MSRPM, 2-4 IOPM, 5 VMCB LP 0, 6-8 stack LP 1, 14 table,
+     * one-page image claims at 15 and 27 that end their ranges, and a
+     * two-page image claim at 16-17. Record 28, past the ledger, looks like
+     * a continuation of the claim at 27. */
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00100000), 2,
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00102000), 3,
+            LAPISID_PAGE_IO_PERMISSION_MAP, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00105000), 1,
+            LAPISID_PAGE_CONTROL_PAGE, 0) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00106000), 3,
+            LAPISID_PAGE_HOST_STACK, 1) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x0010e000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x0010f000), 1,
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00203000), 1,
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00110000), 2,
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared) == ok);
+    ledger_records[28].owner = LAPISID_PAGE_HYPERVISOR_IMAGE;
+    ledger_records[28].claim_pages = 0;
+    ledger_records[28].reserved = 0;
+    ledger_records[28].logical_processor_index = shared;
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == ok);
+    ledger_snapshot();
+#define LEDGER_DAMAGE(statement) do { \
+    statement; \
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == audit); \
+    ledger_restore(); \
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == ok); \
+} while (0)
+    /* Free pages must be exactly free. */
+    LEDGER_DAMAGE(ledger_records[20].logical_processor_index = 0);
+    LEDGER_DAMAGE(ledger_records[20].claim_pages = 1);
+    LEDGER_DAMAGE(ledger_records[20].reserved = 1);
+    /* Claim starts: reserved clear, a count, and an owner from the table. */
+    LEDGER_DAMAGE(ledger_records[0].reserved = 1);
+    LEDGER_DAMAGE(ledger_records[2].claim_pages = 0);
+    LEDGER_DAMAGE(ledger_records[0].owner = 8);
+    LEDGER_DAMAGE(ledger_records[0].owner = 0xff);
+    /* Later pages continue their claim. */
+    LEDGER_DAMAGE(ledger_records[3].claim_pages = 1);
+    LEDGER_DAMAGE(ledger_records[17].claim_pages = 1); /* image: no claim limit */
+    LEDGER_DAMAGE(ledger_records[4].owner = LAPISID_PAGE_MSR_PERMISSION_MAP);
+    /* Claim limits hold over the whole ledger, to its last record: a second
+     * VMCB claim for LP 0 there. */
+    LEDGER_DAMAGE(ledger_records[27].owner = LAPISID_PAGE_CONTROL_PAGE;
+                  ledger_records[27].logical_processor_index = 0);
+    LEDGER_DAMAGE(ledger_records[7].logical_processor_index = 0);
+    LEDGER_DAMAGE(ledger_records[8].reserved = 1);
+    /* A count past the range end, even with the next range adjacent, and a
+     * count cut short so a continuation is left without its start. */
+    LEDGER_DAMAGE(ledger_records[15].claim_pages = 2);
+    LEDGER_DAMAGE(ledger_records[27].claim_pages = 2);
+    LEDGER_DAMAGE(ledger_records[6].claim_pages = 2);
+    /* Rules: sizes, scope and LP bound. */
+    LEDGER_DAMAGE((ledger_records[0].claim_pages = 1,
+                   ledger_records[1].claim_pages = 1));
+    LEDGER_DAMAGE((ledger_records[9].owner = LAPISID_PAGE_MSR_PERMISSION_MAP,
+                   ledger_records[9].claim_pages = 2,
+                   ledger_records[10].owner = LAPISID_PAGE_MSR_PERMISSION_MAP));
+    LEDGER_DAMAGE(ledger_records[5].logical_processor_index = 2);
+    LEDGER_DAMAGE(ledger_records[5].logical_processor_index = shared);
+    LEDGER_DAMAGE(ledger_records[14].logical_processor_index = 0);
+    LEDGER_DAMAGE(ledger_records[15].logical_processor_index = 1);
+    /* A second VMCB for LP 0, written behind the API. */
+    LEDGER_DAMAGE((ledger_records[20].owner = LAPISID_PAGE_CONTROL_PAGE,
+                   ledger_records[20].claim_pages = 1,
+                   ledger_records[20].logical_processor_index = 0));
+#undef LEDGER_DAMAGE
+    /* A second VMCB for LP 1 is not a duplicate. */
+    ledger_records[20].owner = LAPISID_PAGE_CONTROL_PAGE;
+    ledger_records[20].claim_pages = 1;
+    ledger_records[20].logical_processor_index = 1;
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == ok);
+    ledger_restore();
+    /* lookup refuses an owner outside the table and leaves outputs alone. */
+    ledger_records[5].owner = 8;
+    REQUIRE(lapisid_page_ledger_lookup(&page_ledger, UINT64_C(0x00105000), &owner,
+            &lp) == audit && owner == (lapisid_page_owner)99 && lp == UINT32_C(0x1234));
+    ledger_restore();
+    REQUIRE(lapisid_page_ledger_lookup(&page_ledger, UINT64_C(0x00118000), &owner,
+            &lp) == audit && owner == (lapisid_page_owner)99 && lp == UINT32_C(0x1234));
+    REQUIRE(lapisid_page_ledger_lookup(&page_ledger, UINT64_C(0x000fffff), &owner,
+            &lp) == audit);
+    REQUIRE(lapisid_page_ledger_lookup(&page_ledger, UINT64_C(0x00105000),
+            (lapisid_page_owner *)0, &lp) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_page_ledger_lookup(&page_ledger, UINT64_C(0x00105000), &owner,
+            (uint32_t *)0) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_page_ledger_lookup(&page_ledger, UINT64_C(0x00105fff), &owner,
+            &lp) == ok && owner == LAPISID_PAGE_CONTROL_PAGE && lp == 0);
+    /* Unusable ledgers. */
+    REQUIRE(lapisid_page_ledger_audit((const lapisid_page_ledger *)0) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    unusable = page_ledger;
+    unusable.initialized = 0;
+    REQUIRE(lapisid_page_ledger_audit(&unusable) == LAPISID_STATUS_INVALID_ARGUMENT);
+    unusable = page_ledger;
+    unusable.records = (lapisid_page_record *)0;
+    REQUIRE(lapisid_page_ledger_audit(&unusable) == LAPISID_STATUS_INVALID_ARGUMENT);
+    unusable = page_ledger;
+    unusable.range_count = 0;
+    REQUIRE(lapisid_page_ledger_audit(&unusable) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_page_ledger_lookup(&unusable, UINT64_C(0x00105000), &owner,
+            &lp) == LAPISID_STATUS_INVALID_ARGUMENT);
+    /* Every operation re-checks the header against what
+     * lapisid_page_ledger_initialize writes; any other header could index
+     * records past the ledger's, so it is INVALID_ARGUMENT. */
+#define LEDGER_HEADER_DAMAGE(statement) do { \
+    uint64_t damaged_pa = UINT64_C(0x1234); \
+    lapisid_page_owner damaged_owner = (lapisid_page_owner)99; \
+    uint32_t damaged_lp = UINT32_C(0x1234); \
+    unusable = page_ledger; \
+    statement; \
+    REQUIRE(lapisid_page_ledger_audit(&unusable) == LAPISID_STATUS_INVALID_ARGUMENT); \
+    REQUIRE(lapisid_page_ledger_check_claim(&unusable, UINT64_C(0x00105000), \
+            LAPISID_PAGE_CONTROL_PAGE, 0, 1) == LAPISID_STATUS_INVALID_ARGUMENT); \
+    REQUIRE(lapisid_page_ledger_claim(&unusable, UINT64_C(0x00109000), 1, \
+            LAPISID_PAGE_CONTROL_PAGE, 1) == LAPISID_STATUS_INVALID_ARGUMENT); \
+    REQUIRE(lapisid_page_ledger_allocate(&unusable, 1, \
+            LAPISID_PAGE_TRANSLATION_TABLE, shared, &damaged_pa) == \
+            LAPISID_STATUS_INVALID_ARGUMENT && damaged_pa == UINT64_C(0x1234)); \
+    REQUIRE(lapisid_page_ledger_release(&unusable, UINT64_C(0x00105000), \
+            LAPISID_PAGE_CONTROL_PAGE, 0) == LAPISID_STATUS_INVALID_ARGUMENT); \
+    REQUIRE(lapisid_page_ledger_lookup(&unusable, UINT64_C(0x00105000), \
+            &damaged_owner, &damaged_lp) == LAPISID_STATUS_INVALID_ARGUMENT && \
+            damaged_owner == (lapisid_page_owner)99 && \
+            damaged_lp == UINT32_C(0x1234)); \
+    REQUIRE(ledger_unchanged()); \
+} while (0)
+    /* With the intact header each of those calls succeeds and writes. */
+    ledger_snapshot();
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x00105000),
+            LAPISID_PAGE_CONTROL_PAGE, 0, 1) == ok);
+    {
+        uint64_t intact_pa = 0;
+        REQUIRE(lapisid_page_ledger_lookup(&page_ledger, UINT64_C(0x00105000),
+                &owner, &lp) == ok && owner == LAPISID_PAGE_CONTROL_PAGE && lp == 0);
+        REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x00109000), 1,
+                LAPISID_PAGE_CONTROL_PAGE, 1) == ok);
+        REQUIRE(lapisid_page_ledger_allocate(&page_ledger, 1,
+                LAPISID_PAGE_TRANSLATION_TABLE, shared, &intact_pa) == ok &&
+                intact_pa == UINT64_C(0x0010a000));
+        REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x00105000),
+                LAPISID_PAGE_CONTROL_PAGE, 0) == ok);
+    }
+    ledger_restore();
+    LEDGER_HEADER_DAMAGE(unusable.initialized = 2);
+    LEDGER_HEADER_DAMAGE(unusable.backend = (lapisid_backend)0);
+    LEDGER_HEADER_DAMAGE(unusable.backend = (lapisid_backend)3);
+    LEDGER_HEADER_DAMAGE(unusable.physical_address_bits = 0);
+    LEDGER_HEADER_DAMAGE(unusable.physical_address_bits = 53);
+    LEDGER_HEADER_DAMAGE(unusable.physical_address_bits = 21);
+    LEDGER_HEADER_DAMAGE(unusable.logical_processor_count = 0);
+    LEDGER_HEADER_DAMAGE(unusable.logical_processor_count = LAPISID_LP_MAX_COUNT + 1u);
+    LEDGER_HEADER_DAMAGE(unusable.range_count = 2);
+    LEDGER_HEADER_DAMAGE(unusable.range_count = 4);
+    LEDGER_HEADER_DAMAGE(unusable.range_count = LAPISID_MAX_PROTECTED_RANGES + 1u);
+    LEDGER_HEADER_DAMAGE(unusable.ranges[1].base += UINT64_C(0x800));
+    LEDGER_HEADER_DAMAGE(unusable.ranges[1].base = UINT64_C(0x0010f000));
+    LEDGER_HEADER_DAMAGE(unusable.ranges[1].base = UINT64_C(0x000f0000));
+    LEDGER_HEADER_DAMAGE(unusable.ranges[2].size = 0);
+    LEDGER_HEADER_DAMAGE(unusable.ranges[2].size = UINT64_C(0x4800));
+    LEDGER_HEADER_DAMAGE(unusable.ranges[2].size = UINT64_C(0x5000));
+    LEDGER_HEADER_DAMAGE(unusable.first_record[0] = 1);
+    LEDGER_HEADER_DAMAGE(unusable.first_record[2] = 23);
+    LEDGER_HEADER_DAMAGE(unusable.record_count = 27);
+    LEDGER_HEADER_DAMAGE(unusable.record_count = 29);
+    /* No ranges and no records at all is not a header initialize writes. */
+    LEDGER_HEADER_DAMAGE(unusable.range_count = 0; unusable.record_count = 0);
+#undef LEDGER_HEADER_DAMAGE
+    /* 22 bits still hold every range. */
+    unusable = page_ledger;
+    unusable.physical_address_bits = 22;
+    REQUIRE(lapisid_page_ledger_audit(&unusable) == ok);
+    return 0;
+}
+
+/* A builder over two protected ranges, 16 pages at 128 MiB and 4 pages at
+ * 144 MiB, with its four tables in the first four pages. */
+static lapisid_status setup_owned_translation(translation_fixture *fixture,
+    lapisid_backend backend, int swap_ranges)
+{
+    size_t i;
+    memset(fixture, 0, sizeof(*fixture));
+    fixture->ranges[0].base = UINT64_C(0x08000000);
+    fixture->ranges[0].size = UINT64_C(0x00010000);
+    fixture->ranges[1].base = UINT64_C(0x09000000);
+    fixture->ranges[1].size = UINT64_C(0x00004000);
+    if (swap_ranges) {
+        const lapisid_protected_range first = fixture->ranges[0];
+        fixture->ranges[0] = fixture->ranges[1];
+        fixture->ranges[1] = first;
+    }
+    for (i = 0; i < LAPISID_TRANSLATION_TABLE_COUNT; ++i) {
+        fixture->locations[i].table = &fixture->tables[i];
+        fixture->locations[i].physical_address =
+            UINT64_C(0x08000000) + UINT64_C(0x1000) * i;
+    }
+    return lapisid_translation_builder_initialize(fixture->locations,
+        LAPISID_TRANSLATION_TABLE_COUNT, fixture->records, 16,
+        fixture->ranges, 2, backend, &fixture->builder);
+}
+
+static lapisid_status owned_ledger_setup_bits(const translation_fixture *fixture,
+    lapisid_backend backend, uint32_t physical_address_bits)
+{
+    lapisid_status status;
+    uint32_t i;
+    memset(&page_ledger, 0, sizeof(page_ledger));
+    status = lapisid_page_ledger_initialize(fixture->ranges, 2, backend,
+        physical_address_bits, 2, ledger_records, 20, &page_ledger);
+    for (i = 0; status == LAPISID_STATUS_OK && i < LAPISID_TRANSLATION_TABLE_COUNT; ++i)
+        status = lapisid_page_ledger_claim(&page_ledger,
+            UINT64_C(0x08000000) + UINT64_C(0x1000) * i, 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, LAPISID_LP_INDEX_UNKNOWN);
+    return status;
+}
+
+static lapisid_status owned_ledger_setup(const translation_fixture *fixture,
+                                         lapisid_backend backend)
+{
+    return owned_ledger_setup_bits(fixture, backend, 48);
+}
+
+/* An SVM owned_ledger_setup at the given width, plus the MSRPM, IOPM and
+ * LP 0 VMCB claims of the VMCB layout used below. */
+static lapisid_status owned_vmcb_ledger_setup(const translation_fixture *fixture,
+                                              uint32_t physical_address_bits)
+{
+    lapisid_status status = owned_ledger_setup_bits(fixture,
+        LAPISID_BACKEND_SVM, physical_address_bits);
+    if (status == LAPISID_STATUS_OK)
+        status = lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x08004000), 2,
+            LAPISID_PAGE_MSR_PERMISSION_MAP, LAPISID_LP_INDEX_UNKNOWN);
+    if (status == LAPISID_STATUS_OK)
+        status = lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x08006000), 3,
+            LAPISID_PAGE_IO_PERMISSION_MAP, LAPISID_LP_INDEX_UNKNOWN);
+    if (status == LAPISID_STATUS_OK)
+        status = lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x08009000), 1,
+            LAPISID_PAGE_CONTROL_PAGE, 0);
+    return status;
+}
+
+static int test_page_ledger_translation_and_vmcb(void)
+{
+    static translation_fixture fixture;
+    static translation_fixture other;
+    const uint32_t shared = LAPISID_LP_INDEX_UNKNOWN;
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    lapisid_translation_builder unbuilt;
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_vmcb_control_layout layout;
+    lapisid_vmcb_control_layout wrong;
+    lapisid_protected_range intruder_range;
+    lapisid_page_ledger damaged_header;
+    uint32_t position;
+    uint32_t entry;
+    REQUIRE(setup_owned_translation(&fixture, LAPISID_BACKEND_SVM, 0) == ok);
+    REQUIRE(owned_ledger_setup(&fixture, LAPISID_BACKEND_SVM) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == ok);
+    /* Each table must be a TRANSLATION_TABLE page, and no other page is. */
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x08002000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x08002000), 1,
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x08002000),
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x08002000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x09003000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x09003000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == ok);
+    /* The last table moved: four table pages, one not the builder's. */
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x08003000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x09003000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x09003000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x08003000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == ok);
+    /* So is the root: four table pages, the root's not among them. */
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x08000000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x09003000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x09003000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x08000000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == ok);
+    /* A table record with an LP index, written behind the API. */
+    ledger_snapshot();
+    ledger_records[0].logical_processor_index = 0;
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    ledger_restore();
+    /* Backend and protected ranges must equal the ledger's, in order. */
+    REQUIRE(setup_owned_translation(&other, LAPISID_BACKEND_VMX, 0) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &other.builder) == audit);
+    REQUIRE(setup_owned_translation(&other, LAPISID_BACKEND_SVM, 1) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &other.builder) == audit);
+    REQUIRE(setup_owned_translation(&other, LAPISID_BACKEND_SVM, 0) == ok);
+    other.builder.protected_range_count = 1;
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &other.builder) == audit);
+    REQUIRE(setup_owned_translation(&other, LAPISID_BACKEND_SVM, 0) == ok);
+    other.builder.protected_ranges[1].size = UINT64_C(0x00003000);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &other.builder) == audit);
+    REQUIRE(setup_owned_translation(&other, LAPISID_BACKEND_SVM, 0) == ok);
+    other.builder.protected_ranges[1].base = UINT64_C(0x0a000000);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &other.builder) == audit);
+    /* Range 0, which holds the tables, compares the same way: one more page,
+     * then the same pages from one page lower. */
+    REQUIRE(setup_owned_translation(&other, LAPISID_BACKEND_SVM, 0) == ok);
+    other.builder.protected_ranges[0].size = UINT64_C(0x00011000);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &other.builder) == audit);
+    other.builder.protected_ranges[0].base = UINT64_C(0x07fff000);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &other.builder) == audit);
+    unbuilt = fixture.builder;
+    unbuilt.initialized = 0;
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &unbuilt) == invalid);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger,
+            (const lapisid_translation_builder *)0) == invalid);
+    REQUIRE(lapisid_page_ledger_check_translation((const lapisid_page_ledger *)0,
+            &fixture.builder) == invalid);
+
+    /* VMCB pages: MSRPM 4-5, IOPM 6-8, VMCB LP 0 at 9, LP 1 at 10, the host
+     * save area of LP 0 at 11. */
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x08004000), 2,
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x08006000), 3,
+            LAPISID_PAGE_IO_PERMISSION_MAP, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x08009000), 1,
+            LAPISID_PAGE_CONTROL_PAGE, 0) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x0800a000), 1,
+            LAPISID_PAGE_CONTROL_PAGE, 1) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x0800b000), 1,
+            LAPISID_PAGE_HOST_STATE, 0) == ok);
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == ok);
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x0800b000),
+            LAPISID_PAGE_HOST_STATE, 0, 1) == ok);
+    memset(&layout, 0, sizeof(layout));
+    layout.vmcb_pa = UINT64_C(0x08009000);
+    layout.msrpm_pa = UINT64_C(0x08004000);
+    layout.iopm_pa = UINT64_C(0x08006000);
+    layout.nested_cr3_pa = UINT64_C(0x08000000);
+    layout.guest_asid = 1;
+    ledger_snapshot();
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == ok);
+    REQUIRE(ledger_unchanged());
+    /* A ledger header initialize could not have written is
+     * INVALID_ARGUMENT here too, as in every ledger operation, even while
+     * the builder still matches the ledger's ranges. */
+    damaged_header = page_ledger;
+    damaged_header.record_count += 1u;
+    REQUIRE(lapisid_page_ledger_check_translation(&damaged_header, &fixture.builder) == invalid);
+    REQUIRE(lapisid_vmcb_check_ownership(&damaged_header, &fixture.builder, &layout, 0) == invalid);
+    damaged_header = page_ledger;
+    damaged_header.first_record[1] += 1u;
+    REQUIRE(lapisid_page_ledger_check_translation(&damaged_header, &fixture.builder) == invalid);
+    damaged_header = page_ledger;
+    damaged_header.ranges[1].size += UINT64_C(0x1000);
+    REQUIRE(lapisid_page_ledger_check_translation(&damaged_header, &fixture.builder) == invalid);
+    damaged_header = page_ledger;
+    damaged_header.initialized = 2;
+    REQUIRE(lapisid_page_ledger_check_translation(&damaged_header, &fixture.builder) == invalid);
+    REQUIRE(lapisid_vmcb_check_ownership(&damaged_header, &fixture.builder, &layout, 0) == invalid);
+    /* The same for the other header fields initialize checks: the backend,
+     * the width, the LP count, no ranges at all, a range that overlaps the
+     * one before it while the record total still matches, and no record
+     * array. */
+    damaged_header = page_ledger;
+    damaged_header.backend = (lapisid_backend)0;
+    REQUIRE(lapisid_page_ledger_check_translation(&damaged_header, &fixture.builder) == invalid);
+    damaged_header = page_ledger;
+    damaged_header.physical_address_bits = 53;
+    REQUIRE(lapisid_page_ledger_check_translation(&damaged_header, &fixture.builder) == invalid);
+    damaged_header = page_ledger;
+    damaged_header.logical_processor_count = 0;
+    REQUIRE(lapisid_page_ledger_check_translation(&damaged_header, &fixture.builder) == invalid);
+    damaged_header = page_ledger;
+    damaged_header.range_count = 0;
+    damaged_header.record_count = 0;
+    REQUIRE(lapisid_page_ledger_check_translation(&damaged_header, &fixture.builder) == invalid);
+    damaged_header = page_ledger;
+    damaged_header.ranges[1].base = UINT64_C(0x08008000);
+    REQUIRE(lapisid_page_ledger_check_translation(&damaged_header, &fixture.builder) == invalid);
+    damaged_header = page_ledger;
+    damaged_header.records = (lapisid_page_record *)0;
+    REQUIRE(lapisid_page_ledger_check_translation(&damaged_header, &fixture.builder) == invalid);
+    REQUIRE(ledger_unchanged());
+    /* The layout is also a valid control layout for the gate's capability. */
+    REQUIRE(vmcb_test_capabilities(&capability, &legacy) == 0);
+    REQUIRE(lapisid_vmcb_initialize_control(&capability, &layout, &vmcb_page) == ok &&
+            lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == ok);
+    /* check_translation audits the builder's tables against its mapping
+     * log: a leaf retargeted at a protected page, or a leaf the log lacks,
+     * is refused there and by check_ownership. */
+    REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder, 0,
+            UINT64_C(0x10000000), LAPISID_MEMORY_READ | LAPISID_MEMORY_WRITE,
+            6, 0) == ok);
+    REQUIRE(fixture.tables[3].entries[0] != 0);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == ok);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == ok);
+    fixture.tables[3].entries[0] ^= UINT64_C(0x10000000) ^ UINT64_C(0x08009000);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == audit);
+    fixture.tables[3].entries[0] ^= UINT64_C(0x10000000) ^ UINT64_C(0x08009000);
+    fixture.tables[3].entries[0] ^= UINT64_C(0x10000000) ^ UINT64_C(0x08000000);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    fixture.tables[3].entries[0] ^= UINT64_C(0x10000000) ^ UINT64_C(0x08000000);
+    fixture.tables[3].entries[1] = fixture.tables[3].entries[0] ^
+        (UINT64_C(0x10000000) ^ UINT64_C(0x08004000));
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == audit);
+    fixture.tables[3].entries[1] = 0;
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == ok);
+    /* A malformed builder is INVALID_ARGUMENT, as in its own audit. */
+    unbuilt = fixture.builder;
+    unbuilt.initialized = 7;
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &unbuilt) == invalid);
+    unbuilt = fixture.builder;
+    unbuilt.table_count = 0;
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &unbuilt) == invalid);
+    unbuilt = fixture.builder;
+    unbuilt.mappings = (lapisid_mapping_record *)0;
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &unbuilt) == invalid);
+    unbuilt = fixture.builder;
+    unbuilt.tables[0].table = (lapisid_translation_table *)0;
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &unbuilt) == invalid);
+    unbuilt = fixture.builder;
+    unbuilt.tables[1].physical_address = unbuilt.tables[0].physical_address;
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &unbuilt) == invalid);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &unbuilt, &layout, 0) == invalid);
+    /* The four tables belong to one builder. A second builder over the
+     * same tables, protecting only the table pages, maps LP 0's VMCB page
+     * into them; the first builder's audit finds the leaf it never wrote. */
+    intruder_range.base = UINT64_C(0x08000000);
+    intruder_range.size = UINT64_C(0x00004000);
+    REQUIRE(lapisid_translation_builder_initialize(fixture.locations,
+            LAPISID_TRANSLATION_TABLE_COUNT, other.records, 16, &intruder_range,
+            1, LAPISID_BACKEND_SVM, &other.builder) == ok);
+    REQUIRE(lapisid_translation_builder_map_4k(&other.builder, UINT64_C(0x1000),
+            UINT64_C(0x08009000), LAPISID_MEMORY_READ | LAPISID_MEMORY_WRITE,
+            6, 0) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &other.builder) == audit);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == audit);
+    REQUIRE(setup_owned_translation(&fixture, LAPISID_BACKEND_SVM, 0) == ok);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == ok);
+    /* Another LP's VMCB, or LP 0's VMCB for LP 1, is refused. */
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 1) == audit);
+    wrong = layout;
+    wrong.vmcb_pa = UINT64_C(0x0800a000);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 1) == ok);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == audit);
+    /* nCR3 must be the root table, not another table page. */
+    wrong = layout;
+    wrong.nested_cr3_pa = UINT64_C(0x08001000);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == audit);
+    /* The VMCB on the host save area, a free page, unprotected memory, or
+     * unaligned. */
+    wrong = layout;
+    wrong.vmcb_pa = UINT64_C(0x0800b000);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == audit);
+    wrong.vmcb_pa = UINT64_C(0x0800c000);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == audit);
+    wrong.vmcb_pa = UINT64_C(0x10000000);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == audit);
+    wrong.vmcb_pa = UINT64_C(0x08009800);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == invalid);
+    /* Alignment is judged before ownership, whatever else is wrong: an
+     * unaligned address is INVALID_ARGUMENT even with nCR3 off the root or
+     * for an LP that owns no VMCB here. */
+    wrong.nested_cr3_pa = UINT64_C(0x08001000);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == invalid);
+    wrong = layout;
+    wrong.nested_cr3_pa += UINT64_C(0x800);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == invalid);
+    wrong.nested_cr3_pa = layout.nested_cr3_pa | UINT64_C(0x8);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == invalid);
+    wrong = layout;
+    wrong.msrpm_pa += UINT64_C(0x800);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 1) == invalid);
+    wrong = layout;
+    wrong.iopm_pa += UINT64_C(0x10);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 1) == invalid);
+    /* The maps must start at their claims: the MSRPM's second page, the
+     * IOPM pointing at the MSRPM, the MSRPM pointing at the IOPM. */
+    wrong = layout;
+    wrong.msrpm_pa = UINT64_C(0x08005000);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == audit);
+    wrong = layout;
+    wrong.iopm_pa = UINT64_C(0x08004000);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == audit);
+    wrong = layout;
+    wrong.msrpm_pa = UINT64_C(0x08006000);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == audit);
+    /* After the MSRPM is released the layout is no longer backed. */
+    REQUIRE(lapisid_page_ledger_release(&page_ledger, UINT64_C(0x08004000),
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared) == ok);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == audit);
+    REQUIRE(lapisid_page_ledger_claim(&page_ledger, UINT64_C(0x08004000), 2,
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared) == ok);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == ok);
+    /* check_ownership audits the whole ledger, claim limits included: a
+     * second VMCB for LP 1, written behind the API, refuses LP 0's layout
+     * too, though LP 0's own claims are intact. */
+    ledger_snapshot();
+    ledger_records[12].owner = LAPISID_PAGE_CONTROL_PAGE;
+    ledger_records[12].claim_pages = 1;
+    ledger_records[12].logical_processor_index = 1;
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x08009000),
+            LAPISID_PAGE_CONTROL_PAGE, 0, 1) == ok);
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == audit);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == audit);
+    /* Alignment is still judged first: with that ledger an unaligned nCR3,
+     * MSRPM, IOPM or VMCB is INVALID_ARGUMENT. */
+    wrong = layout;
+    wrong.nested_cr3_pa += UINT64_C(0x800);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == invalid);
+    wrong = layout;
+    wrong.msrpm_pa += UINT64_C(0x800);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == invalid);
+    wrong = layout;
+    wrong.vmcb_pa += UINT64_C(0x800);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == invalid);
+    wrong = layout;
+    wrong.iopm_pa += UINT64_C(0x10);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &wrong, 0) == invalid);
+    ledger_restore();
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == ok);
+    /* A builder that is not bound to the ledger fails first, after the
+     * alignment check. */
+    REQUIRE(setup_owned_translation(&other, LAPISID_BACKEND_SVM, 1) == ok);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &other.builder, &layout, 0) == audit);
+    wrong = layout;
+    wrong.iopm_pa += UINT64_C(0x10);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &other.builder, &wrong, 0) == invalid);
+    wrong = layout;
+    wrong.nested_cr3_pa |= UINT64_C(0x8);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &other.builder, &wrong, 0) == invalid);
+    /* A VMX ledger and builder are bound to each other but are not SVM. */
+    REQUIRE(setup_owned_translation(&other, LAPISID_BACKEND_VMX, 0) == ok);
+    REQUIRE(owned_ledger_setup(&other, LAPISID_BACKEND_VMX) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &other.builder) == ok);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &other.builder, &layout, 0) == audit);
+    /* Even with SVM-sized maps and a VMCB written into its records behind
+     * the API, a VMX ledger is refused: under the VMX rules those records
+     * do not decode, so check_claim and the audit refuse them as well. */
+    ledger_records[4].owner = LAPISID_PAGE_MSR_PERMISSION_MAP;
+    ledger_records[4].claim_pages = 2;
+    ledger_records[5].owner = LAPISID_PAGE_MSR_PERMISSION_MAP;
+    ledger_records[6].owner = LAPISID_PAGE_IO_PERMISSION_MAP;
+    ledger_records[6].claim_pages = 3;
+    ledger_records[7].owner = LAPISID_PAGE_IO_PERMISSION_MAP;
+    ledger_records[8].owner = LAPISID_PAGE_IO_PERMISSION_MAP;
+    ledger_records[9].owner = LAPISID_PAGE_CONTROL_PAGE;
+    ledger_records[9].claim_pages = 1;
+    ledger_records[9].logical_processor_index = 0;
+    REQUIRE(lapisid_page_ledger_check_claim(&page_ledger, UINT64_C(0x08004000),
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared, 2) == audit);
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == audit);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &other.builder, &layout, 0) == audit);
+    REQUIRE(lapisid_vmcb_check_ownership((const lapisid_page_ledger *)0,
+            &fixture.builder, &layout, 0) == invalid);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger,
+            (const lapisid_translation_builder *)0, &layout, 0) == invalid);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder,
+            (const lapisid_vmcb_control_layout *)0, 0) == invalid);
+
+    /* Memory encryption with the C-bit at 47, which the gate accepts
+     * (physical width 48, reduction 5, effective width 43; Fn8000_001F_EBX
+     * 16Fh). The C-bit may be a physical address bit, and entries with it
+     * set and clear map the same physical page (APM Vol. 2 sections 7.10.4,
+     * 7.10.6 and 7.10.8), so 800008009000h is LP 0's VMCB page. The builder
+     * compares whole addresses with its ranges and maps it; a ledger at the
+     * effective width refuses it. Without memory encryption the ledger
+     * spans 48 bits, bit 47 is an address bit, and the page lies outside
+     * the ranges, as long as SYSCFG keeps memory encryption off (vmcb.h
+     * requires the runtime to intercept SYSCFG writes). */
+    REQUIRE(setup_owned_translation(&fixture, LAPISID_BACKEND_SVM, 0) == ok);
+    REQUIRE(owned_vmcb_ledger_setup(&fixture, 43) == ok);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == ok);
+    REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder, 0,
+            UINT64_C(0x0000800008009000), LAPISID_MEMORY_READ | LAPISID_MEMORY_WRITE,
+            6, 0) == ok);
+    REQUIRE(lapisid_translation_builder_audit(&fixture.builder) == ok);
+    REQUIRE(lapisid_page_ledger_audit(&page_ledger) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == audit);
+    REQUIRE(owned_vmcb_ledger_setup(&fixture, 48) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == ok);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == ok);
+    /* At 43 bits the highest page below 2^43 passes and 2^43 itself does
+     * not, and an older mapping at 2^43 is still refused after a newer
+     * in-width one. */
+    REQUIRE(setup_owned_translation(&fixture, LAPISID_BACKEND_SVM, 0) == ok);
+    REQUIRE(owned_vmcb_ledger_setup(&fixture, 43) == ok);
+    REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder, 0,
+            UINT64_C(0x000007fffffff000), LAPISID_MEMORY_READ, 6, 0) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == ok);
+    REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder, UINT64_C(0x1000),
+            UINT64_C(0x0000080000000000), LAPISID_MEMORY_READ, 6, 0) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder, UINT64_C(0x2000),
+            UINT64_C(0x000007ffffffe000), LAPISID_MEMORY_READ, 6, 0) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    REQUIRE(lapisid_vmcb_check_ownership(&page_ledger, &fixture.builder, &layout, 0) == audit);
+    /* In a log of six mappings, one at 2^43 is refused at every position,
+     * with in-width mappings before and after it; the six in-width
+     * mappings alone pass. */
+    for (position = 0; position <= 6u; ++position) {
+        REQUIRE(setup_owned_translation(&fixture, LAPISID_BACKEND_SVM, 0) == ok);
+        REQUIRE(owned_vmcb_ledger_setup(&fixture, 43) == ok);
+        for (entry = 0; entry < 6u; ++entry) {
+            REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder,
+                    UINT64_C(0x1000) * entry, entry == position ?
+                    UINT64_C(0x0000080000000000) :
+                    UINT64_C(0x000007fffffff000) - UINT64_C(0x1000) * entry,
+                    LAPISID_MEMORY_READ, 6, 0) == ok);
+        }
+        REQUIRE(lapisid_page_ledger_check_translation(&page_ledger,
+                &fixture.builder) == (position < 6u ? audit : ok));
+    }
+    /* The width check binds VMX ledgers too: at 46 bits the highest page
+     * below 2^46 passes and 2^46 does not. */
+    REQUIRE(setup_owned_translation(&fixture, LAPISID_BACKEND_VMX, 0) == ok);
+    REQUIRE(owned_ledger_setup_bits(&fixture, LAPISID_BACKEND_VMX, 46) == ok);
+    REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder, 0,
+            UINT64_C(0x00003ffffffff000), LAPISID_MEMORY_READ, 6, 0) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == ok);
+    REQUIRE(lapisid_translation_builder_map_4k(&fixture.builder, UINT64_C(0x1000),
+            UINT64_C(0x0000400000000000), LAPISID_MEMORY_READ, 6, 0) == ok);
+    REQUIRE(lapisid_page_ledger_check_translation(&page_ledger, &fixture.builder) == audit);
+    return 0;
+}
+
 static int test_latency_policy(void)
 {
     uint64_t samples[LAPISID_LATENCY_SAMPLE_COUNT];
@@ -1074,12 +4955,34 @@ int main(void)
     REQUIRE(test_translation_ept_mappings() == 0);
     REQUIRE(test_translation_bounds_and_wx() == 0);
     REQUIRE(test_translation_npt_mappings() == 0);
+    REQUIRE(test_translation_npt_leaf_permissions() == 0);
     REQUIRE(test_translation_invalidation_policy() == 0);
     REQUIRE(test_lp_state_validation() == 0);
     REQUIRE(test_lp_state_partial_rollback() == 0);
     REQUIRE(test_lp_state_all_lp_rollback_and_retry() == 0);
+    REQUIRE(test_lp_state_retry_keeps_active_count() == 0);
+    REQUIRE(test_svm_capability_constants() == 0);
+    REQUIRE(test_svm_capability_gate() == 0);
+    REQUIRE(test_svm_capability_gate_per_lp() == 0);
+    REQUIRE(test_svm_capability_gate_review() == 0);
+    REQUIRE(test_svm_capability_gate_lab_model() == 0);
+    REQUIRE(test_svm_capability_gate_rules() == 0);
+    REQUIRE(test_svm_capability_gate_topology() == 0);
+    REQUIRE(test_vmcb_control_initialize() == 0);
+    REQUIRE(test_vmcb_control_check() == 0);
+    REQUIRE(test_svm_permission_map_layout() == 0);
+    REQUIRE(test_svm_msrpm_image() == 0);
+    REQUIRE(test_svm_msrpm_floor() == 0);
+    REQUIRE(test_svm_iopm_image() == 0);
+    REQUIRE(test_svm_permission_map_arguments() == 0);
+    REQUIRE(test_svm_permission_maps_with_vmcb() == 0);
+    REQUIRE(test_page_ledger_initialize() == 0);
+    REQUIRE(test_page_ledger_claim() == 0);
+    REQUIRE(test_page_ledger_allocate_release() == 0);
+    REQUIRE(test_page_ledger_audit() == 0);
+    REQUIRE(test_page_ledger_translation_and_vmcb() == 0);
     REQUIRE(test_latency_policy() == 0);
     REQUIRE(test_uefi_exit_status() == 0);
-    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, latency statistics/budget and UEFI exit status (not hardware activation)");
+    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, latency statistics/budget and UEFI exit status (not hardware activation)");
     return 0;
 }

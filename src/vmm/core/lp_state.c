@@ -149,12 +149,16 @@ lapisid_status lapisid_lp_group_rollback(
             continue;
         status = cleanup(i - 1u, state, context);
         if (status != LAPISID_STATUS_OK) {
+            /* Rewriting the phase would otherwise lose that this LP was
+             * launched; it stays counted as active until released. */
+            if (state->phase == LAPISID_LP_ACTIVE)
+                state->rollback_was_active = 1u;
             state->phase = LAPISID_LP_CLEANUP_FAILED;
             if (first_cleanup_failure == LAPISID_STATUS_OK)
                 first_cleanup_failure = status;
             continue;
         }
-        if (state->phase == LAPISID_LP_ACTIVE)
+        if (state->phase == LAPISID_LP_ACTIVE || state->rollback_was_active != 0u)
             group->active_count--;
         group->prepared_count--;
         clear_lp_state(state, i - 1u, group->backend);

@@ -55,6 +55,8 @@ Tabel memiliki tepat 256 entri per leaf. Isinya bukan selalu nol dan bukan seked
 - `IA32_APIC_BASE`, `IA32_FIXED_CTR_CTRL`, `IA32_PERF_GLOBAL_CTRL` → `AUDIT_REQUIRED`.
 - Index lain → `UNSUPPORTED` sampai modelnya ditambahkan.
 
+Pada SVM, `src/vmm/svm/permission_maps.c` membangun MSRPM yang meng-intercept setiap RDMSR dan WRMSR guest di CPL 0. MSR di luar ketiga range MSRPM, termasuk `0x40000000..0x400000ff`, selalu exit di bawah MSR_PROT bila akses lolos #GP CPL; di CPL > 0 guest menerima #GP tanpa exit, sama seperti native. Belum ada MSR yang dilewatkan. Handler exit MSR belum ada, jadi setiap exit MSR menghentikan aktivasi. Passthrough kelak hanya per MSR, setelah biaya handler diukur dan audit per model/microcode, dan tidak boleh menyentuh lantai di `docs/18` §8.4.
+
 Implementasi berikutnya:
 
 1. Bangun tabel MSR per backend mencakup index, read/write exit, sumber nilai, mask writable, dan fault semantics.

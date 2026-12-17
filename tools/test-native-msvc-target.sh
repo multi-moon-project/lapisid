@@ -22,8 +22,12 @@ for src in \
     vmm/core/lp_state.c \
     vmm/vmx/vmx_backend.c \
     vmm/svm/svm_backend.c \
+    vmm/svm/svm_capability.c \
+    vmm/svm/vmcb.c \
+    vmm/svm/permission_maps.c \
     vmm/ept_npt/memory_isolation.c \
     vmm/ept_npt/translation_builder.c \
+    vmm/ept_npt/page_ownership.c \
     vmm/vmexit/dispatch_policy.c \
     vmm/vmexit/latency_policy.c \
     tpm/identity_mediator/tpm_command_policy.c \

@@ -13,6 +13,7 @@ Tanggal implementasi host-side: 2026-12-15. Dokumen ini menjelaskan model dan te
 - Grup menjadi `ACTIVE` hanya setelah semua LP ditandai aktif. Tidak ada fungsi tersebut yang mengeksekusi VM-entry.
 - Pada kegagalan, rollback mengunjungi semua record yang belum dibersihkan dalam urutan LP terbalik. Kegagalan cleanup satu LP tidak melewatkan LP lain.
 - Record dengan cleanup gagal tetap menyimpan resource untuk retry. Status `ROLLED_BACK` hanya diberikan setelah seluruh resource selesai dibersihkan. Penyebab launch awal dan LP yang gagal tidak ditimpa kegagalan cleanup.
+- `prepared_count` dan `active_count` menggambarkan record yang masih dipegang. LP yang aktif ketika cleanup-nya gagal tetap dihitung aktif (`rollback_was_active`) sampai cleanup berikutnya untuk LP itu berhasil, juga melintasi beberapa retry; LP yang hanya prepared tidak mengurangi `active_count`.
 
 Callback cleanup adalah boundary operasi backend. Coordinator host-side ini tidak menyediakan IPI, rendezvous, VMXOFF, pengosongan VMCS/VMCB atau pemulihan state prosesor. Runtime masih harus mengimplementasikan operasi itu dan menyinkronkan seluruh LP; pemanggilan fungsi model dengan callback sintetis bukan bukti rollback hardware.
 
@@ -24,6 +25,8 @@ Callback cleanup adalah boundary operasi backend. Coordinator host-side ini tida
 - Tepat empat physical table 4-KiB-aligned disediakan caller; tidak ada allocator atau ekspansi implisit. Mapping yang melebihi budget gagal sebelum mengubah tabel.
 - Setiap physical table harus termasuk protected ranges. Guest mapping ke protected range ditolak agar kode/data/tabel LapisID tidak menjadi halaman Windows biasa.
 - Intermediate EPT memberi RWX tanpa A/D atau mode-based execute control. Intermediate NPT memakai P/RW/US agar guest walks didukung dan NX tidak ditetapkan pada intermediate.
+- Leaf NPT memakai P/US; R/W mengikuti permission write dan NX diset bila execute tidak diminta, sama seperti leaf EPT mengambil bit 0..2 dari permission (AMD64 APM Vol. 2 §5.3.3: bit 1 R/W, bit 63 NX). Mapping read-only dan read-execute tidak pernah writable, sehingga gate W^X mengikat entri yang benar-benar dikeluarkan. Koreksi 2026-12-16: sebelumnya leaf NPT memakai encoding intermediate sehingga R/W selalu 1 dan permintaan R|X tanpa audit menjadi halaman W+X.
+- Kewajiban runtime (AMD64 APM Vol. 2 §15.25.5–§15.25.6): walk tabel halaman guest diperlakukan sebagai user write di tingkat nested, termasuk penulisan bit A/D. Halaman guest RAM yang dapat berisi tabel halaman guest harus writable di NPT; tanpa itu prosesor menghasilkan `#VMEXIT(NPF)`. Leaf R atau RX hanya untuk halaman yang dipastikan bukan tabel halaman guest, kecuali ROGPT (CPUID Fn8000_000A_EDX bit 21, VMCB 90h bit 6) atau Paging-Write (Fn8000_000A_ECX bit 1, VMCB 90h bit 9, bit PW 58 pada leaf) didukung pada setiap LP dan diaudit. Builder belum memodelkan bit PW.
 - EPT mendukung UC (`0`) dan WB (`6`) pada leaf. NPT menerima PAT index `0..7`; efek memory type tidak dinyatakan selesai dan wajib diaudit terhadap PAT host/guest serta MTRR.
 - Read wajib untuk mapping biasa. RWX hanya diterima dengan flag audit `W^X` eksplisit untuk mapping tersebut.
 - Alias menuju system page yang sama harus memiliki permission, cache attribute dan audit flag yang sama.
@@ -52,9 +55,13 @@ Hasil pada 2026-12-15:
 
 Kegagalan selama pengembangan yang dicatat sebelum hasil akhir: dua variasi syntax alignment ditolak Clang; pointer mapping log awalnya tidak disalin pada initializer dan test menangkapnya; nilai permission/index pada dua ekspektasi test diperbaiki. Tidak ada failure yang diubah menjadi pass dengan menghapus pemeriksaan negatif.
 
+Koreksi 2026-12-16 (bug review P7c): leaf NPT yang selalu writable dan `active_count` yang bergeser pada retry rollback diperbaiki. `test_translation_npt_leaf_permissions` dan `test_lp_state_retry_keeps_active_count` gagal pada implementasi lama dan lulus setelah perbaikan. Dua ekspektasi `test_translation_npt_mappings` yang sebelumnya mengunci nilai leaf lama (`|7`) dikoreksi ke nilai AMD64 APM (`|5`); tidak ada negative test yang dihapus atau dilemahkan. Audit tabel membandingkan entri dengan encoder yang sama sehingga tidak dapat menangkap bug encoder; karena itu test memeriksa byte leaf exact dan bit R/W/NX terhadap permission secara eksplisit. Setelah verifikasi independen, test juga mengubah leaf milik builder (menambah R/W, menghapus NX) dan menuntut `AUDIT_REQUIRED` dari audit maupun lookup. Test rollback juga menjalankan kegagalan cleanup kedua untuk LP yang hanya prepared; dua mutan yang sebelumnya lolos kini tertangkap. Rincian dan repro di `PROGRESS.md`.
+
 Belum ada implementation atau bukti untuk VMCS/VMCB controls, host/guest register save area, VM-entry, IPI/rendezvous antar-LP, IOMMU, actual EPT/NPT invalidation, guest DMA boundary, fault injection, atau boot Windows. `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE`; `lapisid_memory_isolation_status()` tetap `NOT_INITIALIZED`.
 
 ## 5. Berikutnya — P7c, AMD dahulu
+
+Status 2026-12-16: validasi capability/model per LP, baseline kontrol VMCB, peta izin MSR/IO (MSRPM meng-intercept setiap RDMSR/WRMSR guest di CPL 0; IOPM berisi FFh tetapi belum dibaca prosesor karena IOIO_PROT mati, jadi port I/O guest belum dimediasi; `docs/18` §8.8) dan ledger kepemilikan halaman (bagian ownership dari butir 2) selesai host-side. Desain dan bukti ada di `docs/18-p7c-amd-svm-gate-vmcb-ownership.md`. Untuk publikasi NPT, pemilik memilih desain B. Host/guest state, publikasi, flush/rendezvous, integrasi ledger dengan lifecycle per-LP, dan butir 3–4 belum dikerjakan.
 
 Mesin lab pemilik menggunakan AMD. Review current working tree untuk bug konkret, lalu prioritaskan AMD SVM/VMCB/NPT; VMX/EPT tetap regression surface tetapi bukan urutan aktivasi berikutnya.
 

@@ -7,7 +7,9 @@
  * AMD64 APM Vol. 2 rev. 3.46, section 5.3.3, figures 5-20 through
  * 5-23: NPT P/RW/US are bits 0/1/2, PWT/PCD/PAT select the PAT
  * index and bit 63 is NX. Intermediate entries permit guest table
- * walks as required by sections 15.25.5 and 15.25.8. */
+ * walks as required by sections 15.25.5 and 15.25.8. A leaf sets P/US,
+ * takes R/W from the mapping's write permission and sets NX unless
+ * execute was requested, as the EPT leaf takes bits 0..2 from it. */
 #define LAPISID_PHYSICAL_ADDRESS_MASK (LAPISID_PHYSICAL_ADDRESS_LIMIT - LAPISID_PAGE_SIZE)
 #define LAPISID_EPT_RWX UINT64_C(7)
 #define LAPISID_NPT_PRESENT UINT64_C(1)
@@ -121,11 +123,18 @@ static uint64_t encode_leaf(lapisid_backend backend,
         const uint64_t pat_bits = ((pat_index & UINT64_C(1)) << 3) |
             ((pat_index & UINT64_C(2)) << 3) |
             ((pat_index & UINT64_C(4)) << 5);
+        /* R/W follows the requested write permission. Forcing it, as the
+         * intermediate encoding does, would make every read-only or
+         * read-execute leaf guest-writable and an unaudited R|X request a
+         * W+X page that neither the request gate nor the audit reports. */
+        const uint64_t writable =
+            (mapping->permissions & LAPISID_MEMORY_WRITE) != 0 ?
+            LAPISID_NPT_WRITE : 0;
         const uint64_t nx =
             (mapping->permissions & LAPISID_MEMORY_EXECUTE) == 0 ?
             LAPISID_NPT_NX : 0;
-        return mapping->system_physical_address | LAPISID_NPT_INTERMEDIATE |
-            pat_bits | nx;
+        return mapping->system_physical_address | LAPISID_NPT_PRESENT |
+            LAPISID_NPT_USER | writable | pat_bits | nx;
     }
 }
 

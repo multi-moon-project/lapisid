@@ -1,0 +1,503 @@
+# P7c langkah 2–3 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO dan kepemilikan halaman
+
+Status 2026-12-16: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+
+## 1. Sumber dan target
+
+- AMD64 APM Vol. 2 (24593) rev. 3.46: §3.2.1 (SYSCFG), §7.10 (SME), §8.1.4 dan §8.2.3 (NMI), Bab 15, Bab 16 (APIC) dan Appendix B. AMD64 APM Vol. 3 (24594) rev. 3.39, Appendix E.
+- Mesin lab: AMD Ryzen 7 5700X, Family 19h Model 21h stepping 2 (signature `00A20F12h`), satu socket, 8 core/16 thread. Model, stepping dan jumlah core/LP berasal dari `lab-output/`, dibaca dengan izin pemilik (2026-12-16). Leaf CPUID per LP diukur dengan program user-mode di PC pemilik, yang melaporkan model dan signature yang sama. Serial, UUID, MAC, EK dan hostname tidak masuk ke repository.
+- PPR 56569 adalah PPR Family 19h **Model 51h** A1, bukan Model 21h. Aturan yang berasal dari PPR itu memakai pilihan yang lebih ketat atau ditandai sebagai contoh, kecuali satu relaksasi: SYSCFG bit 19 boleh berbeda antar LP. Relaksasi itu ditandai belum diverifikasi untuk Model 21h. Definisi MSR C001_0022h, 0054h, 0056h, 0058h dan 0073h di §8.4 juga berasal dari PPR itu. PPR Model 21h belum diperiksa.
+- **Belum terukur lewat MSR:** VM_CR, EFER, SYSCFG dan PATCH_LEVEL per LP. Microcode `0A201213h`, yang tercatat seragam pada ke-16 LP, dibaca dari registry Windows (`Update Revision`), bukan dengan RDMSR PATCH_LEVEL pada waktu UEFI. Fixture test memakai microcode sintetis `0A2012F0h`. Test berbentuk lab memakai nilai asumsi VM_CR `08h`, SYSCFG `740000h` dan EFER `D01h`. Nilai nyata harus diambil per LP pada waktu UEFI (MP services) sebelum gate dipercaya di hardware.
+
+## 2. Gate kapabilitas SVM (`src/vmm/svm/svm_capability.{h,c}`)
+
+`lapisid_svm_capability_evaluate()` menilai capture setiap LP sebelum ada alokasi. Fungsi ini tidak menjalankan CPUID/RDMSR/WRMSR dan tidak pernah menulis VM_CR, SVM_KEY, SYSCFG atau EFER. Pemeriksaan pertama yang gagal menentukan status dan alasan. `UNSUPPORTED` berarti prosesor atau konfigurasinya tidak dapat dipakai. `AUDIT_REQUIRED` berarti keadaan tidak dikenal, ada pemilik SVM lain, capture tidak mencakup setiap LP tepat satu kali, atau topologi tidak diterima LapisID (ApicIdSize 0 dengan NC di atas 0, lihat bawah).
+
+| Kelompok | Aturan | Hasil bila gagal |
+|---|---|---|
+| Binding model | Vendor, Fn0000_0000, signature (Fn0000_0001_EAX dan Fn8000_0001_EAX), microcode dan bit fitur Fn0000_0001 sama dengan profil, kecuali field per LP | `MODEL_MISMATCH` |
+| Keadaan SVM | VM_CR tanpa bit reserved dan tanpa bit SKINIT (DPD, R_INIT, DIS_A20M) | `AUDIT` |
+| | EFER.SVME masih 0. Diperiksa **sebelum** SVMDIS: SVMDIS=1 bersama SVME=1 tidak dapat dibentuk arsitektur (§15.30.1), jadi pasangan itu menandakan pemilik lain | `AUDIT`, `ALREADY_ENABLED` |
+| | VM_CR.SVMDIS = 0 | `UNSUPPORTED` (`DISABLED_BY_FIRMWARE` / `DISABLED_WITH_KEY`) |
+| SYSCFG | Tanpa bit MBZ, tanpa SNP, VMPL atau multi-key. SME hanya bila Fn8000_001F melaporkannya, dengan reduction ≤ 5 dan C-bit ≤ 51 | `AUDIT` |
+| Fitur | NP, NRIPS, NASID ≥ 2, lebar alamat 1..52, C-bit di atau di atas lebar efektif | `UNSUPPORTED` / `AUDIT` |
+| Keseragaman | Fn8000_0000/0001/0008/000A/001F, VM_CR dan SYSCFG sama dengan LP 0, kecuali SYSCFG bit 19 (relaksasi dari PPR Model 51h, belum diverifikasi untuk Model 21h) | `LP_NOT_UNIFORM` |
+| Himpunan LP | x2APIC ID unik dan byte rendahnya sama dengan initial APIC ID. Topologi mengikuti Vol. 3 Table E-5 dan E.5.2 (lihat bawah) | `AUDIT`, `LP_SET_INVALID` |
+
+Topologi, dengan NC = Fn8000_0008_ECX[7:0] dan ApicIdSize = Fn8000_0008_ECX[15:12]:
+
+- HTT (Fn0000_0001_EDX[28]) clear berarti satu LP per package, jadi NC harus 0.
+- HTT set berarti NC ≥ 1 dan LogicalProcessorCount (Fn0000_0001_EBX[23:16]) = NC+1. Karena Fn0000_0001 terikat ke profil, NC ikut terikat ke model referensi.
+- Bit x2APIC ID di atas ApicIdSize bit terendah menamai package, dan setiap package yang muncul harus berisi tepat NC+1 LP yang di-capture. Karena x2APIC ID unik, satu package berisi paling banyak 2^ApicIdSize LP, sehingga ApicIdSize yang terlalu kecil untuk NC+1 ditolak.
+- ApicIdSize 0 memilih metode legacy. Menurut Vol. 3 E.4.7 dan E.5.2, MNLP-nya NC+1 (prosesor legacy single/dual-core), tetapi metode itu tidak menamai bit package di x2APIC ID. Gate sengaja tidak menebak batas package tersebut: setiap LP diperlakukan sebagai package tersendiri, sehingga hanya NC 0 (HTT clear) yang lolos. Ini pilihan fail-closed yang lebih ketat dari E.5.2. Prosesor legacy dengan NC di atas 0 ditolak `AUDIT_REQUIRED`/`LP_SET_INVALID` walaupun capture-nya lengkap. Model lab memakai ApicIdSize 4, jadi tidak terdampak. Sebelum review ketiga, ApicIdSize 0 hanya menuntut jumlah LP kelipatan NC+1.
+- Batas yang tersisa: ApicIdSize dan jumlah package tidak terikat ke profil. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware sehingga package yang masing-masing kurang LP tergabung menjadi satu, tetap lolos. Lihat §7.
+- Lab: NC 15, ApicIdSize 4, LogicalProcessorCount 16, x2APIC ID 0..15, satu package lengkap.
+
+Hasil gate (`lapisid_svm_capability`) saat ini hanya dipakai `vmcb.c` (`lapisid_vmcb_initialize_control()` dan `lapisid_vmcb_check_control()`). Isinya: jumlah LP, revisi SVM (8 bit), NASID, flag Fn8000_000A, lebar fisik, lebar efektif (dikurangi PhysAddrReduction bila `SYSCFG.MemEncryptionModeEn` diset), lebar guest, C-bit, dan TLB_CONTROL setelah perubahan NPT (`03h` dengan FlushByAsid, selain itu `01h`). Ledger dan builder NPT tidak menerima capability. Lebar ledger diberikan pemanggil dan wajib sama dengan lebar efektif gate (§4, §7), sedangkan builder memakai batas tetap 2^48.
+
+## 3. Baseline kontrol VMCB (`src/vmm/svm/vmcb.{h,c}`)
+
+Offset mengikuti Appendix B (Table B-1 control area, Table B-2 state save). Field ditulis little-endian per byte, sehingga layout struct compiler tidak berperan. `lapisid_vmcb_initialize_control()` mengenolkan halaman lalu menulis baseline berikut:
+
+| Offset | Isi |
+|---|---|
+| 00Ch vector 3 | `94440008h`: INIT (bit 3), CPUID (18), INVD (22), INVLPGA (26), MSR_PROT (28), SHUTDOWN (31) |
+| 010h vector 4 | `0000007Fh`: VMRUN (wajib, §15.5.1), VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT |
+| 040h / 048h | IOPM / MSRPM base dari layout |
+| 058h | guest ASID 1..NASID−1 |
+| 05Ch | TLB_CONTROL flush pertama: `03h` dengan FlushByAsid, selain itu `01h` |
+| 090h | NP_ENABLE |
+| 0B0h | N_CR3 = root tabel builder |
+
+INVD di-intercept karena INVD tidak menulis balik baris cache yang dimodifikasi. Tanpa intercept, guest dapat membuang data di cache yang dipakai bersama host, termasuk halaman hypervisor. Tidak ada intercept lain: tanpa CR/DR/exception, interrupt, RDTSC, HLT, PAUSE atau IOIO (jadi prosesor tidak membaca isi IOPM), TSC_OFFSET 0, tanpa clean bits, AVIC, SEV, LBR atau virtualisasi VMSAVE.
+
+Dua fungsi memakai baseline ini:
+
+- `capability_is_usable` hanya menerima capability yang dapat dihasilkan gate: 1..4096 LP, revisi ≤ FFh, NASID ≥ 2, NP dan NRIPS, lebar fisik dan guest 1..52, flush sesuai FlushByAsid. Tanpa enkripsi, lebar efektif sama dengan lebar fisik dan C-bit 0. Dengan enkripsi, reduction ≤ 5 dan C-bit berada di lebar efektif..51. Yang lain menghasilkan `UNSUPPORTED` tanpa menulis.
+- `lapisid_vmcb_check_control()` mencocokkan ulang control area sebelum VMRUN. Pointer, intercept, ASID, NP_ENABLE dan N_CR3 harus tepat sama. Hanya field berikut yang boleh berbeda:
+  - TLB_CONTROL dengan encoding sah (`00h`, `01h`, serta `03h`/`07h` bila ada FlushByAsid);
+  - V_TPR bit 3:0;
+  - 068h bit 1:0 (INTERRUPT_SHADOW dan GUEST_INTERRUPT_MASK; bit 63:2 SBZ);
+  - 070h–08Fh dan 0C8h–0DFh, yang ditulis prosesor;
+  - 3E0h–3FFh, milik host.
+
+  EVENTINJ wajib nol karena encoder injeksi belum ada.
+- `lapisid_vmcb_check_ownership()`:
+  1. Keempat alamat layout harus page-aligned (`INVALID_ARGUMENT`).
+  2. `lapisid_page_ledger_audit`, lalu `lapisid_page_ledger_check_translation`; status keduanya diteruskan. Yang kedua juga menolak alamat mapping di atas lebar ledger, sehingga alias C-bit tidak dapat mencapai halaman ini selama ledger diinisialisasi dengan lebar efektif gate (kewajiban pemanggil) dan SYSCFG mempertahankan bit enkripsi yang dibaca gate (§4).
+  3. Ledger harus SVM dan N_CR3 harus root builder (`AUDIT_REQUIRED`).
+  4. VMCB harus klaim `CONTROL_PAGE` milik LP itu, MSRPM klaim shared 2 halaman dan IOPM klaim shared 3 halaman, masing-masing mulai tepat di alamat layout.
+
+Kewajiban runtime yang tidak dapat diperiksa host-side, sehingga belum ada yang boleh menjalankan VMRUN (rinci di `vmcb.h`):
+
+- **INIT.** Intercept hanya menunda INIT (Table 15-12). Setelah #VMEXIT(INIT), INIT tetap pending dan tertahan selama GIF 0. VMRUN berikutnya menyalakan GIF di guest mode, dan intercept yang masih aktif langsung memberi #VMEXIT(INIT) lagi, sehingga guest tidak dapat dilanjutkan selama INIT itu pending. STGI di host mode mengambilnya: secara normal (LP di-reinitialize) bila VM_CR.R_INIT 0, atau sebagai #SX (vector 30, error code 1) bila R_INIT 1, yang sekaligus menghapus INIT itu. Di host mode GIF bernilai 1, kecuali sejak CLGI atau #VMEXIT (yang menghapus GIF) sampai STGI berikutnya (§15.6, §15.17). Karena itu, begitu R_INIT diset, **setiap** INIT yang sampai ke LP di host mode menjadi #SX, bukan hanya INIT yang tertahan sejak #VMEXIT(INIT). Runtime harus:
+  - menyalakan R_INIT pada setiap LP setelah gate dan sebelum VMRUN pertama LP itu, tetapi baru setelah LP berjalan di IDT LapisID, yang handler #SX-nya menangani setiap INIT di host mode, dan tidak ada lagi kode firmware yang akan mengirim INIT ke LP itu, langsung maupun lewat broadcast all-excluding-self (Table 16-4), seperti yang dapat dilakukan MP services untuk membangunkan atau memarkir AP;
+  - setelah setiap #VMEXIT(INIT), menjalankan STGI di host mode, menerima #SX, mengemulasikan INIT pada state guest dan mengambil vektor SIPI dari tulisan ICR guest (ICR x2APIC, MSR 830h, lewat MSRPM, atau halaman ICR xAPIC lewat NPT), baru melanjutkan guest;
+  - mematikan R_INIT saat teardown.
+- **NMI.** Jendela STGI itu juga mengirim ke IDT host NMI yang tertahan sejak #VMEXIT (Table 15-10 dan 15-13). Host wajib mengembalikannya ke guest, bukan membuangnya; begitu pula NMI yang pengirimannya terpotong oleh exit dan kini tercatat di EXITINTINFO (§15.7.2). EVENTINJ tidak dapat dipakai: `lapisid_vmcb_check_control()` menolak EVENTINJ yang tidak nol, dan NMI yang diinjeksi tidak memblokir NMI berikutnya (§15.20), sehingga tanpa intercept NMI, NMI fisik dapat bersarang di handler NMI guest. Satu cara tanpa kedua masalah itu: setelah CLGI, kirim IPI NMI ke APIC ID LP itu sendiri (Table 16-4 hanya mengizinkan NMI dengan destination atau all-excluding-self). NMI itu tertahan sampai VMRUN menyalakan GIF, lalu diterima guest seperti NMI biasa, dengan pemblokiran NMI normal (Table 15-13). Pemblokiran itu adalah mask NMI prosesor, yang tidak termasuk state yang ditukar VMRUN dan #VMEXIT (§15.5.1, §15.6) dan dihapus oleh IRET mana pun (§8.2.3). Karena itu, setelah exit yang terjadi di dalam handler NMI guest, host tidak boleh menjalankan IRET sebelum VMRUN berikutnya: jalur exit berjalan dengan interrupt mati dan tanpa exception, kecuali #SX dari INIT, yang toh me-reinitialize guest. Cara ini menuntut local APIC aktif (APIC_BASE.AE, §16.3.1). APIC_BASE memuat nilai pilihan guest (RDMSR dan WRMSR-nya exit lewat MSRPM dan, selama `msr_policy.h` menandainya `AUDIT_REQUIRED`, menghentikan aktivasi), jadi host membaca AE dan EXTD setiap kali mengembalikan NMI, dan cara ini tidak tersedia selama AE 0. Pada mode xAPIC, tulisan ke doubleword rendah ICR mengirim IPI ke tujuan di doubleword tinggi (§16.5), yang mungkin baru ditulis guest tepat sebelum exit; karena itu host menyimpan doubleword tinggi itu lebih dulu dan memulihkannya sebelum VMRUN. ICR x2APIC (MSR 830h) menerima kedua bagian dalam satu WRMSR. Alternatifnya adalah intercept NMI dan IRET dengan pemblokiran NMI diemulasikan runtime, atau NMI virtualization (§15.21.10), yang menuntut Fn8000_000A_EDX[VNMI] dan intercept NMI; baseline yang diterima `lapisid_vmcb_check_control()` saat ini tidak mengizinkan keduanya (tanpa intercept NMI/IRET dan tanpa V_NMI_ENABLE). Prosesor lab melaporkan VNMI 0 (bit 25 dari `101BBCFFh`).
+- **MSRPM.** Sebelum VMRUN pertama pada LP mana pun, peta di `msrpm_pa` berisi image yang ditulis `lapisid_svm_msrpm_initialize()` (setiap byte FFh), lolos `lapisid_svm_msrpm_check()` dan tidak ditulis lagi (§8). Dengan MSR_PROT, setiap RDMSR dan WRMSR yang lolos exception umum semua MSR (#GP di luar CPL 0) menjadi exit (§15.11). Peta yang kelak melewatkan suatu MSR wajib tetap meng-intercept lantai di §8.4. Lantai itu memuat tulis ke EFER, SYSCFG, HWCR, VM_CR, VM_HSAVE_PA dan SVM_KEY. Kelima MSR terakhir tidak termasuk state yang ditukar VMRUN, sehingga tulisan guest akan mengubahnya untuk host. Khusus SYSCFG: MemEncryptionModeEn dan HostMultiKeyMemEncrModeEn tetap dapat ditulis sampai salah satunya diset (§3.2.1). Bila diset setelah gate, keduanya dapat mengubah alamat yang sudah diterima `check_translation` menjadi alias halaman terlindungi, lewat C-bit atau field EncrKeyID (§7.10.4, §7.10.9). Lantai juga memuat:
+  - tulis ke APIC_BASE, yang bit EXTD dan field base-nya menentukan letak ICR guest (§16.3.1, §16.9);
+  - tulis ke ICR x2APIC (830h). Ini dan APIC_BASE di atas dibutuhkan kewajiban INIT;
+  - baca EFER (SVME selalu 1 di guest), VM_CR (R_INIT yang diset runtime) dan VM_HSAVE_PA (alamat host save area).
+
+  Handler exit kelak menaikkan #GP(0) di mana pun prosesor akan melakukannya. Caranya: mencocokkan akses dengan tabelnya sendiri sebelum RDMSR atau WRMSR host apa pun, bukan membiarkan host menerima #GP, karena IRET mana pun menghapus mask NMI (lihat NMI). Handler itu belum ada, jadi setiap exit MSR menghentikan aktivasi.
+- **IOPM.** Baseline tidak punya intercept IOIO_PROT. Akibatnya setiap IN, OUT, INS dan OUTS guest mencapai port tanpa exit dan tanpa audit, termasuk port konfigurasi PCI CF8h–CFFh (§15.24.5). VMRUN hanya memeriksa jangkauan IOPM (§15.5.1). Sebelum VMRUN pertama, pemilik memilih salah satu:
+  - menyalakan IOIO_PROT (vector 3 `9C440008h`) bersama handler exit IOIO; port yang kelak dilewatkan memerlukan audit per kelas, perangkat dan revisi firmware;
+  - membiarkan IOIO_PROT mati. Ini melewatkan seluruh ruang port untuk semua perangkat, termasuk perangkat yang ditambahkan kelak, dan tidak dapat dibatasi per perangkat, jadi merupakan pengecualian eksplisit pemilik terhadap aturan fail-closed untuk seluruh platform dan revisi firmware. Bila dipilih, launch wajib menolak platform yang perangkat atau revisi firmware-nya berbeda dari yang diaudit (§8.8).
+
+  Dalam kedua kasus, peta di `iopm_pa` berisi image `lapisid_svm_iopm_initialize()` (setiap byte FFh) dan lolos `lapisid_svm_iopm_check()`. Dengan IOIO_PROT menyala, setiap port menjadi exit sampai ada policy port yang diaudit (§8.8).
+- **Memori peta.** Kedua peta ditulis dan diperiksa pada alamat fisiknya lewat mapping WB dengan C-bit 0, dan tidak ada perangkat yang menulisnya lewat DMA (§8.5).
+- **TLB_CONTROL.** Runtime menulis flush capability (`03h`/`01h`) sebelum VMRUN pertama pada ASID dan setelah setiap perubahan NPT yang mengurangi izin, menghapus present bit atau mengubah translasi (§15.16.1 hanya mengizinkan 011b/001b di sana, tidak 07h). Nilai `00h` hanya ditulis setelah VMRUN memakai flush itu.
+
+## 4. Ledger kepemilikan halaman (`src/vmm/ept_npt/page_ownership.{h,c}`)
+
+Satu record per halaman terlindungi, untuk sampai 16 range (naik, disjoint, boleh bersebelahan, di bawah lebar ledger).
+
+| Pemilik | Lingkup | Halaman SVM | Halaman VMX | Jumlah klaim |
+|---|---|---|---|---|
+| image hypervisor | shared | 1..65535 | 1..65535 | bebas |
+| tabel NPT | shared | 1 | 1 | bebas |
+| MSRPM | shared | 2 (§15.11) | 1 | satu |
+| IOPM | shared | 3 (§15.10.1) | 2 | satu |
+| VMCB | per LP | 1 | 1 | satu per LP |
+| host save area | per LP | 1 (§15.30.4) | 1 | satu per LP |
+| host stack | per LP | 1..65535 | 1..65535 | satu per LP |
+
+Satu MSRPM dan satu IOPM shared membuat setiap LP menegakkan policy yang sama.
+
+Integritas:
+
+- Setiap fungsi kecuali `initialize` memeriksa ulang header terhadap apa yang dapat ditulis `initialize`: backend, lebar, jumlah LP, range (ada, valid, naik dan disjoint), `first_record` sebagai total berjalan, dan `record_count` yang tepat. Header lain menghasilkan `INVALID_ARGUMENT`.
+- Setiap fungsi yang membaca atau mengubah record lebih dulu men-decode seluruh ledger dengan aturan audit. Record yang malformed menghasilkan `AUDIT_REQUIRED` tanpa perubahan. Dengan begitu record malformed tidak dapat membuat halaman yang diklaim terlihat bebas, atau terlihat sebagai awal klaim lain.
+- Penulisan ulang yang tetap well-formed **tidak** terdeteksi dari record saja. Contohnya klaim satu halaman yang ditulis ulang menjadi halaman bebas, atau klaim yang dilabeli ulang ke pemilik/LP lain dalam batas aturan. Hanya pemeriksaan klaim di `lapisid_vmcb_check_ownership()` yang menangkapnya, dan hanya untuk halaman yang diperiksanya. Karena itu record harus berada di memori terlindungi yang hanya ditulis LapisID.
+- Setiap kegagalan tidak menulis apa pun.
+- Ledger tidak membaca atau menulis halaman yang dicatatnya. Scrubbing saat klaim dan release adalah tugas pemanggil dan belum ada.
+
+`lapisid_page_ledger_check_translation()` menjalankan audit builder lebih dulu dan meneruskan statusnya: `INVALID_ARGUMENT` untuk builder cacat, `AUDIT_REQUIRED` untuk entri tabel yang tidak tercatat di log mapping atau mapping ke halaman terlindungi. Setelah itu fungsi:
+
+- mencocokkan backend dan range;
+- menolak setiap mapping, di posisi mana pun dalam log dan untuk backend SVM maupun VMX, yang alamat fisiknya punya bit di atau di atas lebar ledger:
+  - Builder membandingkan alamat utuh dengan range, sedangkan C-bit dapat menempati posisi bit alamat fisik, misalnya bit 47 (APM Vol. 2 §7.10.4). Entri dengan C-bit 1 dan entri dengan C-bit 0 memetakan halaman fisik yang sama (§7.10.6 dan §7.10.8; Table 15-30 untuk nested page table). §7.10.5 hanya membahas masking C-bit pada pemeriksaan range seperti MTRR/TOM/IORR.
+  - Tanpa pemeriksaan ini, `P | 1<<C` untuk halaman terlindungi `P` lolos dan menjadi alias `P` lewat host key bila C-bit ≤ 47. Gate menerima, misalnya, Fn8000_001F_EBX `16Fh`: C-bit 47, lebar efektif 43. Mesin lab (C-bit 51) tidak terdampak karena builder menolak alamat ≥ 2^48.
+  - Gate menempatkan C-bit di atau di atas lebar efektif, jadi pemeriksaan ini menutup setiap alias tersebut dengan dua syarat: ledger diinisialisasi dengan lebar efektif dari gate (kewajiban pemanggil yang belum diperiksa kode), dan `SYSCFG.MemEncryptionModeEn` serta `HostMultiKeyMemEncrModeEn` masih bernilai seperti saat gate membacanya (§3, MSRPM).
+  - Akibatnya, setiap leaf NPT dengan C-bit 1 ditolak, sehingga memori guest tidak dapat dipetakan terenkripsi dengan host key (Table 15-30: dengan SME aktif dan SEV tidak aktif, enkripsi guest ditentukan NPT). Bila langkah 4 membutuhkan mapping terenkripsi, C-bit harus dilepas lebih dulu, sisa alamat wajib di bawah lebar efektif, lalu dibandingkan dengan range terlindungi. Pilihan ini bagian dari desain langkah 4;
+- memastikan keempat tabel adalah klaim `TRANSLATION_TABLE` satu halaman, dan tidak ada halaman tabel lain.
+
+Ikatan builder–ledger ini berlaku dengan dua syarat dari `page_ownership.h` yang belum diperiksa kode: alamat virtual dan fisik setiap tabel menunjuk halaman yang sama (audit membaca tabel lewat alamat virtualnya), dan ikatan hanya berlaku sampai builder berubah, sehingga pemanggil wajib memeriksa ulang tepat sebelum address space dipublikasikan. Memori tabel milik tepat satu builder.
+
+Ledger tidak thread-safe. Klaim harus selesai sebelum AP berjalan atau dilakukan di bawah protokol rendezvous.
+
+## 5. Bukti
+
+- **Gagal pada implementasi lama.** Driver test lanjutan mengganti `REQUIRE` di badan setiap fungsi test terdaftar dengan versi yang mencatat kegagalan lalu lanjut (33 fungsi, 1043 pemeriksaan). Helper tetap berhenti pada kegagalan pertamanya dan dilaporkan di titik panggil. Test akhir dijalankan dengan header baru terhadap empat versi `page_ownership.c`, `vmcb.c` dan `svm_capability.c`. Hasil Clang dan GCC identik:
+  - sebelum perbaikan review kedua: 261 pemeriksaan gagal di 8 fungsi test;
+  - sebelum perbaikan review ketiga: 17 pemeriksaan gagal di 3 fungsi. Itu tepat perubahan perilaku review ketiga: 5 untuk aturan ApicIdSize 0 dan 12 untuk pemeriksaan lebar alamat (alias C-bit, batas 2^43, mapping di luar lebar pada setiap posisi log, dan ledger VMX);
+  - sebelum perbaikan verifikasi review ketiga (perubahan sumber hanya komentar): 0 gagal. Test baru di putaran itu menutup celah test, jadi buktinya berasal dari mutan;
+  - kode baru: 0 gagal di 33 fungsi.
+- **Mutasi.** Runner mutasi berada di luar repository. Setiap mutan adalah satu penggantian teks yang tepat satu kali, dibangun tanpa `-Werror` dan harus membuat suite native gagal, crash atau hang. Verdict per mutan identik dengan Clang dan GCC:
+
+  | Berkas | Mutan | Mati | Ekuivalen |
+  |---|---|---|---|
+  | `svm_capability.{c,h}` | 99 (59 dari daftar langkah 2 yang anchornya masih berlaku; 34 dari review kedua; 6 dari review ketiga: aturan ApicIdSize 0 dan tiga cara menghitung package yang keliru) | 99 | 0 |
+  | `vmcb.{c,h}` | 153 (20 dari daftar langkah 2, 120 dari review kedua, 10 konstanta header, 2 urutan alignment dari review ketiga, 1 urutan alignment IOPM dari verifikasinya) | 149 | 4 |
+  | `page_ownership.{c,h}` | 205 (175 dari review kedua; 18 dari review ketiga: 11 pemeriksaan lebar alamat dan 7 pemeriksaan header yang dilemahkan per operasi; 12 dari verifikasinya: 6 batas atau backend loop lebar alamat dan 6 sub-pemeriksaan header di `check_translation`, termasuk `records` NULL) | 197 | 8 |
+  | **Total** | **457** | **445** | **12** |
+
+  Dari 445 yang mati, 437 gagal pada `REQUIRE` dan 8 crash pada test input NULL yang sudah ada (mutan yang menghapus pemeriksaan NULL atau seluruh pemeriksaan header): 5 di ledger dan 3 di VMCB. Tidak ada yang mati hanya karena gagal build, dan tidak ada mutan tak terjelaskan. Ke-13 mutan dari verifikasi review ketiga lolos pada test sebelum putaran itu dan mati pada test baru. Riwayat putaran sebelumnya ada di `PROGRESS.md`.
+
+  Mutan ekuivalen, beserta alasannya (pemeriksaannya tetap dipertahankan sebagai lapisan pertahanan):
+
+  | Mutan | Mengapa perilakunya tidak dapat berbeda |
+  |---|---|
+  | `owner_has_claim` menghitung record kelanjutan | Hanya dipanggil pada ledger utuh, tempat record kelanjutan berbagi pemilik dan LP dengan awal klaimnya |
+  | lebar alamat 0 diterima argumen ledger | Batasnya 1 byte, sehingga `range_is_valid` menolak setiap range halaman |
+  | base range sama diterima | Jarak 0 lebih kecil dari ukuran range sebelumnya yang tidak nol |
+  | awal klaim berhitungan 0 tidak ditolak decode | `claim_fits_rule` menolak 0 halaman (min_pages setiap aturan ≥ 1) |
+  | `write_claim` tidak mengenolkan `reserved` | Hanya menulis record yang dinilai bebas oleh `run_is_free` (`reserved` 0) |
+  | `allocate` tidak melewati range yang terlalu kecil | Syarat loop `start + page_count <= pages` sudah gagal |
+  | `release` tidak mengenolkan `reserved` | Hanya berjalan pada ledger utuh, tempat setiap record klaim ber-`reserved` 0 |
+  | `check_translation` tanpa cek builder NULL | `lapisid_translation_builder_audit` mengembalikan `INVALID_ARGUMENT` untuk NULL |
+  | lebar efektif di atas lebar fisik diterima | Kedua cabang enkripsi menolaknya (kesamaan, atau selisih unsigned yang membungkus ke atas 5) |
+  | range VMCB boleh melewati batas satu byte (`range_is_valid`) | Base, ukuran dan batas yang memuat base apa pun adalah kelipatan 4 KiB, sehingga ukuran tidak pernah sama dengan limit − base + 1 |
+  | `check_ownership` tanpa cek ledger NULL | `lapisid_page_ledger_audit` mengembalikan `INVALID_ARGUMENT` untuk NULL |
+  | `check_ownership` tanpa cek backend SVM | Pada ledger VMX, klaim MSRPM 1 halaman dan IOPM 2 halaman gagal pemeriksaan 2 dan 3 halaman |
+- **Gate wajib.** Lihat `PROGRESS.md`.
+
+## 6. Langkah 4 — pilihan desain publikasi NPT dan rendezvous
+
+Builder P7b memegang tepat empat tabel 4 KiB, satu per level. Builder itu dapat memetakan paling banyak 512 halaman (2 MiB) di bawah satu entri PD. Guest Windows membutuhkan peta seluruh RAM dan MMIO, kecuali range terlindungi. Karena itu kedua pilihan di bawah memerlukan builder yang lebih besar: halaman 2 MiB/1 GiB, pool tabel yang diklaim di ledger, dan pemecahan halaman besar di sekitar range terlindungi.
+
+Peta seluruh RAM dan MMIO juga harus memenuhi kewajiban INIT (§3). Halaman ICR xAPIC tidak boleh dipetakan langsung, kecuali guest dipastikan memakai x2APIC dan MSRPM meng-intercept MSR 830h. Selain itu, pemeriksaan lebar alamat menolak setiap leaf dengan C-bit 1 (§4). Bila guest memerlukan memori terenkripsi host key, desain langkah 4 harus menanganinya secara eksplisit.
+
+| | A. NPT dapat diubah setelah launch | B. NPT immutable setelah launch |
+|---|---|---|
+| Publikasi | nCR3 yang sama untuk semua LP. Perubahan berikutnya memerlukan shootdown | nCR3 yang sama untuk semua LP. Peta lengkap dibangun dan diaudit sebelum VMRUN pertama, lalu tidak pernah diubah |
+| Rendezvous | Saat launch dan setiap perubahan: IPI/NMI ke semua LP, #VMEXIT, acknowledge, flush lewat TLB_CONTROL, dengan timeout fail-closed | Hanya saat launch dan rollback (semua LP aktif atau semua kembali) |
+| Intercept tambahan | NMI atau INTR untuk memaksa #VMEXIT. Dengan intercept NMI, NMI yang pending langsung memberi #VMEXIT(NMI) (Table 15-13), jadi jalur self-NMI di §3 tidak berlaku; tanpa VNMI (lab: 0), pemblokiran NMI guest harus diemulasikan dengan intercept IRET | Tidak ada |
+| Overhead runtime | Setiap perubahan menghentikan semua LP | Tidak ada setelah launch |
+| Keterbatasan | Kompleksitas: deadlock antar-inisiator, ordering memori, hilangnya NMI guest | Proteksi baru atau remap MMIO setelah launch tidak mungkin tanpa relaunch |
+
+Rekomendasi untuk milestone lab pertama: **B**. Pilihan ini tidak menambah intercept, tidak membutuhkan protokol shootdown runtime, dan halaman terlindungi sudah terlindungi sejak VMRUN pertama. A dapat ditambahkan nanti bila ada kebutuhan konkret untuk perubahan dinamis.
+
+**Keputusan pemilik (2026-12-16): B.** NPT dibangun dan diaudit sebelum VMRUN pertama, lalu tidak pernah diubah saat runtime. B tidak menambah intercept atau exit dibanding A, tetapi tidak ada mode NPT yang membuat hypervisor tidak terdeteksi; biaya exit dan residual lain tetap diukur (docs/15). Peta izin MSR/IO (§8) mengikuti aturan yang sama: dibangun dan dikunci sebelum VMRUN pertama.
+
+## 7. Risiko terbuka
+
+- VM_CR/EFER/SYSCFG/PATCH_LEVEL/x2APIC belum diambil per LP di UEFI. Aturan VM_CR dan keseragaman belum diuji dengan nilai MSR nyata.
+- Relaksasi SYSCFG bit 19 (MtrrFixDramModEn boleh berbeda antar LP) berasal dari PPR Model 51h dan belum diverifikasi untuk Model 21h. Bila SYSCFG lab sudah terukur dan seragam, aturan ini dapat dibuat ketat.
+- Builder NPT masih memakai batas tetap 2^48. Alias C-bit sudah ditutup oleh `check_translation` (setiap alamat mapping harus di bawah lebar ledger). Namun ledger tidak menerima capability, jadi bahwa lebar ledger sama dengan lebar efektif gate masih kewajiban pemanggil yang belum diperiksa kode. Builder yang lebih besar untuk langkah 4 sebaiknya menerima lebar efektif secara langsung. Saat ledger diintegrasikan ke lifecycle per-LP, `lapisid_vmcb_check_ownership()` sebaiknya juga menerima capability dan menolak ledger yang lebarnya berbeda dari lebar efektif (DOC5-03).
+- Pemeriksaan lebar mengandalkan SYSCFG yang tidak berubah setelah gate. Bila tulisan guest ke SYSCFG tidak di-intercept, guest dapat menyalakan SME atau SME-MK. Akibatnya alamat yang sudah diterima dapat menjadi alias lewat C-bit (bila C-bit berada di bawah lebar fisik) atau lewat field EncrKeyID. MSRPM yang dibangun meng-intercept setiap RDMSR/WRMSR begitu launch memakainya, dan tulis ke SYSCFG termasuk lantai (§8.4). Model lab tidak terdampak: C-bit 51 berada di atas lebar fisik 48, dan Fn8000_0023_EAX bernilai 0 (MemHmk 0, SME-MK tidak didukung; diukur user-mode di PC pemilik, 2026-12-16).
+- Pemeriksaan lebar menolak setiap leaf NPT dengan C-bit 1, sehingga memori guest belum dapat dipetakan terenkripsi dengan host key. Penanganannya bagian dari keputusan langkah 4.
+- Ikatan builder–ledger mengandaikan alamat virtual dan fisik setiap tabel menunjuk halaman yang sama, dan harus diperiksa ulang tepat sebelum publikasi (§4). Keduanya kewajiban pemanggil. Scrubbing halaman saat klaim dan release juga tugas pemanggil dan belum ada.
+- Topologi (GATE4-01): ApicIdSize dan jumlah package tidak terikat ke profil. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware, tetap lolos. CPUID saja tidak dapat menutupnya. Pilihannya: (a) platform layer mencocokkan capture dengan enumerasi LP firmware (MP services/MADT) dan menolak selisih, dan/atau (b) format profil v2 mengikat Fn8000_0008_ECX dan jumlah LP ke model lab. Pilihan (b) mengubah format bundle bertanda tangan (`docs/16`). **Keputusan pemilik (2026-12-16):** keduanya, dimulai dari (a), yaitu pencocokan dengan daftar LP firmware, lalu (b) profil v2.
+- Record ledger yang ditulis ulang tetap well-formed tidak terdeteksi (§4). Record harus berada di range terlindungi sebagai `HYPERVISOR_IMAGE`.
+- Belum ada intercept #AC/#DB. Tanpanya, guest dapat memicu loop exception mikrokode (kelas CVE-2015-5307/8104). Ini harus dirancang bersama encoder injeksi `#GP(0)`.
+- Struktur host di luar range ledger tidak terlindungi. Pemeriksaan bahwa semua halaman LapisID ada di range dan diklaim adalah tugas loader dan belum ada.
+- IOMMU/AMD-Vi dan DMA (termasuk driver AMD-RAID) adalah tahap tersendiri.
+- Peta izin MSR/IO: IOIO_PROT mati, biaya exit setiap RDMSR/WRMSR, atribut enkripsi pembacaan peta, dan urutan bit dalam byte MSRPM. Rinciannya di §8.8.
+- Pengukuran overhead pada frekuensi kerja memerlukan runtime lab. Offset timer global tidak dipakai sebagai perbaikan default.
+
+## 8. Peta izin MSR dan I/O (`src/vmm/svm/permission_maps.{h,c}`)
+
+Desainnya dipilih oleh panel tiga rancangan dan dua juri:
+
+- **Minimal fail-closed**: isi tetap di kode, tanpa input. Rancangan ini dipilih kedua juri.
+- **Allow-list per profil**: daftar MSR yang boleh dilewatkan di atas peta yang meng-intercept semuanya.
+- **Sadar runtime**: dirancang dari kebutuhan handler langkah 4–5.
+
+Sebagian ide dari dua rancangan lain ikut dipakai: aturan bayangan TSC Ratio, catatan langkah 5, dan bentuk allow-list untuk langkah passthrough pertama. Kode, test dan dokumen ini juga diperiksa ulang oleh review adversarial (§8.7).
+
+### 8.1 Isi dan API
+
+- **MSRPM (2000h byte).** Setiap byte bernilai FFh.
+  - Table 15-8: byte 000h–7FFh mencakup MSR 0000_0000h–0000_1FFFh, 800h–FFFh mencakup C000_0000h–C000_1FFFh, dan 1000h–17FFh mencakup C001_0000h–C001_1FFFh.
+  - Untuk MSR `base + i`, bit baca ada di bit `2·(i mod 4)` dari byte `offset + i/4`, dan bit tulis tepat di atasnya.
+  - 1800h–1FFFh adalah vektor keempat yang reserved. Isi FFh di sana pilihan LapisID: APM tidak memberi arti pada byte itu, dan FFh sama dengan aturan untuk MSR di luar peta.
+- **IOPM (3000h byte).** Setiap byte bernilai FFh.
+  - Bit p (byte p/8, bit p mod 8) adalah port p untuk p = 0..FFFFh.
+  - Akses multi-byte memeriksa bit setiap byte (§15.10.2). Karena itu bit 10000h–10002h (byte 2000h bit 0–2) hanya dicapai oleh empat akses: 2 byte di FFFFh, serta 4 byte di FFFDh, FFFEh dan FFFFh.
+  - Sisa halaman ketiga tidak pernah dibaca prosesor, tetapi tetap FFh supaya satu aturan berlaku untuk seluruh klaim tiga halaman.
+- **API.** `lapisid_svm_msrpm_initialize/check` dan `lapisid_svm_iopm_initialize/check`. Fungsi-fungsi ini tidak menerima capability, layout atau policy, karena isinya tidak bergantung pada ketiganya.
+  - `initialize` menulis FFh ke seluruh peta lalu mengembalikan `OK`; untuk NULL ia mengembalikan `INVALID_ARGUMENT` tanpa menulis.
+  - `check` membandingkan setiap byte dengan FFh. Ia mengembalikan `AUDIT_REQUIRED` untuk isi lain dan `INVALID_ARGUMENT` untuk NULL, dan tidak menulis apa pun.
+  - Masing-masing hanya punya satu argumen pointer, jadi tidak ada yang dibaca sebelum menulis dan tidak ada aliasing.
+  - Objek `-ffreestanding` (target MSVC, -O1 sampai -O3) tidak mengimpor simbol apa pun.
+
+### 8.2 Alasan
+
+- Belum ada MSR atau port dengan keputusan passthrough yang diaudit. `msr_policy` hanya punya `INJECT_GENERAL_PROTECTION`, `AUDIT_REQUIRED` dan `UNSUPPORTED`, dan `dispatch_policy` hanya mengizinkan `READ_THROUGH` untuk CPUID. Setiap bit 0 akan menjadi passthrough tanpa audit.
+- Passthrough adalah optimasi jalur exit, jadi baru boleh dilakukan setelah biaya handler diukur pada frekuensi kerja (docs/15 §4).
+- Isi yang seragam sama di setiap LP, profil dan boot. Ini sesuai desain B: dibangun dan dikunci sebelum VMRUN pertama.
+- Pemeriksaan satu aturan tidak memuat daftar yang dapat dipendekkan diam-diam oleh perubahan berikutnya.
+- Alternatif yang ditolak untuk langkah ini:
+  - **Input policy allow-list.** Hari ini input itu mati dan hanya bisa menolak. Keasliannya tidak dapat diperiksa di sini, dan tanda tangannya akan berubah begitu profil v2 ada.
+  - **Helper query produk** ("apakah MSR m exit?"). Belum ada pemanggilnya, dan jawabannya konstan selama isinya seragam. Test memakai locator Table 15-8 lokal.
+
+  Bentuk keduanya disiapkan untuk langkah passthrough pertama:
+  - Allow-list yang terurut dan bertanda tangan, terikat ke model dan microcode, dan tidak boleh menyentuh lantai §8.4.
+  - Locator tunggal yang dipakai builder dan pemeriksaan lantai.
+  - Query yang:
+    - memeriksa `INVALID_ARGUMENT` sebelum cakupan;
+    - mengembalikan `UNSUPPORTED` untuk MSR di luar peta;
+    - menulis output hanya saat `OK`;
+    - menerima ukuran port 1, 2 atau 4 dengan bit setiap byte di-OR.
+
+### 8.3 Akibat
+
+- Dengan MSR_PROT (vector 3 bit 28, dipaku `check_control`), setiap RDMSR/WRMSR guest yang lolos exception umum semua MSR (#GP di luar CPL 0) exit dengan VMEXIT_MSR (7Ch). MSR di dalam peta exit lewat bitnya. MSR di luar ketiga range selalu exit (§15.11), termasuk 4000_0000h–4000_00FFh milik P3 dan bank MCA di C000_2000h ke atas.
+- Exception khusus MSR (MSR tidak diimplementasikan, bit reserved, MSR x2APIC di luar mode x2APIC) diperiksa setelah intercept, jadi menjadi tanggung jawab handler langkah 5.
+- Handler itu belum ada, sehingga setiap exit MSR menghentikan aktivasi. Ini sesuai dengan loader yang tetap gagal eksplisit.
+- IOIO_PROT mati di baseline, jadi isi IOPM tidak dibaca prosesor. VMRUN hanya memeriksa jangkauannya (§15.5.1). Lihat risiko di §8.8.
+- **Biaya.** Setiap RDMSR dan WRMSR guest di CPL 0 menjadi exit. Ini biaya terbesar yang mungkin dan juga permukaan deteksi lewat waktu, dan belum diukur. Urutannya:
+  1. ukur biaya handler;
+  2. optimalkan jalur exit;
+  3. baru audit passthrough per MSR.
+
+  Kompensasi waktu tidak dipakai.
+
+### 8.4 Lantai (floor)
+
+Isi FFh sudah meng-intercept semua MSR. Lantai adalah akses yang tetap wajib di-intercept oleh peta mana pun yang kelak melewatkan suatu MSR. Test `test_svm_msrpm_floor` memakunya per byte dan bit (B:b = byte:bit; R = baca, W = tulis). Untuk setiap entri, test memeriksa bahwa locator Table 15-8 menghasilkan posisi yang sama, bahwa bit itu 1 pada peta yang baru dibangun, dan bahwa menghapus bit itu saja membuat `check` gagal.
+
+Kolom akses berisi W, R atau R+W. Bila tertulis R+W, kolom B:b dibaca R/W.
+
+| MSR | Nama | Akses | B:b | Alasan |
+|---|---|---|---|---|
+| 10h | TSC | W | 0004:1 | Mengubah TSC fisik yang juga dipakai host; jalur emulasinya ditentukan model timer (docs/15 §4.3) |
+| 1Bh | APIC_BASE | R+W | 0006:6/7 | AE, EXTD dan base menentukan APIC yang dipakai jalur INIT dan NMI; P3 `AUDIT_REQUIRED` |
+| 1D9h | DebugCtl | W | 0076:3 | Tidak ditukar selama virtualisasi LBR mati (0B8h bit 0 dipaku 0) |
+| 200h–20Fh | MTRRphysBase/Mask 0–7 | W | 0080–0083, bit 1/3/5/7 | MTRR tidak direplikasi dan berlaku pada alamat fisik sistem, termasuk halaman LapisID |
+| 250h, 258h, 259h | MTRRfix64K/16K | W | 0094:1, 0096:1, 0096:3 | Sama |
+| 268h–26Fh | MTRRfix4K | W | 009A–009B, bit 1/3/5/7 | Sama |
+| 2FFh | MTRRdefType | W | 00BF:7 | Sama |
+| 38Dh, 38Fh | (PMU Intel) | R+W | 00E3:2/3, 00E3:6/7 | P3 `AUDIT_REQUIRED` |
+| 830h | ICR x2APIC | R+W | 020C:0/1 | Tulis: kewajiban INIT/SIPI. Baca: jalur self-NMI host menulis ICR |
+| C000_0080h | EFER | R+W | 0820:0/1 | Tulis: §3.1.7, dan VMRUN menolak SVME 0. Baca: SVME selalu 1 di guest |
+| C000_0104h | TSC Ratio | R+W | 0841:0/1 | Tulis menskala baca TSC guest. Karena tulisnya di-intercept, baca harus mengembalikan nilai yang konsisten dengan tulisan itu. Jalur emulasinya ditentukan model timer (docs/15 §4.3) |
+| C001_0010h | SYSCFG | W | 1004:1 | Tidak ditukar; MemEncryptionModeEn/HMKEE dan bit MTRR-DRAM (§3) |
+| C001_0015h | HWCR | W | 1005:3 | Tidak ditukar; SmmLock dan bit khusus implementasi |
+| C001_0016h–0019h | IORRBase/Mask 0–1 | W | 1005:5, 1005:7, 1006:1, 1006:3 | Memetakan range fisik ke DRAM atau MMIO |
+| C001_001Ah, 001Dh | TOP_MEM, TOP_MEM2 | W | 1006:5, 1007:3 | Sama |
+| C001_0020h | Patch loader microcode | W | 1008:1 | Mengganti microcode LP itu dan membatalkan binding microcode gate. Tidak ada di APM 3.46 maupun PPR 56569; nomornya dipakai loader microcode OS |
+| C001_0058h | MmioCfgBaseAddr (PPR) | W | 1016:1 | Menyalakan atau memindahkan jendela konfigurasi MMIO. Akses ke range itu menjadi siklus konfigurasi PCI bertipe UC, juga bila jendela ditaruh di atas halaman LapisID. Per core, tidak ditukar VMRUN dan tidak dimediasi NPT. Khusus model (PPR 56569); pada model tanpa MSR ini intercept hanya berarti exit |
+| C001_0111h–0113h | SMBASE, SMM_ADDR, SMM_MASK | W | 1044:3/5/7 | Relokasi SMRAM "must also be intercepted" |
+| C001_0114h | VM_CR | R+W | 1045:0/1 | Tulis: tidak ditukar. Baca: memperlihatkan R_INIT yang diset runtime |
+| C001_0115h, 0116h | IGNNE, SMM_CTL | W | 1045:3, 1045:5 | Sinyal IGNNE internal; masuk/keluar SMM dan siklus SMI |
+| C001_0117h | VM_HSAVE_PA | R+W | 1045:6/7 | Alamat host save area |
+| C001_0118h, 0119h | SVM_KEY, SMM_KEY | W | 1046:1, 1046:3 | SVM-Lock dan SMM-Lock. Baca selalu 0, jadi bacanya tidak masuk lantai |
+| C001_011Bh | Doorbell | W | 1046:7 | Memberi sinyal ke core lain |
+
+Batas range (0000:0, 07FF:7, 0800:0, 0FFF:7, 1000:0, 17FF:7) ikut dipaku, dan vektor reserved diperiksa oleh test image.
+
+Setiap byte di ketiga vektor MSR (000h–17FFh) memuat bit baca dan tulis empat MSR berurutan, dan tidak ada dari 25 byte lantai yang seluruh bitnya lantai. Karena itu pembersihan bit kelak selalu per bit, tidak per byte. Contoh byte lantai yang juga memuat bit di luar lantai:
+
+- 0006h: 18h–1Bh
+- 0076h: DebugCtl dan record LBR 1DBh (kelompok C)
+- 00E3h: 38Ch–38Fh
+- 020Ch: 830h–833h
+- 0820h: EFER, STAR, LSTAR, CSTAR
+- 0841h: TSC Ratio, C000_0105h–0107h
+- 1005h: C001_0014h, HWCR, IORRBase0, IORRMask0
+- 1045h: VM_CR, IGNNE, SMM_CTL, VM_HSAVE_PA
+- 1046h: SVM_KEY, SMM_KEY, Local_SMI_Status, Doorbell
+
+Byte 0840h (FS.Base, GS.Base, KernelGSbase, TSC_AUX) tidak memuat bit lantai. Test memakainya untuk memastikan pembersihan di luar lantai tetap ditolak selama belum ada audit.
+
+**Lantai adalah batas minimum, bukan daftar MSR yang aman dilewatkan.** Setiap MSR atau port yang kelak dilewatkan memerlukan audit sendiri untuk model prosesor dan revisi microcode/firmware. Dua kelompok berikut sudah diketahui memerlukannya:
+
+- **Kelompok C** (aturan kelas yang bergantung capability):
+  - record LBR 1DBh–1DEh, yang tidak ditukar dan bila dibaca memperlihatkan alamat cabang host;
+  - IBS C001_1030h–103Fh dan buffer IBS mulai C001_0390h;
+  - counter PMU C001_0000h–0007h, C001_0200h–020Bh dan counter L2I/L3/DF, yang dengan HG_ONLY 00 ikut menghitung event host.
+
+  Ketiga unit itu tidak boleh dilewatkan selama VMCB tidak memvirtualisasinya. Saat ini 0B8h bit 0, 2 dan 3 (virtualisasi LBR, IBS dan PMC) dipaku 0, dan di lab IbsVirt dan PmcVirt bernilai 0.
+
+  SPEC_CTRL (48h) punya capability sendiri: Fn8000_000A_EDX[SpecCtrl] (bit 20), tanpa enable di 0B8h, bernilai 1 di lab. Dengan capability itu VMRUN memuat SPEC_CTRL guest dari VMCB (6E0h, yaitu state-save 2E0h) dan #VMEXIT menyimpannya; untuk kebanyakan guest perilaku prosesor ditentukan OR nilai host dan guest (§15.37.1). SPEC_CTRL tetap di-intercept sampai ada audit tersendiri (§8.6).
+- **MSR yang detailnya bergantung model.**
+  - Didefinisikan APM, tetapi tetap perlu audit per model: kontrol P-state C001_0061h–0063h (§17.1) dan watchdog C001_0074h (§9.3.1.5).
+  - Dari PPR 56569 (Model 51h, kerabat Zen 3): pemicu SMI C001_0056h (disebut Table A-1, definisinya di PPR), redirect MCE C001_0022h, IO trap C001_0054h dan basis C-state C001_0073h. Basis konfigurasi MMIO C001_0058h juga dari PPR; tulisnya masuk lantai, bacanya tetap perlu audit.
+  - Bank MCA.
+
+### 8.5 Pembagian bukti dan urutan launch
+
+Tiga pemeriksaan membuktikan bagian yang berbeda:
+
+- `lapisid_vmcb_check_control()`: V3 tepat `94440008h` (MSR_PROT nyala, IOIO_PROT mati), 040h/048h sama dengan layout, dan clean bits 0. Clean bit 1 hanya mencakup IOPM_BASE dan MSRPM_BASE (Figure 15-4). APM tidak membahas tembolok isi peta; isinya aman karena peta selesai dan diperiksa sebelum VMRUN pertama pada LP mana pun dan tidak pernah ditulis lagi.
+- `lapisid_vmcb_check_ownership()`: basis peta adalah klaim shared tunggal yang tidak terjangkau lewat NPT.
+- `lapisid_svm_msrpm_check()` dan `lapisid_svm_iopm_check()`: isi byte peta. Pemeriksaan MSRPM tidak membuktikan apa pun tanpa MSR_PROT, dan pemeriksaan IOPM tidak membuktikan apa pun tanpa IOIO_PROT, yang mati di baseline. Karena itu keduanya selalu berpasangan dengan `check_control`. Test `test_svm_permission_maps_with_vmcb` memperlihatkan hal itu.
+
+Kewajiban pemanggil yang tidak dapat diperiksa di sini:
+
+- peta yang diperiksa adalah memori di `msrpm_pa`/`iopm_pa` (VA = PA);
+- halamannya WB;
+- halamannya ditulis dan diperiksa lewat mapping dengan C-bit 0. APM tidak menyebut atribut enkripsi untuk pembacaan peta oleh prosesor. Basisnya berada di bawah lebar efektif sehingga tanpa C-bit, dan dengan analogi tabel halaman (§7.10.4) artinya dibaca tanpa enkripsi. Ini kesimpulan, bukan pernyataan APM;
+- tidak ada perangkat yang menulis peta lewat DMA.
+
+Urutan launch (kode launch belum ada):
+
+1. BSP mengklaim MSR_PERMISSION_MAP (2 halaman) dan IO_PERMISSION_MAP (3 halaman), memetakannya VA = PA, WB dan C-bit 0, lalu memanggil `initialize` dan `check` untuk kedua peta sebelum AP dimulai.
+2. Setiap LP menjalankan `lapisid_vmcb_initialize_control`, `lapisid_vmcb_check_ownership`, kedua `check` peta dan `lapisid_vmcb_check_control`, lalu melapor ke rendezvous launch (desain B, §6). TLB_CONTROL untuk VMRUN pertama sudah ditulis `initialize_control` (flush capability).
+3. Tidak ada LP yang menjalankan VMRUN sebelum semua LP melapor `OK`. Satu hasil selain `OK` me-rollback semua LP sebelum ada VMRUN. Tidak ada peta cadangan, status parsial atau percobaan ulang dengan peta lain.
+4. Setelah launch, pemeriksaan isi peta dan `check_ownership` tidak dijalankan lagi, karena peta dan NPT (desain B) tidak berubah. Peta tidak ditulis lagi. `check_control` dirancang untuk dijalankan sebelum setiap VMRUN, termasuk re-entry setelah #VMEXIT (`vmcb.h`); biayanya ikut diukur bersama jalur exit (docs/15 §4).
+
+### 8.6 Catatan untuk langkah 5 (belum diimplementasikan)
+
+Handler exit MSR kelak:
+
+- hanya menerima EXITCODE 7Ch dengan EXITINFO1 0 (RDMSR) atau 1 (WRMSR), dan selain itu berhenti;
+- mengambil indeks MSR dari ECX guest;
+- memakai tabel keputusan AMD per arah: sumber nilai, mask writable dan fault semantics (docs/15 §3);
+- bila akses diemulasikan sampai selesai, handler meniru efek instruksi yang selesai secara native:
+  - RDMSR mengisi EDX:EAX guest, lalu guest dilanjutkan dengan RIP = nRIP;
+  - RFLAGS.RF guest dibersihkan. Prosesor membersihkan RF setelah setiap instruksi yang selesai (§3.1.6), sedangkan state-save menyimpan state seperti saat intercept terjadi (§15.7.1). Breakpoint instruksi untuk instruksi saat ini diperiksa sebelum intercept (§15.7), jadi RDMSR/WRMSR yang dijalankan ulang dengan RF 1 setelah #DB breakpoint memang sampai ke intercept dengan RF 1. Bila RF 1 itu dimuat lagi oleh VMRUN, breakpoint instruksi pada instruksi di nRIP ditekan (§15.5.1), padahal secara native breakpoint itu terjadi;
+  - INTERRUPT_SHADOW (068h bit 0) dibersihkan karena instruksinya sudah selesai. Ini kesimpulan: §15.21.5 hanya menyatakan field itu disimpan saat #VMEXIT dan dimuat saat VMRUN;
+  - bila RFLAGS.TF guest 1 dan DebugCtl.BTF guest 0, trap single-step yang secara native terjadi tepat setelah instruksi selesai (§3.1.6) juga harus terjadi. Di DR6 state-save (568h), BS (bit 14) diset dan B3–B0 dikosongkan, lalu #DB diinjeksi dengan EVENTINJ `0000_0000_8000_0301h` (vector 01h, TYPE 3, V). Pengosongan B3–B0 adalah kesimpulan dari teks manual: §13.1.1.3 menyatakan B3–B0 diperbarui pada setiap kondisi breakpoint, Table 13-2 menyebut single step sebagai salah satunya, dan RDMSR/WRMSR tidak punya operand data yang dapat cocok dengan DR0–DR3. Melanjutkan di nRIP dengan TF 1 saja membuat trap datang satu instruksi terlambat (§15.5.1);
+  - dengan DebugCtl.BTF 1, TF hanya men-trap transfer kontrol, jadi RDMSR/WRMSR yang selesai tidak menghasilkan #DB (§13.1.1.6). Saat ini guest tidak dapat menyalakan BTF: virtualisasi LBR mati, dan setiap akses DebugCtl exit dan berakhir `UNSUPPORTED`. Bila DebugCtl kelak diemulasikan, aturan di atas membaca BTF dari salinan guest, dan setiap #DB yang diinjeksi juga membersihkan BTF dan LBR di salinan itu, seperti #DB native (§13.1.6);
+- bila handler menaikkan `#GP(0)`: RIP tetap menunjuk RDMSR/WRMSR, karena #GP adalah fault; RAX dan RDX tidak diubah; EVENTINJ = `0000_0000_8000_0B0Dh` (vector 0Dh, TYPE 3, EV, V).
+
+Test langkah 5 mencakup keempat kasus: selesai, selesai dengan RF 1 dan breakpoint instruksi di nRIP, selesai dengan TF 1, dan `#GP(0)`.
+
+Untuk fault dan nilai:
+
+- `check_control` dijalankan sebelum setiap VMRUN (§8.5), jadi memerlukan relaksasi berupa daftar tepat encoding yang boleh diinjeksi handler: `#GP(0)` dan `#DB` di atas, ditambah reinjeksi bila intercept #AC/#DB (§7) kelak ditambahkan. Bila model timer (docs/15 §4.3) memilih emulasi lewat TSC_OFFSET, relaksasi TSC_OFFSET yang tepat juga diperlukan.
+- Keputusan `UNSUPPORTED` dan `AUDIT_REQUIRED` menghentikan aktivasi.
+- Host tidak boleh menerima #GP sendiri, karena IRET menghapus mask NMI (§3).
+- Akses tidak pernah diteruskan ke hardware begitu saja, dan nilai tidak pernah dikarang.
+- VM_HSAVE_PA dan TSC Ratio diambil per LP, supaya bayangan baca mengembalikan nilai native.
+- Setiap MSR yang tulisnya diemulasikan dengan bayangan juga harus di-intercept bacanya.
+- Bila Fn8000_000A_EDX[SpecCtrl] = 1 (di lab 1), SPEC_CTRL guest berada di VMCB (6E0h) dan dimuat setiap VMRUN, berapa pun bit MSRPM-nya. Field itu diisi nilai native sebelum VMRUN pertama (bagian state guest), dan handler mengemulasi baca dan tulis SPEC_CTRL terhadap field itu, bukan terhadap MSR host. Gate belum mewajibkan bit 20, dan tanpa bit itu mekanisme §15.37.1 tidak tersedia. Langkah state guest memilih antara mewajibkan bit 20 di gate atau menyimpan dan memulihkan SPEC_CTRL fisik di sekitar VMRUN.
+
+### 8.7 Bukti
+
+**Test baru.** Ada enam fungsi baru di `tests/unit/test_native.c`. Jumlah `REQUIRE` naik dari 1109 ke 1285, dan fungsi test dari 33 ke 39.
+
+- `test_svm_permission_map_layout`: ukuran 2000h/3000h dan alignment 4096, ditulis sebagai literal.
+- `test_svm_msrpm_image` dan `test_svm_iopm_image`:
+  - pemeriksaan pertama dalam proses terjadi sebelum `initialize` mana pun: peta yang setiap byte-nya FFh lolos dan peta 00h ditolak. Urutannya berlawanan untuk kedua jenis peta (MSRPM FFh dulu, IOPM 00h dulu), sehingga `check` yang menolak atau meloloskan panggilan pertamanya, menolak selama belum ada peta yang dibangun, atau membandingkan dengan image yang ditinggalkan `initialize` ikut terlihat;
+  - membangun peta di atas sampah 00h, 5Ah dan FFh, lalu memastikan penjaga 4096 byte sebelum peta dan 64 byte setelahnya tidak berubah;
+  - memastikan `check` menolak sampah, lolos setelah `initialize`, dan tidak menulis apa pun (dibandingkan dengan snapshot);
+  - menguji argumen NULL;
+  - merusak satu byte di setiap tepi range, vektor reserved dan ekor IOPM, lalu memperbaikinya dengan `initialize`; setiap perbaikan diperiksa byte demi byte;
+  - dua kerusakan yang menjaga checksum. Pertama, 257 byte dan satu bit lagi, sehingga jumlah 8 dan 16 bit isi peta tetap sama. Kedua, 256 byte dan bit 7 di dua byte yang berjarak 8, sehingga jumlah itu dan juga XOR byte serta word 16, 32 dan 64 bit tetap sama;
+  - menyapu setiap bit tunggal: 10000h bit MSRPM dan 18000h bit IOPM;
+  - merusak satu byte di setiap posisi peta, tepat setelah `check` lolos, lalu memastikan `initialize` memperbaikinya. Jadi `initialize` terbukti memperbaiki kerusakan satu byte di posisi mana pun, juga sesudah pemeriksaan yang lolos. Kerusakan berbentuk lain hanya diuji pada kasus di atas.
+- `test_svm_msrpm_floor`:
+  - 70 entri, yaitu lantai, keputusan P3 dan tepi range. Setiap entri dicocokkan dengan locator Table 15-8 lokal, dan setiap bitnya diperiksa wajib;
+  - pembersihan sebagian byte bersama tetap ditolak, termasuk pembersihan yang hanya mengenai bit di luar lantai;
+  - ketiga range menutup bit 0..BFFFh tepat sekali;
+  - MSR di luar peta dikenali;
+  - setiap MSR tercakup yang keputusan P3-nya bukan `UNSUPPORTED` di-intercept dua arah.
+- `test_svm_permission_map_arguments`:
+  - peta kedua dari setiap jenis yang belum dibangun (semua 00h) ditolak, tepat setelah peta lain dibangun;
+  - `check` menilai isi argumennya sendiri: peta yang setiap byte-nya FFh tanpa `initialize` lolos, dan peta yang baik tetap lolos setelah peta yang terakhir dibangun dirusak;
+  - `initialize` tidak menulis di luar argumennya: peta lain serta penjaga 4096 byte sebelum dan 64 byte setelah kedua peta tetap utuh, dan setiap pembangunan ulang diperiksa byte demi byte;
+  - penjaga peta kedua bernilai FFh di depan dan di belakang, sehingga `initialize` yang membaca di luar petanya dan melewatkan pengisian ketika menemukan FFh ikut terlihat. Pembacaan di luar peta yang tidak mengubah hasil tidak dapat dilihat test ini.
+- `test_svm_permission_maps_with_vmcb`:
+  - V3 bernilai `94440008h` dan basis 040h/048h sesuai;
+  - tanpa MSR_PROT, `check_control` menolak sementara `msrpm_check` tetap OK;
+  - IOIO_PROT yang menyala ditolak `check_control`, sementara `iopm_check` tetap OK.
+
+**Implementasi alternatif.** Driver test lanjutan mengganti `REQUIRE` di badan setiap fungsi test terdaftar dengan versi yang mencatat kegagalan lalu lanjut. Helper tetap berhenti pada kegagalan pertamanya dan dihitung sekali di titik panggil. Driver dijalankan dengan header baru, dan hasil Clang 16.0.6 dan GCC 13.2.0 identik:
+
+| Implementasi | Test putaran sebelumnya | Test sekarang |
+|---|---|---|
+| modul baru | 0 gagal | 0 gagal |
+| setiap byte 00h (melewatkan semuanya) | 139 di 3 fungsi | 177 di 4 fungsi |
+| hanya kewajiban `vmcb.h` lama (tulis EFER, SYSCFG, HWCR, VM_CR, VM_HSAVE_PA, SVM_KEY dan ICR x2APIC); IOPM nol | 163.968 di 3 fungsi | 164.031 di 4 fungsi |
+| FFh hanya pada bagian yang dibaca prosesor (vektor reserved dan ekor IOPM 00h) | 28 di 3 fungsi | 76 di 4 fungsi |
+| `initialize` melewatkan pengisian bila byte terakhir FFh | 0 (lolos) | 88 di 4 fungsi |
+| `initialize` melewatkan pengisian bila byte setelah ujung FFh | 0 (lolos) | 6 di 1 fungsi |
+| `check` membandingkan jumlah 16 bit | 0 (lolos) | 4 di 2 fungsi |
+| `check` menilai peta yang terakhir dibangun, bukan argumennya | 0 (lolos) | 10 di 3 fungsi |
+| `check` membandingkan dengan image acuan yang diisi `initialize` | 0 (lolos) | 6 di 2 fungsi |
+| `check` juga menolak bila peta yang terakhir dibangun rusak | 0 (lolos) | 2 di 1 fungsi |
+| `initialize` IOPM melewatkan pengisian bila jumlah 16 bit cocok | 0 (lolos) | 1 di 1 fungsi |
+| `check` menolak peta yang tidak dibangun `initialize` | 0 (lolos) | 4 di 3 fungsi |
+| `check` membandingkan jumlah 16 bit dan XOR byte | 0 (lolos) | 2 di 2 fungsi |
+| `check` membandingkan jumlah 16 bit dan XOR word 64 bit | 0 (lolos) | 2 di 2 fungsi |
+| `initialize` melewatkan pengisian bila jumlah 16 bit dan XOR byte cocok | 0 (lolos) | 4 di 2 fungsi |
+| `initialize` juga menulis satu byte sebelum peta | 0 (lolos) | 13 di 4 fungsi |
+| `initialize` juga menulis 64 byte sebelum peta | 0 (lolos) | 13 di 4 fungsi |
+| `check` menolak selama belum ada peta yang dibangun | 0 (lolos) | 1 di 1 fungsi |
+| `check` menolak panggilan pertamanya | 0 (lolos) | 1 di 1 fungsi |
+| `initialize` MSRPM melewatkan pengisian bila sampel dua byte per 32 byte FFh | 0 (lolos) | 2 di 2 fungsi |
+| `initialize` IOPM melewatkan pengisian bila sampel tiga byte per 32 byte FFh | 0 (lolos) | 2 di 2 fungsi |
+| `initialize` melewatkan pengisian setelah `check` lolos bila byte pertama dan terakhir FFh | 0 (lolos) | 2 di 2 fungsi |
+| `initialize` melewatkan pengisian bila byte lantai dan tepi range FFh | 0 (lolos) | 2 di 2 fungsi |
+
+Angka besar berasal dari sapuan bit yang menghitung setiap bit. Baris 5–8 adalah implementasi salah dari review adversarial, baris 9–12 dari verifikasi perbaikan, dan sebelas baris terakhir dari verifikasi akhir. Test sebelum review meloloskan kesembilan belasnya, dan kesebelas yang terakhir juga lolos test setelah perbaikan kedua. Menurut akibatnya, implementasi itu terbagi tiga:
+
+- **Fail-open:** `check` yang meloloskan peta rusak, yaitu `check` berbasis jumlah 16 bit (dengan atau tanpa XOR), `check` yang menilai peta yang terakhir dibangun, dan `check` yang membandingkan dengan image acuan (sebelum `initialize` pertama acuan itu masih 00h). Varian jumlah + XOR, misalnya, meloloskan peta dengan 256 byte 00h, yaitu 2048 MSR atau port yang dilewatkan.
+- **Merusak memori lain:** `initialize` yang menulis sebelum petanya.
+- **Fail-closed:** sisanya, yaitu `initialize` yang melewatkan pengisian (peta yang tidak terisi tetap ditolak `check` yang benar) dan `check` yang menolak terlalu banyak. Keduanya tetap melanggar kontrak: hanya isi peta yang menentukan hasil `check`, dan `initialize` menulis setiap byte.
+
+Di luar tabel, ke-51 implementasi salah yang ditulis reviewer dan verifier (26 dari dua putaran sebelumnya, 25 dari verifikasi akhir) gagal pada test sekarang dengan kedua compiler. Dua di antaranya hanya dapat dibangun tanpa `-Werror`, karena helper-nya tidak dipakai.
+
+Modul ini baru, jadi repository belum punya versi lamanya. Yang dibandingkan adalah implementasi yang masih lolos kontrak lama, alternatif desain yang ditolak, dan implementasi salah dari review.
+
+**Mutasi.** Ada 508 mutan. Verdict setiap mutan identik di Clang dan GCC, dan identik dengan putaran sebelum review:
+
+- 457 mutan lama pada `svm_capability`, `vmcb` dan `page_ownership`;
+- 51 mutan pada `permission_maps.{c,h}`. Jenisnya: nilai isi; batas, titik awal dan langkah loop isi atau cek; ukuran yang salah per peta; pembacaan atau penulisan melewati ujung; masker bit; verdict terbalik atau tetap; penanganan NULL; ukuran array ±1; dan struct tanpa alignment halaman.
+
+Hasil keseluruhan: 495 mati (483 oleh `REQUIRE`, 12 crash pada test NULL), 13 lolos dan semuanya ekuivalen, 0 tak terjelaskan, 0 anchor error. Dari 51 mutan `permission_maps`, 46 mati oleh `REQUIRE`, 4 crash pada test NULL, dan 1 ekuivalen. Mutan ekuivalen itu mengganti `!=` dengan `<` pada perbandingan byte dengan FFh; untuk `uint8_t`, `x < 0xFF` berlaku tepat bila `x != 0xFF`. Setiap mutan hanya mengubah satu potongan teks, jadi implementasi salah dari review, yang menambah logika baru, diuji terpisah (tabel di atas).
+
+**Hygiene.**
+
+- Objek target MSVC `-ffreestanding` (-O1 sampai -O3) tidak mengimpor simbol.
+- Perubahan `vmcb.h` hanya komentar, begitu pula perubahan `permission_maps.{h,c}` setelah review. Keluaran `clang -E -P` dari `vmcb.c`, `svm_backend.c`, `page_ownership.c`, `permission_maps.c` dan `test_native.c` sebelumnya identik sebelum dan sesudahnya.
+- Hasil kelima gate wajib ada di `PROGRESS.md`.
+
+**Review adversarial.** Tiga reviewer (kode dan test, fakta APM, dokumen dan aturan) memeriksa perubahan ini, dan tiga verifier independen menguji setiap temuan. Hasilnya 24 temuan (22 masalah berbeda, karena dua pasang menunjuk hal yang sama): 13 terkonfirmasi, 11 masuk akal, dan tidak ada yang dibantah. Tidak ada cacat di kode `permission_maps.c`. Semua temuan ditindaklanjuti:
+
+- **Test (4).** Empat implementasi salah lolos test lama: `check` yang menilai peta lain, dua varian `initialize` yang melewatkan pengisian, dan `check` berbasis jumlah 16 bit. Kini keempatnya gagal (tabel di atas). Satu kasus byte bersama kini benar-benar hanya mengenai bit di luar lantai.
+- **Lantai (1).** Tulis ke C001_0058h (basis konfigurasi MMIO) memenuhi alasan yang sama dengan IORR dan TOP_MEM, jadi masuk lantai.
+- **Klaim berlebihan (9).**
+  - `docs/17` menyebut IOPM "meng-intercept semuanya", padahal prosesor tidak membacanya selama IOIO_PROT mati. Komentar yang sama di `permission_maps.c` ikut diperbaiki.
+  - Header memasangkan pemeriksaan IOPM dengan MSR_PROT; yang benar IOIO_PROT.
+  - Kualifikasi "di CPL 0", "kesimpulan" untuk SME, "belum ada pemanggil" untuk pemeriksaan ulang, dan "melengkapi" untuk butir 6 kini ditulis.
+  - Alasan clean bit tidak lagi menarik kesimpulan yang tidak dinyatakan APM.
+- **Desain (6).**
+  - Opsi IOIO_PROT mati kini ditulis apa adanya: passthrough seluruh ruang port yang tidak dapat dibatasi per perangkat, jadi hanya bisa berupa pengecualian eksplisit pemilik. Rekomendasinya A.
+  - Aturan RIP langkah 5: RIP = nRIP hanya untuk akses yang diemulasikan sampai selesai; `#GP(0)` membiarkan RIP pada instruksinya.
+  - `check_control` dinyatakan berjalan sebelum setiap VMRUN, sedangkan pemeriksaan isi peta dan `check_ownership` hanya saat launch.
+  - Urutan launch kini punya rendezvous: tidak ada VMRUN sebelum semua LP lolos.
+  - SPEC_CTRL punya capability sendiri (aktif di lab) dan kewajiban pengisian field VMCB-nya.
+  - Jalur emulasi TSC diserahkan ke model timer (docs/15 §4.3).
+- **Ketepatan (4).** Klasifikasi MSR P-state dan watchdog (APM, bukan PPR), daftar byte bersama, catatan izin `lab-output/`, dan komentar test.
+
+**Verifikasi perbaikan.** Setelah perbaikan pertama, tiga verifier independen memeriksa ulang ke-24 temuan: 21 tuntas dan 3 sebagian (opsi IOIO B, relaksasi TSC_OFFSET dan paragraf byte bersama). Mereka juga mencatat 16 hal baru (13 masalah berbeda), antara lain aturan single-step (TF 1 menghasilkan `#DB`) pada jalur emulasi, SPEC_CTRL yang bergantung pada capability, kata "akses MSR" yang terlalu luas, angka review yang salah, dan empat implementasi salah lain yang lolos test (baris 9–12 tabel). Semuanya diperbaiki.
+
+**Verifikasi akhir.** Tiga verifier lain memeriksa perbaikan kedua. Dari 19 item, 17 tuntas dan 2 sebagian: kalimat SPEC_CTRL di `PROGRESS.md`, serta dua pembangunan ulang yang belum diperiksa dan klaim `initialize` yang terlalu luas. Mereka mencatat 17 hal baru (14 masalah berbeda), dan semuanya ditindaklanjuti:
+
+- **Test (5).** Sebelas implementasi salah lolos test (sebelas baris terakhir tabel): `check` jumlah + XOR, `initialize` yang menulis sebelum peta, `initialize` yang melewatkan pengisian berdasarkan sampel byte atau hasil `check` sebelumnya, dan `check` yang menolak panggilan pertamanya atau menolak selama belum ada peta yang dibangun. Test kini menutup keempat celah itu. Selain itu, kedua pembangunan ulang kini diperiksa byte demi byte, dan kalimat tentang driver lanjutan diperbaiki.
+- **Fakta manual (2).** Jalur emulasi kini juga membersihkan RFLAGS.RF (§3.1.6, §15.5.1). Aturan single-step kini mencatat DebugCtl.BTF dan pengosongan DR6.B3–B0.
+- **Dokumen (4).** Batas hot-plug opsi B, kalimat SPEC_CTRL di `PROGRESS.md`, ringkasan kewajiban IOPM, dan langkah 4 di `CHECKPOINT.md` (desain B, tanpa shootdown runtime).
+- **Skrip pemasangan (2).** Skrip kini membangun ulang dokumen dari sumber mentahnya dan menolak isian kosong. Penulisannya all-or-nothing, dengan pemulihan otomatis dari cadangan bila ada yang gagal.
+- **Memori agen (1).** Catatan izin `lab-output/` diselaraskan: hanya `baseline*.json`, tanpa key dan bundle.
+
+Setelah perbaikan ini, modul baru lolos test sekarang dengan Clang dan GCC, sedangkan ke-51 implementasi salah dan ketiga alternatif desain gagal.
+
+### 8.8 Risiko terbuka dan pertanyaan untuk pemilik
+
+**IOIO_PROT mati (risiko lama, tinggi).** Setiap IN, OUT, INS dan OUTS guest mencapai port tanpa exit atau audit, termasuk port konfigurasi PCI CF8h–CFFh (§15.24.5). Tahap IOMMU juga belum ada. Sebelum VMRUN pertama, pemilik memilih salah satu:
+
+- (A) Menyalakan IOIO_PROT (V3 `9C440008h`) dengan handler IOIO, di langkah yang menambah dispatcher exit. Karena IOPM sudah FFh, pilihan ini hanya mengubah satu bit baseline: setiap port menjadi exit, dan aktivasi berhenti sampai ada keputusan per port. Port yang kelak dilewatkan memerlukan audit per kelas, perangkat dan revisi firmware, setelah biaya handler diukur.
+- (B) IOIO_PROT tetap mati. Artinya seluruh ruang port 0..FFFFh, termasuk CF8h–CFFh, dilewatkan untuk semua perangkat, termasuk perangkat yang ditambahkan kelak, dan tidak dapat dibatasi per perangkat. Karena itu B adalah pengecualian eksplisit terhadap aturan fail-closed `CLAUDE.md` ("Perintah yang belum dikenal tetap fail-closed. Passthrough memerlukan audit per kelas, perangkat, dan revisi firmware"), yang hanya dapat diberikan pemilik untuk seluruh platform dan revisi firmware. Bila B dipilih, launch wajib mencocokkan inventaris perangkat dan revisi firmware yang diaudit dengan platform aktual dan menolak bila berbeda, sehingga perangkat yang belum diaudit dan sudah ada saat launch membuat launch gagal. Perangkat yang ditambahkan setelah launch (hot-plug) tidak tercakup pencocokan itu dan tetap mendapat passthrough; B tidak dapat menutup celah ini.
+
+Rekomendasi: A, karena hanya A yang sesuai aturan fail-closed. Akibatnya Windows baru dapat berjalan di bawah LapisID setelah port yang dipakainya diaudit dan handler IOIO diukur.
+
+**SME.** Bila peta ditulis lewat mapping dengan C-bit 1 saat SME aktif, DRAM berisi ciphertext. Menurut kesimpulan di §8.5 (bukan pernyataan APM) prosesor membaca peta tanpa enkripsi, jadi ia akan membaca ciphertext itu. Bit acak yang 0 berarti fail-open. Pilihannya:
+
+- menolak launch selama `memory_encryption_enabled` = 1 sampai ada bukti lab;
+- mewajibkan loader memeriksa mapping C-bit 0.
+
+SYSCFG lab belum terukur.
+
+**Urutan bit dalam byte MSRPM.** §15.11 tidak menyatakannya ulang, jadi urutan linear diambil dari konvensi IOPM. Image FFh tidak bergantung padanya, tetapi test, lantai dan passthrough kelak bergantung. Konfirmasi dengan trace lab sebelum passthrough pertama.
+
+**38Dh dan 38Fh.** Keduanya MSR PMU Intel dan tidak ada di Table A-1 AMD. Apakah P3 tetap `AUDIT_REQUIRED`? Di bawah isi FFh keduanya tetap exit.
+
+**Mode x2APIC Windows di lab belum diketahui.** Mode ini menentukan apakah lalu lintas EOI/TPR/ICR menjadi exit MSR, yang kemungkinan biaya exit terbesar.
+
+**`tools/compile-check.sh` tanpa `-std=c11`/`-Wpedantic`.** Celah ini sudah ada sebelumnya. File baru lulus kedua flag di dua script lain; perbaikannya sebaiknya perubahan terpisah.

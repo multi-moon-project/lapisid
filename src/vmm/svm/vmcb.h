@@ -1,0 +1,330 @@
+#ifndef LAPISID_VMCB_H
+#define LAPISID_VMCB_H
+
+#include "svm_capability.h"
+#include "../ept_npt/translation_builder.h"
+#include "../ept_npt/page_ownership.h"
+
+/* VMCB layout per AMD64 APM Vol. 2 (24593) rev. 3.46 Appendix B. Table B-1
+ * gives the control area (offsets 000h..3FFh, unused bytes must be zero);
+ * Table B-2 gives the state-save area, whose offsets are relative to 400h.
+ * The VMCB is one 4-KByte-aligned page accessed by physical address and
+ * should be mapped WB (section 15.5.1). Fields are stored little-endian at
+ * these byte offsets, so no compiler struct layout is involved. */
+
+#define LAPISID_VMCB_SIZE 4096u
+#define LAPISID_VMCB_CONTROL_SIZE 0x400u
+#define LAPISID_VMCB_STATE_SAVE 0x400u
+
+/* Table B-1, control area. */
+#define LAPISID_VMCB_CR_INTERCEPTS 0x000u        /* 15:0 reads, 31:16 writes */
+#define LAPISID_VMCB_DR_INTERCEPTS 0x004u
+#define LAPISID_VMCB_EXCEPTION_INTERCEPTS 0x008u /* vectors 0..31 */
+#define LAPISID_VMCB_INTERCEPT_VECTOR3 0x00Cu
+#define LAPISID_VMCB_INTERCEPT_VECTOR4 0x010u
+#define LAPISID_VMCB_INTERCEPT_VECTOR5 0x014u
+#define LAPISID_VMCB_PAUSE_FILTER_THRESHOLD 0x03Cu
+#define LAPISID_VMCB_PAUSE_FILTER_COUNT 0x03Eu
+#define LAPISID_VMCB_IOPM_BASE_PA 0x040u
+#define LAPISID_VMCB_MSRPM_BASE_PA 0x048u
+#define LAPISID_VMCB_TSC_OFFSET 0x050u
+#define LAPISID_VMCB_GUEST_ASID 0x058u           /* bits 31:0 */
+#define LAPISID_VMCB_TLB_CONTROL 0x05Cu          /* bits 39:32 of 058h */
+#define LAPISID_VMCB_VIRTUAL_INTERRUPT 0x060u
+#define LAPISID_VMCB_INTERRUPT_SHADOW 0x068u
+#define LAPISID_VMCB_EXITCODE 0x070u
+#define LAPISID_VMCB_EXITINFO1 0x078u
+#define LAPISID_VMCB_EXITINFO2 0x080u
+#define LAPISID_VMCB_EXITINTINFO 0x088u
+#define LAPISID_VMCB_NESTED_CONTROL 0x090u       /* bit 0 NP_ENABLE */
+#define LAPISID_VMCB_EVENTINJ 0x0A8u
+#define LAPISID_VMCB_N_CR3 0x0B0u
+#define LAPISID_VMCB_VIRTUALIZATION_EXT 0x0B8u   /* LBR/VMSAVE/IBS/PMC virt */
+#define LAPISID_VMCB_CLEAN_BITS 0x0C0u
+#define LAPISID_VMCB_NRIP 0x0C8u
+#define LAPISID_VMCB_GUEST_INSTRUCTION 0x0D0u    /* 0D0h..0DFh */
+/* 3E0h..3FFh is reserved for host usage. */
+#define LAPISID_VMCB_HOST_RESERVED 0x3E0u
+
+/* Table B-2, state-save area; absolute offset = 400h + table offset. */
+#define LAPISID_VMCB_SAVE_ES (LAPISID_VMCB_STATE_SAVE + 0x000u)
+#define LAPISID_VMCB_SAVE_CS (LAPISID_VMCB_STATE_SAVE + 0x010u)
+#define LAPISID_VMCB_SAVE_SS (LAPISID_VMCB_STATE_SAVE + 0x020u)
+#define LAPISID_VMCB_SAVE_DS (LAPISID_VMCB_STATE_SAVE + 0x030u)
+#define LAPISID_VMCB_SAVE_FS (LAPISID_VMCB_STATE_SAVE + 0x040u)
+#define LAPISID_VMCB_SAVE_GS (LAPISID_VMCB_STATE_SAVE + 0x050u)
+#define LAPISID_VMCB_SAVE_GDTR (LAPISID_VMCB_STATE_SAVE + 0x060u)
+#define LAPISID_VMCB_SAVE_LDTR (LAPISID_VMCB_STATE_SAVE + 0x070u)
+#define LAPISID_VMCB_SAVE_IDTR (LAPISID_VMCB_STATE_SAVE + 0x080u)
+#define LAPISID_VMCB_SAVE_TR (LAPISID_VMCB_STATE_SAVE + 0x090u)
+#define LAPISID_VMCB_SAVE_CPL (LAPISID_VMCB_STATE_SAVE + 0x0CBu)
+#define LAPISID_VMCB_SAVE_EFER (LAPISID_VMCB_STATE_SAVE + 0x0D0u)
+#define LAPISID_VMCB_SAVE_CR4 (LAPISID_VMCB_STATE_SAVE + 0x148u)
+#define LAPISID_VMCB_SAVE_CR3 (LAPISID_VMCB_STATE_SAVE + 0x150u)
+#define LAPISID_VMCB_SAVE_CR0 (LAPISID_VMCB_STATE_SAVE + 0x158u)
+#define LAPISID_VMCB_SAVE_DR7 (LAPISID_VMCB_STATE_SAVE + 0x160u)
+#define LAPISID_VMCB_SAVE_DR6 (LAPISID_VMCB_STATE_SAVE + 0x168u)
+#define LAPISID_VMCB_SAVE_RFLAGS (LAPISID_VMCB_STATE_SAVE + 0x170u)
+#define LAPISID_VMCB_SAVE_RIP (LAPISID_VMCB_STATE_SAVE + 0x178u)
+#define LAPISID_VMCB_SAVE_RSP (LAPISID_VMCB_STATE_SAVE + 0x1D8u)
+#define LAPISID_VMCB_SAVE_RAX (LAPISID_VMCB_STATE_SAVE + 0x1F8u)
+#define LAPISID_VMCB_SAVE_STAR (LAPISID_VMCB_STATE_SAVE + 0x200u)
+#define LAPISID_VMCB_SAVE_LSTAR (LAPISID_VMCB_STATE_SAVE + 0x208u)
+#define LAPISID_VMCB_SAVE_CSTAR (LAPISID_VMCB_STATE_SAVE + 0x210u)
+#define LAPISID_VMCB_SAVE_SFMASK (LAPISID_VMCB_STATE_SAVE + 0x218u)
+#define LAPISID_VMCB_SAVE_KERNEL_GS_BASE (LAPISID_VMCB_STATE_SAVE + 0x220u)
+#define LAPISID_VMCB_SAVE_SYSENTER_CS (LAPISID_VMCB_STATE_SAVE + 0x228u)
+#define LAPISID_VMCB_SAVE_SYSENTER_ESP (LAPISID_VMCB_STATE_SAVE + 0x230u)
+#define LAPISID_VMCB_SAVE_SYSENTER_EIP (LAPISID_VMCB_STATE_SAVE + 0x238u)
+#define LAPISID_VMCB_SAVE_CR2 (LAPISID_VMCB_STATE_SAVE + 0x240u)
+#define LAPISID_VMCB_SAVE_G_PAT (LAPISID_VMCB_STATE_SAVE + 0x268u)
+#define LAPISID_VMCB_SAVE_DBGCTL (LAPISID_VMCB_STATE_SAVE + 0x270u)
+#define LAPISID_VMCB_SAVE_SPEC_CTRL (LAPISID_VMCB_STATE_SAVE + 0x2E0u)
+
+/* Intercept vector 3 (00Ch) bits used by the LapisID baseline. */
+#define LAPISID_VMCB_V3_INIT (UINT32_C(1) << 3)
+#define LAPISID_VMCB_V3_CPUID (UINT32_C(1) << 18)
+#define LAPISID_VMCB_V3_INVD (UINT32_C(1) << 22)
+#define LAPISID_VMCB_V3_INVLPGA (UINT32_C(1) << 26)
+#define LAPISID_VMCB_V3_IOIO_PROT (UINT32_C(1) << 27)
+#define LAPISID_VMCB_V3_MSR_PROT (UINT32_C(1) << 28)
+#define LAPISID_VMCB_V3_SHUTDOWN (UINT32_C(1) << 31)
+/* Intercept vector 4 (010h): VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI and
+ * SKINIT are bits 0..6. */
+#define LAPISID_VMCB_V4_VMRUN (UINT32_C(1) << 0)
+#define LAPISID_VMCB_V4_SVM_INSTRUCTIONS UINT32_C(0x7f)
+
+/* 068h bit 0 INTERRUPT_SHADOW and bit 1 GUEST_INTERRUPT_MASK (SEV-ES) are
+ * guest state the processor saves on #VMEXIT; bits 63:2 are SBZ. */
+#define LAPISID_VMCB_INTERRUPT_STATE_MASK UINT64_C(0x3)
+
+/* 090h bit 0 NP_ENABLE. */
+#define LAPISID_VMCB_NP_ENABLE UINT64_C(1)
+
+/* TLB_CONTROL encodings (Table 15-9 / Table B-1 058h bits 39:32). 01h and 03h
+ * are in svm_capability.h. Other encodings are reserved. */
+#define LAPISID_SVM_TLB_CONTROL_NONE 0x00u
+#define LAPISID_SVM_TLB_CONTROL_FLUSH_GUEST_NON_GLOBAL 0x07u
+
+/* 060h bits 3:0 hold the 4-bit V_TPR; bits 7:4 are SBZ (Table B-1). */
+#define LAPISID_VMCB_V_TPR_MASK UINT64_C(0x0f)
+
+/* MSRPM: four 2-KByte vectors in two contiguous pages (section 15.11).
+ * IOPM: 64K+3 bits in 12 KBytes of contiguous memory (section 15.10.1). */
+#define LAPISID_SVM_MSRPM_SIZE UINT64_C(0x2000)
+#define LAPISID_SVM_IOPM_SIZE UINT64_C(0x3000)
+
+typedef struct LAPISID_PAGE_ALIGN {
+    uint8_t bytes[LAPISID_VMCB_SIZE];
+} lapisid_vmcb;
+
+/* Physical placement of one LP's SVM control structures. Every range is
+ * 4-KByte aligned, nonzero, below the effective physical address limit
+ * from the capability gate, and disjoint from the others. */
+typedef struct {
+    uint64_t vmcb_pa;
+    uint64_t msrpm_pa;      /* LAPISID_SVM_MSRPM_SIZE bytes */
+    uint64_t iopm_pa;       /* LAPISID_SVM_IOPM_SIZE bytes */
+    uint64_t nested_cr3_pa; /* NPT root built by the translation builder */
+    uint32_t guest_asid;    /* 1 .. asid_count - 1 */
+} lapisid_vmcb_control_layout;
+
+/*
+ * Runtime obligations that these host-side functions cannot check. The
+ * SVM runtime that meets them is not implemented, so nothing may execute
+ * VMRUN yet.
+ * - INIT. The intercept only postpones INIT (Table 15-12; sections 15.13.4,
+ *   15.21.8 and 15.28). After #VMEXIT(INIT) the INIT stays pending and is
+ *   held while GIF is 0. The next VMRUN sets GIF in guest mode, where the
+ *   still-set intercept exits with #VMEXIT(INIT) again at once, so the
+ *   guest cannot be resumed while it is pending. STGI in host mode takes
+ *   it: normally, reinitializing the LP, while VM_CR.R_INIT is clear, or as
+ *   #SX (vector 30, error code 1) while R_INIT is set, which clears it.
+ *   In host mode GIF is 1 except from CLGI or a #VMEXIT, which clears it,
+ *   to the next STGI (sections 15.6 and 15.17), so once R_INIT is set,
+ *   every INIT that reaches the LP in host mode arrives as #SX, not only
+ *   one held since a #VMEXIT(INIT). So the runtime sets R_INIT on each LP
+ *   after the capability gate (which requires it clear; LOCK protects only
+ *   SVMDIS and LOCK, section 15.30.1) and before that LP's first VMRUN,
+ *   but only once the LP runs on LapisID's IDT, whose #SX handler takes
+ *   every host-mode INIT, and no firmware code will send it INIT any more,
+ *   directly or by an all-excluding-self broadcast (Table 16-4), as MP
+ *   services may to wake or park an AP. After each #VMEXIT(INIT) it
+ *   executes STGI in host mode, takes #SX, emulates INIT on the guest
+ *   state, takes the SIPI vector from the guest's ICR write (the x2APIC
+ *   ICR, MSR 830h, through the MSRPM, or the xAPIC ICR page through the
+ *   NPT), and only then resumes the guest. R_INIT is cleared again on
+ *   teardown.
+ * - NMI. That STGI window also delivers any NMI held since the #VMEXIT to
+ *   the host IDT (Tables 15-10 and 15-13); the host hands it back to the
+ *   guest instead of dropping it, as it does an NMI whose delivery the
+ *   exit interrupted, which then sits in EXITINTINFO (section 15.7.2).
+ *   EVENTINJ cannot do that: lapisid_vmcb_check_control refuses a nonzero
+ *   EVENTINJ, and an injected NMI does not block further NMIs (section
+ *   15.20), so without an NMI intercept a physical NMI could nest into the
+ *   guest's handler. One way that needs neither: after CLGI, send this LP
+ *   an NMI IPI addressed to its own APIC ID (Table 16-4 allows NMI only
+ *   with a destination or all-excluding-self). It is held until VMRUN sets
+ *   GIF and is then taken in the guest like any NMI, with the usual NMI
+ *   blocking (Table 15-13). That blocking is the processor's NMI mask,
+ *   which is not part of the state VMRUN and #VMEXIT switch (sections
+ *   15.5.1 and 15.6) and which any IRET clears (section 8.2.3). So after
+ *   an exit taken inside the guest's NMI handler the host executes no IRET
+ *   before the next VMRUN: its exit path runs with interrupts disabled and
+ *   takes no exception, except the #SX of an INIT, after which the guest
+ *   is reinitialized anyway. The route needs the local APIC enabled
+ *   (APIC_BASE.AE, section 16.3.1). APIC_BASE holds the value the guest
+ *   chose (its RDMSR and WRMSR exit through the MSRPM and, while
+ *   msr_policy.h marks them AUDIT_REQUIRED, stop activation), so the host
+ *   reads AE and EXTD at every hand-back and has no route while AE is
+ *   clear. In xAPIC mode, writing the ICR's low doubleword sends the IPI
+ *   to the destination in its high doubleword (section 16.5), which the
+ *   guest may have written just before the exit, so the host saves that
+ *   doubleword first and restores it before VMRUN; the x2APIC ICR (830h)
+ *   takes both halves in one WRMSR. The alternatives are the NMI and IRET
+ *   intercepts, with the runtime emulating NMI blocking, or NMI
+ *   virtualization (section 15.21.10), which needs Fn8000_000A_EDX[VNMI]
+ *   and the NMI intercept; lapisid_vmcb_check_control accepts neither
+ *   today, as its baseline has no NMI or IRET intercept and no
+ *   V_NMI_ENABLE.
+ * - MSRPM. Before the first VMRUN on any LP the map at msrpm_pa holds the
+ *   image lapisid_svm_msrpm_initialize writes (every byte FFh) and passes
+ *   lapisid_svm_msrpm_check (permission_maps.h), and nothing writes it
+ *   again. With MSR_PROT, every RDMSR and WRMSR that passes the exceptions
+ *   common to all MSRs (#GP outside CPL 0) then exits (section 15.11). A
+ *   later map that passes an MSR through must keep the floor listed in
+ *   permission_maps.h. That floor has writes to EFER (C000_0080h; section
+ *   3.1.7 says the VMM should always prevent guest EFER writes, and VMRUN
+ *   refuses a guest EFER.SVME of 0, section 15.5.1), SYSCFG (C001_0010h),
+ *   HWCR (C001_0015h), VM_CR (C001_0114h), VM_HSAVE_PA (C001_0117h) and
+ *   SVM_KEY (C001_0118h). The last five are not part of the state VMRUN
+ *   switches, so a guest write would change them for the host.
+ *   SYSCFG.MemEncryptionModeEn and HostMultiKeyMemEncrModeEn stay writable
+ *   until one of them is set (section 3.2.1); set after the gate, either
+ *   one can make an address that lapisid_page_ledger_check_translation
+ *   admitted an alias of a protected page, through the C-bit or an
+ *   EncrKeyID field (sections 7.10.4 and 7.10.9). It also has writes to
+ *   APIC_BASE (1Bh), whose EXTD bit and base field (sections 16.3.1 and
+ *   16.9) decide where the guest's ICR is, and to the x2APIC ICR (830h),
+ *   both for the INIT obligation above, and reads of EFER (SVME is 1 in
+ *   every guest), VM_CR (R_INIT, which the runtime sets) and VM_HSAVE_PA
+ *   (the host save area's address). The exit handler raises #GP(0)
+ *   wherever the processor would, by checking the access against its own
+ *   table before any host RDMSR or WRMSR, never by letting the host take
+ *   #GP: any IRET clears the NMI mask (see NMI above). No handler exists
+ *   yet, so every MSR exit stops activation.
+ * - IOPM. The baseline has no IOIO_PROT intercept, so every guest IN, OUT,
+ *   INS and OUTS reaches its port without an exit or an audit, the PCI
+ *   configuration ports CF8h..CFFh included (section 15.24.5); VMRUN
+ *   checks only the IOPM's extent (section 15.5.1). Before the first VMRUN
+ *   the owner decides between two things. One is IOIO_PROT on (vector 3
+ *   9C440008h) with an IOIO exit handler; any port a later map passes
+ *   through then needs its own audit per device class, device and
+ *   firmware revision. The other is IOIO_PROT off, which passes the whole
+ *   port space through for every device, present or added later, cannot
+ *   be narrowed to one device, and so is an explicit owner exception to
+ *   the fail-closed rule for the whole platform and firmware revision;
+ *   launch must then refuse a platform whose devices or firmware revision
+ *   differ from the audited ones. Either way the map at iopm_pa holds the
+ *   image lapisid_svm_iopm_initialize writes (every byte FFh) and passes
+ *   lapisid_svm_iopm_check, so with IOIO_PROT on every port exits until an
+ *   audited port policy exists.
+ * - Map memory. Both maps are written and checked at their physical
+ *   addresses through WB mappings with the C-bit clear, and no device
+ *   writes them by DMA (permission_maps.h).
+ * - TLB_CONTROL. lapisid_vmcb_check_control accepts every encoding the
+ *   capability supports; choosing one is the runtime's job. It writes
+ *   npt_change_tlb_control (03h with FlushByAsid, else 01h) before the
+ *   first VMRUN on an ASID and after every NPT change that decreases a
+ *   permission, clears a present bit or changes a translation; section
+ *   15.16.1 allows only 011b or 001b there, never 07h. It writes 00h only
+ *   after a VMRUN has consumed that flush.
+ */
+
+/*
+ * Zeroes the whole VMCB page and writes the LapisID control baseline:
+ * - Intercepts INIT, CPUID, INVD, INVLPGA, MSR_PROT and SHUTDOWN (vector
+ *   3), and VMRUN plus every other SVM instruction (vector 4). VMRUN must be
+ *   intercepted (section 15.5.1). An INIT that is not intercepted would be
+ *   taken normally while R_INIT is clear, reinitializing the LP, or raised
+ *   as #SX inside the guest while it is set (Table 15-12). INVD writes no
+ *   modified line back (Vol. 3, INVD), so a guest INVD would discard data
+ *   in caches it shares with the host, hypervisor pages included. VMLOAD,
+ *   VMSAVE, STGI, CLGI and SKINIT run unvirtualized in a guest, so they
+ *   stay intercepted too.
+ * - Nothing else: no CR/DR/exception, interrupt, RDTSC, HLT, PAUSE or IOIO
+ *   intercepts (so the processor does not consult the IOPM), TSC_OFFSET 0,
+ *   no clean bits, and no AVIC, SEV, LBR or VMSAVE virtualization.
+ * - NP_ENABLE with N_CR3, IOPM/MSRPM base and guest ASID. TLB_CONTROL for
+ *   the first VMRUN is the capability's flush: 03h (this guest) with
+ *   FlushByAsid, else 01h, which Table 15-9 reserves for legacy hardware.
+ *   VMRUN does not clear TLB_CONTROL; resetting it is the caller's job.
+ * The capability must be one the SVM capability gate could produce
+ * (UNSUPPORTED otherwise). The layout must be valid (INVALID_ARGUMENT
+ * otherwise). The guest state-save area stays zero until Windows handoff.
+ * Both inputs are read before the page is written, so either may lie
+ * inside *vmcb. On failure *vmcb is unchanged.
+ * Nothing here executes VMRUN or touches EFER, VM_HSAVE_PA or the TLB.
+ */
+lapisid_status lapisid_vmcb_initialize_control(
+    const lapisid_svm_capability *capability,
+    const lapisid_vmcb_control_layout *layout, lapisid_vmcb *vmcb);
+
+/*
+ * Re-checks a VMCB control area before a VMRUN would be attempted. It
+ * returns OK only if the area still matches what
+ * lapisid_vmcb_initialize_control wrote for this capability and layout:
+ * - The intercept vectors, IOPM/MSRPM base, ASID, NP_ENABLE and N_CR3 are
+ *   exactly as written, so a pointer moved to another valid page is caught.
+ * - Only these fields may differ:
+ *   - TLB_CONTROL may be 00h, 01h, or 03h/07h with FlushByAsid.
+ *   - V_TPR bits 3:0 may change.
+ *   - The guest interrupt state in 068h bits 1:0 (INTERRUPT_SHADOW and
+ *     GUEST_INTERRUPT_MASK); 068h bits 63:2 are SBZ.
+ *   - The exit information 070h..08Fh (EXITCODE, EXITINFO1/2,
+ *     EXITINTINFO) and 0C8h..0DFh (nRIP, fetched bytes), which the
+ *     processor writes.
+ *   - The host-reserved area 3E0h..3FFh may change.
+ * - EVENTINJ must be zero, since no injection encoder exists yet.
+ * Every other control byte must be zero. The state-save area is not
+ * examined, nor are the MSRPM and IOPM contents (permission_maps.h). The
+ * encoding is checked, not whether the runtime chose the right
+ * TLB_CONTROL or interrupt shadow for this entry. Returns:
+ * - AUDIT_REQUIRED on any mismatch.
+ * - UNSUPPORTED for a capability the gate could not produce.
+ * - INVALID_ARGUMENT for NULL pointers or an invalid layout.
+ */
+lapisid_status lapisid_vmcb_check_control(
+    const lapisid_svm_capability *capability,
+    const lapisid_vmcb_control_layout *layout, const lapisid_vmcb *vmcb);
+
+/*
+ * Binds a layout to LapisID's own protected pages before the first VMRUN on
+ * LP logical_processor_index:
+ * - every layout address is 4-KByte aligned (INVALID_ARGUMENT otherwise,
+ *   before anything else is read);
+ * - the whole ledger passes lapisid_page_ledger_audit, claim limits
+ *   included;
+ * - the builder passes its own audit and is bound to the ledger
+ *   (lapisid_page_ledger_check_translation), which also keeps every
+ *   mapped address below the ledger's width, so a C-bit alias cannot
+ *   reach these pages either, as long as the ledger was initialized with
+ *   the gate's effective width and SYSCFG keeps the encryption bits the
+ *   gate captured (see the MSRPM obligation), and both are SVM;
+ * - nCR3 is the builder's root table (tables[0]);
+ * - the VMCB is that LP's one-page CONTROL_PAGE claim, the MSRPM the shared
+ *   two-page MSR_PERMISSION_MAP claim and the IOPM the shared three-page
+ *   IO_PERMISSION_MAP claim, each claim starting at the layout's address.
+ * So the guest cannot reach, and no other LP or owner holds, a page the VMCB
+ * points at. It does not read the MSRPM or IOPM contents
+ * (permission_maps.h). Writes nothing. INVALID_ARGUMENT for a NULL
+ * argument, an unaligned layout address, or an unusable ledger or
+ * malformed builder; AUDIT_REQUIRED for any other mismatch.
+ */
+lapisid_status lapisid_vmcb_check_ownership(
+    const lapisid_page_ledger *ledger,
+    const lapisid_translation_builder *builder,
+    const lapisid_vmcb_control_layout *layout,
+    uint32_t logical_processor_index);
+
+#endif

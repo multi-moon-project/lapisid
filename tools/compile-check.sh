@@ -11,8 +11,12 @@ CC=${CC:-clang}
     "$ROOT/src/vmm/vmexit/latency_policy.c" \
     "$ROOT/src/vmm/vmx/vmx_backend.c" \
     "$ROOT/src/vmm/svm/svm_backend.c" \
+    "$ROOT/src/vmm/svm/svm_capability.c" \
+    "$ROOT/src/vmm/svm/vmcb.c" \
+    "$ROOT/src/vmm/svm/permission_maps.c" \
     "$ROOT/src/vmm/ept_npt/memory_isolation.c" \
     "$ROOT/src/vmm/ept_npt/translation_builder.c" \
+    "$ROOT/src/vmm/ept_npt/page_ownership.c" \
     "$ROOT/src/vmm/vmexit/dispatch_policy.c" \
     "$ROOT/src/cpu/cpuid_policy/cpuid_policy.c" \
     "$ROOT/src/cpu/msr_policy/msr_policy.c" \

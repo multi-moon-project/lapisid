@@ -40,7 +40,9 @@ typedef struct LAPISID_LP_ALIGN_64 {
     uint32_t logical_processor_index;
     lapisid_backend backend;
     lapisid_lp_phase phase;
-    uint32_t reserved;
+    /* Nonzero while a record that was ACTIVE sits in CLEANUP_FAILED, so it
+     * stays counted in active_count until a later cleanup releases it. */
+    uint32_t rollback_was_active;
     uint8_t padding[24];
 } lapisid_lp_state;
 
@@ -91,9 +93,12 @@ lapisid_status lapisid_lp_group_fail(
 /* Calls cleanup in reverse LP order for every record not yet released. A
  * cleanup failure does not skip other LPs and leaves that record for retry.
  * ROLLED_BACK is reported only after every nonzero resource was cleaned.
- * The callback supplies backend operations; this state machine itself has no
- * IPI, rendezvous, VMXOFF or processor-state functionality. A runtime launcher
- * must provide those operations and its all-LP synchronization separately. */
+ * prepared_count and active_count describe the records still held: an LP
+ * that was active when its cleanup failed counts as active until a later
+ * cleanup of it succeeds, also across retries. The callback supplies backend
+ * operations; this state machine itself has no IPI, rendezvous, VMXOFF or
+ * processor-state functionality. A runtime launcher must provide those
+ * operations and its all-LP synchronization separately. */
 lapisid_status lapisid_lp_group_rollback(
     lapisid_lp_group *group, lapisid_lp_cleanup_fn cleanup, void *context);
 
