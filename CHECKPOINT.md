@@ -44,6 +44,6 @@ Dokumen ini menggantikan daftar kerja lama. Nomor tugas yang disebut audit sebel
 - Semua test host bisa dilanjutkan tanpa menunggu hardware.
 - Tidak ada perubahan firmware, boot order, Secure Boot, TPM, IOMMU, atau setelan penyimpanan tanpa otorisasi pemilik.
 - Hanya gunakan disk lab kosong dan recovery teruji untuk aktivasi UEFI.
-- `lab-output/` tidak dibaca ke konteks agen atau disalin ke Git.
+- Pemilik mengizinkan pembacaan hanya `lab-output/baseline*.json`, dan hanya nilai hardware yang diperlukan. Jangan mencetak identifier asli atau menyalin evidence/profil asli ke Git. Key penandatangan dan bundle tidak dibaca; rinciannya di `CLAUDE.md`.
 
 Catat setiap hasil aktual di `PROGRESS.md`, termasuk test gagal dan tahap yang belum bisa dijalankan. Jangan mengubah status P6–P8 menjadi selesai karena dokumentasi atau fungsi skeleton sudah ditulis.

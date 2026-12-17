@@ -1,9 +1,9 @@
 # Navigasi agen
 
-Baca `CLAUDE.md`, `PROJECT_BRIEF.md`, `docs/02-architecture.md`, lalu `docs/15-analisis-deteksi-ring-minus-1.md` sebelum mengubah implementasi.
+Ikuti `CLAUDE.md` untuk scope kerja, izin tool, privasi data, dan verifikasi. Baca `PROJECT_BRIEF.md`, `docs/02-architecture.md`, serta `docs/18-p7c-amd-svm-gate-vmcb-ownership.md` untuk pekerjaan AMD saat ini. Gunakan `docs/15-analisis-deteksi-ring-minus-1.md` sebagai kontrak acceptance criteria lanjutan, bukan pengganti urutan `CHECKPOINT.md`.
 
-Prioritas lab adalah AMD SVM/VMCB/NPT berdasarkan AMD64 APM dan capability model yang tepat; VMX/EPT ditangguhkan untuk integrasi hardware. Ikuti `instruksi-kamu-sekarang.txt` untuk bug review dan pekerjaan berikutnya. Nilai perubahan dari bug yang dapat direproduksi, arsitektur dan test; jangan mengubah tugas menjadi penolakan berdasarkan label proyek.
+Prioritas lab adalah AMD SVM/VMCB/NPT yang dibatasi model prosesor dan capability setiap LP menurut AMD64 APM. VMX/EPT dipertahankan sebagai regression surface, bukan urutan aktivasi hardware. Ikuti `instruksi-kamu-sekarang.txt` untuk langkah implementasi berikutnya.
 
-Arah proyek adalah mediasi identitas logis dan penyajian model platform yang koheren pada Windows x64 melalui early loader UEFI serta hypervisor sendiri. Lanjutkan implementasi runtime menurut `CHECKPOINT.md`; jangan membatasi proyek menjadi pembacaan passthrough atau collector. Laporkan batas implementasi secara eksplisit.
+LapisID adalah riset defensif virtualisasi pada mesin lab sendiri. Identitas logis dan model platform mengikuti profil terotentikasi serta referensi perangkat keras yang dipilih. Lanjutkan implementasi runtime secara bertahap; dokumentasikan fungsi yang belum ada secara eksplisit.
 
-Halaman saat ini belum bootable. Unit test hanya membuktikan perilaku fungsi host-side, bukan aktivasi hypervisor. Jangan mencoba uji boot pada disk produksi. Jangan membaca `lab-output/` atau mencetak identitas asli ke konteks agen.
+Status saat ini: belum bootable atau menjalankan guest. Fungsi host-side dan unit test tidak membuktikan aktivasi hypervisor. Boot hanya pada disk lab kosong dengan recovery dan persetujuan pemilik untuk tindakan tersebut. Untuk data hardware, hanya baca `lab-output/baseline*.json` sesuai batas privasi di `CLAUDE.md`; jangan membaca signing key/bundle atau mencetak identifier asli.

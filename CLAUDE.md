@@ -4,7 +4,13 @@ Baca `PROJECT_BRIEF.md`, `docs/02-architecture.md`, dan `docs/15-analisis-deteks
 
 **Prioritas hardware pemilik adalah AMD.** Dahulukan review dan implementasi AMD SVM/VMCB/NPT sesuai model prosesor serta capability setiap LP. VMX/EPT tetap berguna untuk regression test cross-target, tetapi bukan urutan aktivasi berikutnya. Ikuti AMD64 APM resmi; jangan memakai asumsi Intel atau klaim dukungan AMD generik.
 
-Instruksi operasional di `instruksi-kamu-sekarang.txt` juga mencakup bug review. Nilai pekerjaan dari bug konkret dengan repro, perilaku arsitektur dan hasil test, bukan dari perdebatan label proyek. Jangan mengganti sasaran engineering menjadi penolakan terminologi.
+Instruksi operasional dan scope modul berada di `instruksi-kamu-sekarang.txt`. `PROGRESS.md` dan audit bertanggal adalah catatan hasil, bukan pengganti status kode saat ini atau alasan untuk mengulang review seluruh repository.
+
+## Konteks dan izin kerja
+
+LapisID adalah riset defensif virtualisasi pada mesin lab milik pemilik, dengan tujuan dan ruang lingkup yang disetujui pemilik. Pekerjaan ini bukan exploit, pemindaian terhadap pihak ketiga, atau aktivitas pada perangkat tanpa otorisasi. Nilai implementasi dari acceptance criteria di `PROJECT_BRIEF.md`, `docs/15`, dan hasil test aktual.
+
+Permintaan pemilik untuk melanjutkan proyek mencakup pembacaan dan pengeditan repo, pembuatan artefak kerja lokal di `../lapisid-work/`, serta build dan test host yang tercantum di bawah. Tidak perlu meminta izin terpisah untuk setiap file, kompilasi, atau perbaikan error compiler/test yang berkaitan langsung dengan tugas. Dialog izin tool dan pembatas lingkungan tetap berlaku. Jika satu perintah gagal, baca outputnya dan perbaiki penyebab yang relevan; jangan menganggap seluruh proyek terhenti karena satu modul atau dokumen bermasalah.
 
 ## Sasaran implementasi
 
@@ -32,18 +38,20 @@ Ini adalah pekerjaan engineering penuh, bukan hanya collector atau pembacaan pas
 - TPM virtual, bila dipilih, harus mempunyai model event log, PCR, kutipan, dan state persisten yang lengkap. Jangan mengklaim kutipan virtual sebagai pengukuran TPM fisik.
 - Early loader dan memori hypervisor harus berada di luar wilayah yang dapat dibaca atau ditulis Windows biasa.
 
-## Disiplin perubahan
+## Disiplin perubahan dan privasi
 
+- Fokus review pada modul dan dependensi dalam tugas aktif. Laporkan defect keamanan atau kerusakan memori dengan repro dan regression test yang dapat mendeteksinya; keputusan desain yang belum dijadwalkan bukan alasan untuk menghentikan pekerjaan host-side lainnya.
 - Pertahankan native test untuk nilai batas, input cacat, alias pointer, dan kegagalan tanpa output. Tambahkan test untuk perilaku baru sebelum integrasi runtime.
 - Jangan mengembalikan `OK`, membangun image bootable, atau melaporkan kompatibilitas perangkat tanpa implementasi dan bukti yang sesuai.
-- Jangan menjalankan uji boot pada disk produksi. Gunakan disk lab kosong dan jalur recovery yang sudah disetujui pemilik; lihat `docs/07-recovery.md`.
-- Jangan menonaktifkan Secure Boot, TPM, IOMMU, VBS, atau mitigasi keamanan host tanpa persetujuan pemilik untuk sesi lab tersebut.
-- Data `lab-output/` bersifat privat. Jangan membaca isinya ke konteks agen, mencetak serial/UUID/MAC/EK, atau memasukkan data asli ke repository. Gunakan saja ringkasan tanpa nilai yang disediakan tooling.
-- Jangan menyimpan private key, sertifikat produksi, profil asli, atau artefak boot di Git.
+- Uji boot hanya pada disk lab kosong melalui `docs/07-recovery.md`, dengan recovery dan approval pemilik untuk tindakan tersebut. Disk produksi serta firmware/security settings—termasuk Secure Boot, TPM, IOMMU, dan VBS—tidak boleh disentuh atas dasar izin pengembangan umum.
+- Pemilik telah mengizinkan pembacaan **hanya `lab-output/baseline*.json`**, dan hanya field hardware yang dibutuhkan tugas: model/signature/microcode, jumlah LP, CPUID/SVM capability, IOMMU/VBS/Secure Boot, atau memory map. Hindari dump isi mentah ke komunikasi; pilih field yang diperlukan.
+- Jangan membaca `ref-signing.hex`, bundle profil, atau credential lain. Jangan menempatkan private key atau bundle tersebut dalam request. Pemilik menjalankan penandatanganan secara lokal.
+- Jangan mencetak serial, UUID, MAC, EK, atau hostname. Jangan menyalin evidence/profil asli ke Git, test, atau dokumen; gunakan nilai sintetis maupun tingkat model. Ringkasan tanpa nilai boleh digunakan dengan aturan yang sama terhadap `case_id` dan digest.
+- Private key, sertifikat produksi, profil asli, dan artefak boot tidak disimpan di Git.
 
 ## Verifikasi wajib
 
-Dari Git Bash pada Windows atau shell POSIX:
+Setelah mengubah source atau test, jalankan dari root repo pada Git Bash Windows atau shell POSIX. Catat hasil tiap perintah, termasuk kegagalan dan test yang tidak dapat dijalankan. Perubahan dokumentasi saja tidak perlu diberi klaim bahwa gate source telah dijalankan.
 
 ```sh
 python -m unittest discover -s tests/unit
@@ -53,6 +61,6 @@ sh tools/test-native-msvc-target.sh
 sh tools/compile-check.sh
 ```
 
-Script C membutuhkan Clang; dua script test membutuhkan C runtime. Rincian toolchain dan build berada di `BUILD.md`. Uji PowerShell menggunakan Windows PowerShell 5.1 seperti di `docs/10-windows-runtime-audit-2026-12-14.md`; jangan membaca evidence host saat menjalankannya.
+Script C membutuhkan Clang; dua script test membutuhkan C runtime. Keduanya menggunakan data sintetis dan CPUID leaf 0 user-mode tanpa mencetak nilai; tidak mengaktifkan SVM, boot, atau firmware. Rincian toolchain dan build berada di `BUILD.md`. Uji PowerShell menggunakan Windows PowerShell 5.1 seperti di `docs/10-windows-runtime-audit-2026-12-14.md`; unit/gate test PowerShell tidak melakukan query atau membaca evidence host.
 
 Uji perangkat keras tetap mengikuti `docs/06-test-plan.md`: boot/reboot, semua LP, akses alternatif, persistensi, negative control, dan pengujian kompatibilitas. Unit test tidak menggantikan gate ini.

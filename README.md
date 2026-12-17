@@ -54,4 +54,4 @@ Tidak ada perintah di atas yang mengaktifkan hypervisor. Eksekusi CPUID leaf 0 h
 
 ## Batas keselamatan
 
-Uji boot hanya pada mesin dan disk lab yang boleh gagal boot, dengan persetujuan pemilik serta USB recovery yang telah disiapkan. Disk produksi harus terisolasi. Data di `lab-output/` tidak boleh dibaca ke konteks agen, disalin ke fixture, atau dicommit. Private key dan image boot juga tidak masuk repository.
+Uji boot hanya pada mesin dan disk lab yang boleh gagal boot, dengan persetujuan pemilik serta USB recovery yang telah disiapkan. Disk produksi harus terisolasi. Pemilik mengizinkan pembacaan hanya file `lab-output/baseline*.json`, dan hanya field hardware yang dibutuhkan menurut `CLAUDE.md`. Jangan membaca signing key/bundle atau mencetak serial/UUID/MAC/EK. Evidence dan nilai profil asli tidak disalin ke fixture, dokumen, atau Git. Private key dan image boot juga tidak masuk repository.

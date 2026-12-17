@@ -317,6 +317,13 @@ Keempat gate native juga lulus di salinan kerja sebelum penyalinan. Loader tetap
 
 Tidak ada guest, aktivasi hardware atau uji boot.
 
+## Penataan instruksi dan privacy boundary (2026-12-16)
+
+- `CLAUDE.md`, `AGENTS.md`, `instruksi-kamu-sekarang.txt`, `CHECKPOINT.md`, `README.md`, `docs/09`, `docs/15`, dan `docs/16` diselaraskan untuk menjelaskan riset virtualisasi defensif pada mesin lab pemilik, scope review terkait perubahan, pekerjaan host-side yang diizinkan, dan langkah P7c/desain B yang berlaku.
+- Instruksi aktif kini memberi izin yang sama: hanya baca `lab-output/baseline*.json`, hanya field hardware yang dibutuhkan, tanpa dump evidence atau mencetak/menyalin identifier asli. Signing key, payload, dan bundle tetap di luar konteks model. `docs/10` memperoleh penunjuk eksplisit ke aturan privasi terkini; hasil historisnya tidak diubah.
+- `instruksi-kamu-sekarang.txt` dibatasi pada review modul terkait dan kelanjutan P7c. Ia tidak lagi meminta review seluruh repository pada setiap kelanjutan. Boot, firmware/security settings, driver, penulisan disk, dan aktivitas pihak ketiga tetap memerlukan approval spesifik.
+- Tidak ada perubahan source atau script test. `git diff --check` tidak menemukan whitespace error. Gate source tidak dijalankan ulang untuk perubahan dokumentasi ini. Tidak ada pengukuran yang dapat menjanjikan hilangnya refusal pada model lain.
+
 ## P7c langkah 2–3 (lanjutan) — peta izin MSR dan I/O SVM (2026-12-16)
 
 Bagian ini melengkapi isi peta izin yang ditunjuk VMCB, sisa "layout VMCB/control" dari butir 6 `instruksi-kamu-sekarang.txt`. Keputusan IOIO_PROT pada vector 3 (`docs/18` §8.8) masih menunggu pemilik. Semua kode tetap host-side: tidak ada VMRUN, RDMSR, WRMSR, IN atau OUT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Desain, alasan dan risikonya ada di `docs/18-p7c-amd-svm-gate-vmcb-ownership.md` §8.

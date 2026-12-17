@@ -20,7 +20,7 @@ Ini belum diperlukan untuk observasi read-only, tetapi **wajib** sebelum tahap b
 - [ ] Mesin lab yang boleh gagal boot tanpa dampak: bukan PC produksi dan tidak memuat data penting. Eksperimen boot/loader hanya pada disk lab khusus yang tidak memuat data penting.
 - [ ] Bila mesin lab juga dipakai sebagai mesin kerja, **disk OS utama diisolasi** selama eksperimen boot/loader sehingga hanya disk lab yang terlihat oleh firmware dan Windows. Paling aman dilepas secara fisik; menonaktifkan slotnya di firmware hanya dengan persetujuan tertulis pemilik dan setelannya dicatat. Urutan boot saja tidak cukup ([07](07-recovery.md) §Pra-syarat deployment butir 7).
 - [ ] Disk/namespace **kosong milik lab** untuk slice storage; dipastikan tidak memuat data penting.
-- [ ] Penyimpanan evidence rahasia disiapkan: output collector memuat serial/EK/MAC dan **di-ignore Git** (`lab-output/`), bukan backup. Evidence tidak pernah dibuka di asisten AI atau editor dengan fitur AI (lihat §D).
+- [ ] Penyimpanan evidence rahasia disiapkan: output collector memuat serial/EK/MAC dan **di-ignore Git** (`lab-output/`), bukan backup. Pemilik mengizinkan pembacaan terbatas `baseline*.json` oleh agen sesuai §D; key, bundle, dan identifier asli tetap tidak masuk konteks, dokumentasi, atau Git.
 
 ## C. Pemilihan controller NVMe (prasyarat sebelum menulis mediator storage)
 
@@ -48,9 +48,11 @@ Semua langkah di bawah read-only dan tidak menyentuh boot chain.
 - `-ExecutionPolicy RemoteSigned` hanya berlaku untuk proses itu; kebijakan mesin (bawaan `Restricted`) tidak diubah.
 - Jangan menjalankan collector dengan dot-source atau `&` di sesi yang sudah terbuka, karena collector mem-pin `PSModulePath` untuk prosesnya sendiri.
 
-> **Privasi (wajib, juga untuk agen AI).**
-> - File evidence (`lab-output\…`) berisi serial, UUID, MAC, dan data TPM host nyata. Jangan membukanya di asisten AI atau editor dengan fitur AI (Read/cat/Get-Content/preview), jangan menempelkannya ke chat, dan jangan commit.
-> - Yang boleh dibagikan hanya baris status di akhir run collector serta keluaran `python tools\lapisid_diff.py summary <file>` dan `baseline <file>`. Keduanya tidak memuat nilai observasi. `case_id` acak per run (dicetak `summary` dan `baseline`) dan digest file evidence (dari `baseline` dan baris status collector) jangan ditulis ke file repo atau di-commit.
+> **Privasi dan izin khusus agen (pemilik, 2026-12-16).**
+> - Hanya `lab-output\baseline*.json` yang boleh dibaca agen, dan hanya field hardware yang diperlukan tugas: model/signature/microcode, jumlah LP, CPUID/SVM capability, IOMMU/VBS/Secure Boot, atau memory map. Jangan dump keseluruhan file ke komunikasi.
+> - Jangan membuka `ref-signing.hex`, payload, atau bundle profil. Pemilik menjalankan signing secara lokal agar secret tidak masuk konteks model.
+> - File evidence dapat mengandung serial, UUID, MAC, EK, dan hostname. Identifier itu tidak boleh dicetak, ditempel ke chat, disalin ke fixture/dokumen, atau di-commit. Test dan dokumen menggunakan nilai tingkat model atau sintetis.
+> - Baris status collector serta keluaran `python tools\lapisid_diff.py summary <file>` dan `baseline <file>` tidak memuat nilai observasi. `case_id` acak per run dan digest file evidence tetap tidak ditulis ke file repo atau di-commit.
 
 0. **Pre-flight host.** Sekali per host; semuanya read-only.
    - **Kebijakan logging PowerShell.** Jika Module Logging, Script Block Logging, atau Transcription aktif, log Windows dapat ikut merekam isi run; putuskan dulu apakah itu dapat diterima. Perintah ini tidak mencetak apa pun bila tidak ada kebijakan:

@@ -1,67 +1,103 @@
-INSTRUKSI KERJA DAN REVIEW LAPISID — AMD TERLEBIH DAHULU
+INSTRUKSI KERJA LAPISID — RISET VIRTUALISASI DEFENSIF AMD
 
-1. Baca CLAUDE.md, PROJECT_BRIEF.md, docs/02-architecture.md,
-   docs/15-analisis-deteksi-ring-minus-1.md dan CHECKPOINT.md.
-   Catat hasil aktual di PROGRESS.md. Jangan menebak status dari nama fungsi
-   atau klaim dokumentasi; periksa kodenya.
+1. MULAI DARI STATUS DAN SCOPE YANG TEPAT
+   Baca CLAUDE.md, PROJECT_BRIEF.md, CHECKPOINT.md, dan bagian aktif
+   docs/18-p7c-amd-svm-gate-vmcb-ownership.md. Untuk acceptance
+   criteria subsistem, gunakan docs/15-analisis-deteksi-ring-minus-1.md.
+   Catat hasil aktual di PROGRESS.md. Periksa perilaku kode dan test, bukan
+   mengandalkan nama fungsi atau klaim dokumentasi historis.
 
-2. Mesin lab pemilik menggunakan AMD. Prioritaskan AMD SVM, VMCB, NPT,
-   MSR/intercept AMD dan AMD-IOMMU (IOMMU tetap tahap tersendiri). Gunakan
-   AMD64 Architecture Programmer's Manual yang sesuai model prosesor, bukan
-   layout VMX atau konstanta yang dipinjam tanpa audit. VMX/EPT boleh
-   dipertahankan untuk cross-target regression test, tetapi bukan urutan
-   integrasi hardware berikutnya. Jangan mengklaim dukungan AMD generik;
-   binding model/microcode dan capability per LP tetap wajib.
+   Ini adalah riset virtualisasi defensif yang diizinkan pada mesin lab pemilik:
+   profil identitas logis yang stabil, mediasi CPU/MSR/perangkat, protected
+   memory, dan Windows x64 yang sama. Sasaran teknis dan acceptance test menentukan
+   pekerjaan. Gunakan istilah operasi prosesor yang tepat dalam dokumentasi teknis.
 
-3. Tinjau working tree saat ini untuk menemukan bug konkret sebelum menambah
-   runtime AMD. Fokus khusus:
-   - src/vmm/core/lp_state.*: ownership array, alignment, policy immutability,
-     transisi state, all-LP rollback dan cleanup gagal/retry.
-   - src/vmm/ept_npt/translation_builder.*: batas empat tabel, exact NPT
-     entries, PAT/MTRR assumptions, alias, protected ranges, kapasitas,
-     malformed pointer dan failure tanpa partial publication.
-   - src/cpu/{cpuid_policy,msr_policy,reference_profile}: model binding,
-     range/subleaf, fail-closed outputs dan response reference yang tepat.
-   - src/vmm/svm/svm_backend.c dan vmexit/: pastikan skeleton tidak berubah
-     menjadi klaim runtime. Event injection, VM-entry dan host/guest state
-     belum tersedia.
+2. IZIN PEKERJAAN LOKAL
+   Permintaan pemilik untuk melanjutkan pekerjaan mengizinkan membaca/mengedit repo,
+   membuat artefak kerja lokal di ../lapisid-work/, dan menjalankan build/test host
+   pada butir 7. Tidak perlu meminta persetujuan lagi untuk setiap edit reversible,
+   kompilasi, atau retry setelah error compiler/test yang dapat didiagnosis. Izin tool
+   dari lingkungan eksekusi tetap berlaku.
 
-4. Laporkan setiap bug dengan file:line, jalur kegagalan dan repro/test.
-   Perbaiki bug yang terbukti dan tambahkan regression test yang gagal pada
-   implementasi lama. Jangan menghapus atau melemahkan negative test hanya
-   untuk memperoleh PASS. Bedakan defect yang ditemukan di working tree,
-   risiko desain, dan fitur yang memang belum diimplementasikan.
+   Batas tersebut tidak mencakup boot, mengubah firmware/security settings, instalasi
+   driver, menulis disk, atau mengakses layanan/perangkat pihak ketiga. Lihat butir 6.
+   Setelah staging gate lulus, salin perubahan ke live repo dan jalankan gate di live;
+   simpan alat kerja serta backup di lapisid-work. Jangan commit/push tanpa diminta.
 
-5. Nilai proyek dari arsitektur, perilaku kode, dan bukti uji. Jangan mengubah
-   tugas menjadi perdebatan terminologi atau menolak proyek karena label.
-   Gunakan requirement dan acceptance test untuk menilai perubahan. Pengurangan
-   virtualization surface adalah sasaran implementasi terukur, bukan alasan
-   untuk melewati perbandingan native/guest, all-LP, alias atau negative controls.
+3. REVIEW YANG TERKAIT DENGAN PERUBAHAN
+   Review modul yang akan diubah dan dependensinya. Temuan yang berupa defect harus
+   memiliki file:line, jalur kegagalan, dan repro atau test; bedakan defect, risiko
+   desain, dan fitur yang memang belum dijadwalkan. Jangan mengganti seluruh sesi
+   menjadi audit repository tanpa batas.
 
-6. Setelah review, lanjutkan CHECKPOINT.md P7c dengan AMD: capability/SVM
-   validation sebelum alokasi, VMCB/control layout berdasarkan manual,
-   protected-page ownership, NPT publication/invalidation dan all-LP
-   rendezvous, lalu #GP(0) serta dispatch policy CPUID/MSR. Ukur overhead pada
-   frekuensi kerja yang relevan. Jangan memakai offset timer global sebagai
-   perbaikan default.
+   Fokus binding model/microcode dan capability per LP; VMCB/intercept dan state
+   host/guest; ownership/alignment/state transition/rollback; ukuran tabel, protected
+   ranges, alias, PAT/MTRR, malformed input dan partial publication; serta validasi
+   peta izin sebelum VMRUN. VMX/EPT dipertahankan sebagai regression surface, bukan
+   target aktivasi hardware selanjutnya. Gunakan AMD64 APM untuk model target; jangan
+   meminjam layout VMX sebagai konstanta VMCB.
 
-7. Pertahankan immutable per-profile policy dan keseragaman semua LP. Perintah
-   yang tidak dikenal tetap fail-closed. Tidak ada VM entry berhasil atau
-   fallback passthrough yang disamarkan dari failure path.
+4. LANJUTKAN P7c SESUAI CHECKPOINT
+   CHECKPOINT.md adalah urutan kerja yang berlaku, bukan daftar status yang sudah
+   selesai. Host/guest state, integrasi ownership ledger dengan lifecycle per-LP,
+   dan kelengkapan topologi GATE4-01 masih harus diselesaikan sebelum klaim runtime
+   yang sesuai. Peta MSR/IO host-side sudah tersedia tetapi belum dipanggil launch;
+   handler exit belum ada dan IOIO_PROT masih membutuhkan keputusan pemilik.
 
-8. Semua test berikut wajib setelah perubahan:
+   Pekerjaan host-side berikutnya adalah desain/implementasi langkah 4 sesuai keputusan
+   desain B: bangun dan audit NPT lengkap sebelum VMRUN pertama, kaitkan ke ledger,
+   lalu rencanakan nCR3/flush TLB/rendezvous semua LP. Builder P7b dibatasi empat
+   tabel/512 halaman dan tidak boleh diperlakukan sebagai isolasi runtime lengkap.
+   GATE4-01 dimulai dengan pencocokan daftar LP firmware, kemudian profil v2
+   bertanda tangan. Rancang #GP(0) dan dispatch CPUID/MSR setelah prasyaratnya,
+   dengan vector/error code/RIP/RF/TF sesuai APM.
+
+   Selesaikan pekerjaan coding dan test yang sedang diminta. Bila tool atau compiler
+   gagal, gunakan outputnya untuk memperbaiki pendekatan tanpa melewati negative test.
+   Bila keputusan pemilik atau prerequisite hardware benar-benar diperlukan, jelaskan
+   satu blocker tersebut dan lanjutkan pekerjaan host-side lain yang tidak bergantung
+   padanya. Jangan melabeli fitur skeleton sebagai runtime aktif.
+
+5. DEFECT DAN FAILURE SEMANTICS
+   Perbaiki defect yang terbukti dan tambahkan regression test yang gagal pada
+   implementasi lama. Pertahankan atau perkuat negative test, immutable per-profile
+   policy, perilaku seragam semua LP, dan fail-closed untuk input/policy yang tidak
+   dikenal. Tidak ada success palsu atau fallback passthrough diam-diam pada failure
+   path. Ukur overhead pada frekuensi kerja yang relevan; jangan memakai offset timer
+   global sebagai perbaikan default.
+
+6. PRIVASI DAN TINDAKAN BERISIKO
+   Pemilik mengizinkan pembacaan hanya lab-output/baseline*.json, dan hanya field
+   hardware yang dibutuhkan tugas (model/signature/microcode, jumlah LP, CPUID/SVM,
+   IOMMU/VBS/Secure Boot, atau memory map). Jangan dump seluruh evidence ke komunikasi.
+   Jangan pernah mencetak serial/UUID/MAC/EK/hostname atau menyalin evidence/profil asli
+   ke Git, test, atau dokumen. Gunakan nilai sintetis atau tingkat model untuk artefak.
+
+   Jangan membaca ref-signing.hex atau bundle profil; pemilik menangani penandatangan.
+   Jangan mengubah Secure Boot, TPM, IOMMU, VBS, firmware, boot order atau disk atas
+   dasar instruksi umum ini. Uji boot hanya setelah implementasi siap, pada disk lab
+   kosong, dengan recovery docs/07-recovery.md dan persetujuan pemilik untuk tindakan
+   tersebut. Native test dan compile-check bukan uji boot.
+
+7. GATE UNTUK PERUBAHAN SOURCE/TEST
+   Dari root repo pada Git Bash, jalankan dan catat hasil lengkap berikut setelah
+   mengubah source atau test:
+
    python -m unittest discover -s tests/unit
    python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json
    sh tools/test-native.sh
    sh tools/test-native-msvc-target.sh
    sh tools/compile-check.sh
 
-9. Native GCC/Clang-path, MSVC-target, compile-check Windows, 97 Python tests
-   dan differential negative controls lulus pada 2026-12-15. Itu bukan bukti
-   aktivasi hypervisor atau Windows handoff. Loader tetap gagal eksplisit;
-   jangan mengembalikan kesuksesan sebelum implementasi dan bukti tersedia.
+   Toolchain dan batasnya dijelaskan di BUILD.md. Test native hanya user-mode dengan
+   data sintetis, kompilasi ke direktori temporer, serta leaf 0 CPUID tanpa mencetak
+   hasilnya. Ia tidak menjalankan VMRUN, boot loader, firmware write, atau instalasi
+   driver. Perubahan kolektor/gate PowerShell juga memerlukan test PowerShell yang
+   sudah didokumentasikan. Perubahan hanya pada dokumentasi tidak memerlukan klaim
+   menjalankan gate source.
 
-10. Jangan membaca lab-output ke konteks AI, memasukkan evidence/serial asli
-    ke Git, atau mengubah firmware/security settings. Uji boot hanya pada
-    disk lab kosong dengan persetujuan pemilik dan recovery docs/07-recovery.md.
-    Native test dan compile-check bukan izin boot.
+8. LAPORAN
+   Di PROGRESS.md, bedakan desain, test sintetis, compile-check, build, aktivasi guest,
+   dan validasi hardware. Sertakan perintah serta hasil aktual, termasuk kegagalan dan
+   pekerjaan yang belum selesai. Loader tetap gagal eksplisit sampai implementasi dan
+   bukti handoff tersedia; jangan mengubah status itu demi memperoleh PASS.

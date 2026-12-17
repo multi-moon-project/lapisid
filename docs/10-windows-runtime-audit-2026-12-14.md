@@ -1,5 +1,7 @@
 # 10 — Audit runtime Windows PowerShell 5.1 + PowerShell 7 (2026-12-14)
 
+Catatan historis: aturan "jangan membaca evidence sama sekali" adalah aturan yang berlaku pada tanggal audit. Mulai 2026-12-16, pemilik memberi pengecualian terbatas untuk `lab-output/baseline*.json` sesuai `CLAUDE.md`; key dan bundle tetap tidak dibaca. Revisi ini hanya memperbarui rujukan privacy boundary, bukan hasil pengukuran historis di bawah.
+
 Status: **bukti L0/L1 saja.** Dokumen ini mencatat audit dan perbaikan tooling read-only (collector, gate, tooling Python, dokumentasi) pada host Windows nyata. Tidak ada boot, VMM, atau mediasi yang dijalankan. Hasilnya tidak membuktikan apa pun tentang LapisID di hardware selain bahwa collector membaca dan mencatat sumber Windows sesuai desain. Lihat [06 — Test plan](06-test-plan.md) §Tingkat bukti.
 
 Roadmap #2 ("Audit collector pada Windows PowerShell 5.1 dan PowerShell 7") **selesai** untuk tahap read-only (L0/L1):

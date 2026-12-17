@@ -16,7 +16,7 @@ Bangun secara bertahap:
 
 Fondasi policy yang murni dapat ditulis dan diuji tanpa boot. Aktivasi Windows tetap memerlukan VMCS/VMCB, perlindungan memori, persiapan semua LP, nested virtualization bila Hyper-V/VBS aktif, dan handoff yang nyata.
 
-Urutan backend untuk mesin lab pemilik adalah **AMD SVM/VMCB/NPT dahulu**. Review perbedaan model, capability CPUID, intercept, host/guest state dan failure semantics terhadap AMD64 APM serta hardware target. VMX/EPT dapat diuji sebagai primitif host-side tetapi bukan pengganti jalur AMD. Bug review mencari defect yang dapat direproduksi dan mempertahankan negative tests, bukan mengganti proyek dengan perdebatan terminologi.
+Urutan backend untuk mesin lab pemilik adalah **AMD SVM/VMCB/NPT dahulu**. Review perbedaan model, capability CPUID, intercept, host/guest state dan failure semantics terhadap AMD64 APM serta hardware target. VMX/EPT dapat diuji sebagai primitif host-side tetapi bukan pengganti jalur AMD. Bug review mencari defect yang dapat direproduksi dan mempertahankan negative tests sesuai scope pekerjaan langsungnya. Acceptance criteria ini menjadi bukti kemajuan implementasi, bukan batas bahwa pekerjaan hanya observasi passthrough.
 
 ## 2. CPUID — implementasi pertama tersedia
 

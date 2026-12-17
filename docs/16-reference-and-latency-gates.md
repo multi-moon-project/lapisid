@@ -48,10 +48,10 @@ python tools/lapisid_reference_profiles.py sign ./lab-output/ref-payload.json \
 ```
 
 - Key file harus tepat 32 byte yang direpresentasikan dalam 64 hex bytes. Nilai key tidak pernah dicetak tool.
-- Simpan key aktual di protected provisioning store atau file `lab-output/` yang tidak dibaca ke konteks agen. Jangan pernah menaruh secret aktual di `tests/fixtures/` atau commit Git.
+- Simpan key aktual di protected provisioning store atau file `lab-output/` yang tidak dibaca ke konteks agen. Pemilik menjalankan penandatanganan secara lokal. Jangan pernah menaruh secret aktual di `tests/fixtures/` atau commit Git.
 - Output baru tidak ditimpa tanpa `--force`. Tool menandai hasil dengan `[PASS]` atau `[FAIL]` secara eksplisit; kegagalan tidak pernah menghasilkan PASS.
 - `sign` memvalidasi payload dan self-verification sebelum menulis bundle. Verifikasi runtime selanjutnya wajib dilakukan dengan key dan key-id yang ditentukan provisioning.
-- `host-private` harus memiliki firmware digest nonzero. Evidence dan bundle aktual disimpan di `lab-output/`, bukan dibuka oleh AI atau disalin sebagai fixture.
+- `host-private` harus memiliki firmware digest nonzero. Evidence dan bundle aktual disimpan di `lab-output/`. Agen hanya boleh membaca `baseline*.json` untuk field hardware tugas sesuai `CLAUDE.md`; bundle, payload, dan key tidak dibaca. Nilai asli tidak disalin sebagai fixture atau dokumen.
 - Negative fixtures juga menguji wrong key, changed MAC, wrong signer-id, missing/duplicate/ordered leaf, wrong model/microcode, bad capture, out-of-range registers, malformed metadata, dan output overwrite refusal.
 
 HMAC hanya menyatakan integritas dan penguasaan key sesuai trust path; bukan pengukuran bahwa nilai register tersebut berasal dari hardware. Bundel signed tidak boleh menggantikan model binding dan capture-state gate.
@@ -63,7 +63,7 @@ Capture CPUID leaf 0 dan 1 dapat dilakukan user mode dengan primitive `lapisid_c
 Untuk satu model:
 
 1. Catat model prosesor, stepping, revision microcode dan firmware melalui mekanisme lab/OS yang disetujui. Jangan memakai `RDMSR`/`WRMSR`, driver privilege baru, atau modifikasi `IA32_BIOS_SIGN_ID` dari user mode. Readback revisi microcode memerlukan lapisan OS yang disetujui dan tidak disediakan tooling ini.
-2. Peroleh response leaf 0 dan leaf 1 serta seluruh 256 interface leaf pada setiap LP referensi. Response capture tidak dicetak ke konteks agen. Perbandingan memakai `lapisid_reference_capture_matches()` dan feature mask native antar LP di gate deployment.
+2. Peroleh response leaf 0 dan leaf 1 serta seluruh 256 interface leaf pada setiap LP referensi melalui prosedur lab yang disetujui. Jangan menempelkan hasil mentah/identifier capture ke komunikasi atau repo. Perbandingan memakai `lapisid_reference_capture_matches()` dan feature mask native antar LP di gate deployment. Hanya `baseline*.json` yang boleh dibaca agen sesuai `CLAUDE.md`; bundle capture tidak dibuka.
 3. Isi table entry secara indeks; tidak ada scanner atau filler otomatis untuk leaf yang tidak berhasil direkam. Kegagalan harus diperbaiki sebagai missing input, bukan diisi nol.
 4. Pemilik lab menyiapkan key aktual di file protected, bukan lewat keluaran terminal yang masuk transcript. Salah satu mekanisme pembuatan key lokal di sesi owner adalah:
 
@@ -71,7 +71,7 @@ Untuk satu model:
    python -c "from pathlib import Path; from secrets import token_hex; stream=Path('lab-output/ref-signing.hex').open('x', encoding='ascii'); stream.write(token_hex(32)+'\n'); stream.close()"
    ```
 
-   Jangan membaca file tersebut dengan Read/cat/Get-Content dari sesi AI.
+   Jangan membaca file tersebut dengan Read/cat/Get-Content dari sesi AI; key yang masuk konteks model dianggap terekspos dan harus dirotasi. Perintah di atas dijalankan pemilik lokal, bukan agen.
 5. Sign dan verifikasi bundle sebelum menyimpannya sebagai input future trusted profile bundle. Perbandingkan model/backend/microcode/firmware target sebelum dipilih.
 
 Scaffold C di `src/cpu/reference_profile/` bekerja pada struct in-memory yang sudah lengkap dan dibinding ke prosesor; bukan parser JSON/authenticated-runtime decoder. Loader runtime berikutnya harus mengautentikasi bundle melalui trusted provisioning path, memvalidasi kembali model dan length, membentuk immutable per-model table di protected memory, dan menolak seluruh LP yang tidak matching. Jangan membawa string input host atau parser umum ke guest exit hot path.
