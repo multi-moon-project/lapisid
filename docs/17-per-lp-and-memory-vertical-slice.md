@@ -61,7 +61,7 @@ Belum ada implementation atau bukti untuk VMCS/VMCB controls, host/guest registe
 
 ## 5. Berikutnya — P7c, AMD dahulu
 
-Status 2026-12-16: validasi capability/model per LP, baseline kontrol VMCB, peta izin MSR/IO (MSRPM meng-intercept setiap RDMSR/WRMSR guest di CPL 0; IOPM berisi FFh tetapi belum dibaca prosesor karena IOIO_PROT mati, jadi port I/O guest belum dimediasi; `docs/18` §8.8) dan ledger kepemilikan halaman (bagian ownership dari butir 2) selesai host-side. Desain dan bukti ada di `docs/18-p7c-amd-svm-gate-vmcb-ownership.md`. Untuk publikasi NPT, pemilik memilih desain B. Host/guest state, publikasi, flush/rendezvous, integrasi ledger dengan lifecycle per-LP, dan butir 3–4 belum dikerjakan.
+Status 2026-12-16: validasi capability/model per LP, baseline kontrol VMCB, peta izin MSR/IO (MSRPM meng-intercept setiap RDMSR/WRMSR guest di CPL 0; IOPM berisi FFh tetapi belum dibaca prosesor karena IOIO_PROT mati, jadi port I/O guest belum dimediasi; `docs/18` §8.8. Sejak keputusan pemilik 2026-12-17 IOIO_PROT menyala di baseline, `docs/18` §18) dan ledger kepemilikan halaman (bagian ownership dari butir 2) selesai host-side. Desain dan bukti ada di `docs/18-p7c-amd-svm-gate-vmcb-ownership.md`. Untuk publikasi NPT, pemilik memilih desain B. Host/guest state, publikasi, flush/rendezvous, integrasi ledger dengan lifecycle per-LP, dan butir 3–4 belum dikerjakan.
 
 Mesin lab pemilik menggunakan AMD. Review current working tree untuk bug konkret, lalu prioritaskan AMD SVM/VMCB/NPT; VMX/EPT tetap regression surface tetapi bukan urutan aktivasi berikutnya.
 

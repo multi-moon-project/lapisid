@@ -4118,9 +4118,10 @@ static void vmcb_expected_image(const lapisid_vmcb_control_layout *layout,
                                 uint8_t tlb_control)
 {
     memset(vmcb_image, 0, sizeof(vmcb_image));
-    /* 00Ch: INIT (3), CPUID (18), INVD (22), INVLPGA (26), MSR_PROT (28),
+    /* 00Ch: INIT (3), CPUID (18), INVD (22), INVLPGA (26), IOIO_PROT (27,
+     * the owner's option A of docs/18 section 8.8), MSR_PROT (28),
      * SHUTDOWN (31). */
-    vmcb_store(vmcb_image, 0x00c, UINT64_C(0x94440008), 4);
+    vmcb_store(vmcb_image, 0x00c, UINT64_C(0x9C440008), 4);
     /* 010h: VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT (bits 0..6). */
     vmcb_store(vmcb_image, 0x010, UINT64_C(0x7f), 4);
     vmcb_store(vmcb_image, 0x040, layout->iopm_pa, 8);
@@ -5259,7 +5260,7 @@ static int test_svm_permission_map_arguments(void)
 }
 
 /* The maps beside a VMCB built from the synthetic layout: the baseline
- * turns MSR_PROT on and IOIO_PROT off, and a map check still passes where
+ * turns MSR_PROT and IOIO_PROT on, and a map check still passes where
  * check_control refuses the VMCB, so a map check alone proves nothing
  * about it. */
 static int test_svm_permission_maps_with_vmcb(void)
@@ -5276,11 +5277,11 @@ static int test_svm_permission_maps_with_vmcb(void)
         REQUIRE(lapisid_vmcb_initialize_control(&capabilities[i], &layout,
                                                 &vmcb_page) ==
                 LAPISID_STATUS_OK);
-        /* 00Ch = 94440008h: byte 00Fh has MSR_PROT (bit 28) set and
-         * IOIO_PROT (bit 27) clear; 040h and 048h hold the IOPM and MSRPM
+        /* 00Ch = 9C440008h: byte 00Fh has MSR_PROT (bit 28) and
+         * IOIO_PROT (bit 27) set; 040h and 048h hold the IOPM and MSRPM
          * bases. */
         vmcb_expected_image(&layout, i == 0 ? 0x03 : 0x01);
-        REQUIRE(vmcb_page.bytes[0x00f] == 0x94);
+        REQUIRE(vmcb_page.bytes[0x00f] == 0x9c);
         REQUIRE(memcmp(vmcb_page.bytes + 0x00c, vmcb_image + 0x00c, 4) == 0);
         REQUIRE(memcmp(vmcb_page.bytes + 0x040, vmcb_image + 0x040, 16) == 0);
         REQUIRE(lapisid_vmcb_check_control(&capabilities[i], &layout,
@@ -5294,9 +5295,12 @@ static int test_svm_permission_maps_with_vmcb(void)
                                            &vmcb_page) ==
                 LAPISID_STATUS_AUDIT_REQUIRED);
         REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) == LAPISID_STATUS_OK);
-        /* MSR_PROT back, IOIO_PROT on (9C440008h): refused until an IOIO
-         * handler and its baseline exist, while the IOPM still passes. */
+        /* MSR_PROT back, IOIO_PROT off (94440008h): every port would pass
+         * through unaudited, the option the owner refused, so it is
+         * refused, while the IOPM, which then decides nothing (section
+         * 15.10.2), still passes its own check. */
         vmcb_page.bytes[0x00f] = (uint8_t)(vmcb_page.bytes[0x00f] ^ 0x18u);
+        REQUIRE(vmcb_page.bytes[0x00f] == 0x94);
         REQUIRE(lapisid_vmcb_check_control(&capabilities[i], &layout,
                                            &vmcb_page) ==
                 LAPISID_STATUS_AUDIT_REQUIRED);
@@ -9583,6 +9587,14 @@ static int test_vmcb_check_launch(void)
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
     launch_vmcbs[1].bytes[0x00e] ^= 0x04; /* the CPUID intercept, bit 18 */
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, 1) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    /* IOIO_PROT (bit 27) clear on the last LP: its ports would pass
+     * through unaudited, the option the owner refused (docs/18 section
+     * 8.8), so launch refuses and rolls every LP back. */
+    launch_vmcbs[1].bytes[0x00f] ^= 0x08;
     REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
             vmcbs, 2, &group, audit, 1) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);

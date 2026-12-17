@@ -1569,3 +1569,83 @@ Hasil gate di live:
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
 | `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## Keputusan pemilik E1–E4 dan IOIO_PROT di baseline VMCB (2026-12-17)
+
+Pemilik meminta pilihan keputusan yang dijelaskan dalam bahasa awam. Empat pertanyaan diajukan, dan pemilik memilih keempat pilihan yang direkomendasikan. Rinciannya ada di `docs/18` §18. Pilihan itu tidak memberi izin mengubah firmware, TPM, BitLocker, disk atau key; setiap tindakan itu tetap memerlukan persetujuan khusus saat dijalankan.
+
+| # | Keputusan | Status |
+|---|---|---|
+| E1 | IOIO_PROT pilihan A (`docs/18` §8.8), mencakup jendela ECAM dan halaman alias port FCH | Diterapkan di potongan ini |
+| E2 | `migrate-v1` dijalankan sekarang oleh pemilik | Perintah disiapkan (di bawah); menunggu hasil `[PASS]`/`[FAIL]` dari pemilik |
+| E3 | IOMMU lalu x2APIC: disetujui secara prinsip, dijalankan bertahap saat pekerjaan host-side siap | Tidak ada yang diubah sekarang |
+| E4 | TPM: tunggu handler TPM; fTPM tetap menyala | Launch tetap ditolak selama TPM2 ada tanpa handler |
+
+Sebelum pertanyaan diajukan, field DeviceGuard di `lab-output/baseline*.json` diperiksa untuk mengetahui keadaan IOMMU. Pemeriksaan itu hanya mencetak bilangan kecil dan nama field, tanpa identifier. Hasilnya: VBS mati, tetapi baseline tidak mencatat keadaan IOMMU. Jadi inventaris firmware (§16.6 butir 1) tetap diperlukan saat E3 dijalankan.
+
+### E1 di kode
+
+- `src/vmm/svm/vmcb.c`: `LAPISID_VMCB_BASELINE_V3` memuat `LAPISID_VMCB_V3_IOIO_PROT`. `initialize_control` kini menulis `9C440008h`, dan `check_control` hanya menerima nilai itu. Karena `check_launch` memanggil `check_control` untuk setiap LP, satu LP tanpa bit 27 membuat launch gagal dan me-rollback semua LP.
+- `src/vmm/svm/vmcb.h` dan `permission_maps.{h,c}`: komentar diperbarui. IOPM FFh kini menentukan setiap port. Pemeriksaan virtual-8086, IOPL dan bitmap TSS terjadi sebelum intercept, dan exception lain sesudahnya (APM Vol. 2 §15.10.2). Handler IOIO belum ada, jadi setiap exit IOIO menghentikan aktivasi.
+- Dokumen: `docs/18` (tabel baseline §3, IOPM, §7, §8, §8.8, §13.7, §16.5, §16.6, §16.7, dan §18 baru), `docs/16` §2 (nilai topologi lab untuk `migrate-v1`), `docs/02`, `docs/17`, `instruksi-kamu-sekarang.txt` dan `CHECKPOINT.md`.
+
+### Test
+
+- `vmcb_expected_image` menyimpan `9C440008h`.
+- `test_svm_permission_maps_with_vmcb`: kasus yang dulu menolak `9C440008h` kini menolak `94440008h` (IOIO_PROT mati), sementara `iopm_check` tetap OK. Byte 00Fh dipaku 9Ch, lalu 94h.
+- `test_vmcb_check_launch`: kasus baru menghapus bit 27 di LP terakhir. Hasilnya `AUDIT_REQUIRED` dengan indeks LP 1 dan rollback semua LP.
+- Jumlah `REQUIRE` naik dari 2850 ke 2854.
+
+### Bukti tambahan
+
+- **Repro.** Test lama (HEAD `60e89d3`) gagal terhadap source baru (`run20-ioio-oldtests.txt`). Jadi test berubah bersama keputusan, bukan dilemahkan.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_ioio.py`, di luar repo. Prediksi ditulis sebelum run (`run20-ioio-predictions.txt`).
+  - I01 (baseline tanpa IOIO_PROT), I02 (`check_control` mengabaikan bit 27) dan I03 (`initialize` tanpa bit 27) mati di Clang 16.0.6 dan GCC 13.2.0.
+  - I04 (konstanta bit 26) tercatat bertahan di `run_mutants.py`. Penyebabnya keterbatasan runner, bukan celah test: runner hanya mengganti satu objek `.c`, jadi mutan header tidak pernah ikut di-build. Dengan salinan tree penuh dan `tools/test-native.sh`, I04 mati di kedua compiler (`run20-ioio-I04-header*.txt`, `run20-ioio-analysis.txt`).
+- **Privasi.** Test memakai data sintetis. Nilai topologi di `docs/16` (16 LP, Fn8000_0008_ECX `400Fh`) adalah nilai tingkat model yang sudah tercatat di bagian "Fakta mesin lab".
+
+### Perintah E2 untuk pemilik
+
+Pemilik menjalankan dua perintah berikut dari root repo. Path bundle v1, path key dan key-id diganti dengan milik pemilik. Agen tidak mengetahui lokasinya dan tidak membaca isinya. File contoh `lab-output/ref-profile.json` dan `lab-output/ref-signing.hex` tidak ada di lokasi itu.
+
+```sh
+python tools/lapisid_reference_profiles.py migrate-v1 <bundle-v1> --key-file <key> --key-id <key-id> --logical-processor-count 16 --address-leaf-ecx 0x400F --output lab-output/ref-profile-v2.json
+python tools/lapisid_reference_profiles.py verify lab-output/ref-profile-v2.json --key-file <key> --key-id <key-id>
+```
+
+### Yang tersisa
+
+- Handler IOIO bersama dispatcher exit dan EVENTINJ, serta kebijakan port per kelas, perangkat dan revisi firmware setelah biaya handler diukur.
+- Hasil E2 dari pemilik. E3 dan E4 menunggu pekerjaan host-side (tahap IOMMU, handler TPM).
+- Langkah berikutnya tanpa menunggu pemilik tetap mengikuti `docs/18` §16.7: pengklasifikasi memory map dan pengikatan zona ke `check_launch`.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Kedua belas file live lama yang berubah dicadangkan ke `lapisid-work/live_backup_32` beserta SHA-256-nya. Checksum itu diperiksa terhadap cadangan dan terhadap live sebelum penyalinan, dan hasilnya OK untuk 12 file.
+- Kedua belas file potongan ini disalin. `diff -rq` (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |

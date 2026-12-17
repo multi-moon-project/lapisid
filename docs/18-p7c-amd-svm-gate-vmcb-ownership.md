@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, serta zona DRAM/MMIO dan lantai baca MTRR
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, serta keputusan pemilik E1–E4 (IOIO_PROT di baseline)
 
-Status 2026-12-16, ditambah §9 sampai §17 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §18 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -42,7 +42,7 @@ Offset mengikuti Appendix B (Table B-1 control area, Table B-2 state save). Fiel
 
 | Offset | Isi |
 |---|---|
-| 00Ch vector 3 | `94440008h`: INIT (bit 3), CPUID (18), INVD (22), INVLPGA (26), MSR_PROT (28), SHUTDOWN (31) |
+| 00Ch vector 3 | `9C440008h`: INIT (bit 3), CPUID (18), INVD (22), INVLPGA (26), IOIO_PROT (27, keputusan pemilik 2026-12-17, §8.8), MSR_PROT (28), SHUTDOWN (31). Sebelum keputusan itu `94440008h` |
 | 010h vector 4 | `0000007Fh`: VMRUN (wajib, §15.5.1), VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT |
 | 040h / 048h | IOPM / MSRPM base dari layout |
 | 058h | guest ASID 1..NASID−1 |
@@ -82,11 +82,13 @@ Kewajiban runtime yang tidak dapat diperiksa host-side, sehingga belum ada yang 
   - baca EFER (SVME selalu 1 di guest), VM_CR (R_INIT yang diset runtime) dan VM_HSAVE_PA (alamat host save area).
 
   Handler exit kelak menaikkan #GP(0) di mana pun prosesor akan melakukannya. Caranya: mencocokkan akses dengan tabelnya sendiri sebelum RDMSR atau WRMSR host apa pun, bukan membiarkan host menerima #GP, karena IRET mana pun menghapus mask NMI (lihat NMI). Handler itu belum ada, jadi setiap exit MSR menghentikan aktivasi.
-- **IOPM.** Baseline tidak punya intercept IOIO_PROT. Akibatnya setiap IN, OUT, INS dan OUTS guest mencapai port tanpa exit dan tanpa audit, termasuk port konfigurasi PCI CF8h–CFFh (§15.24.5). VMRUN hanya memeriksa jangkauan IOPM (§15.5.1). Sebelum VMRUN pertama, pemilik memilih salah satu:
-  - menyalakan IOIO_PROT (vector 3 `9C440008h`) bersama handler exit IOIO; port yang kelak dilewatkan memerlukan audit per kelas, perangkat dan revisi firmware;
-  - membiarkan IOIO_PROT mati. Ini melewatkan seluruh ruang port untuk semua perangkat, termasuk perangkat yang ditambahkan kelak, dan tidak dapat dibatasi per perangkat, jadi merupakan pengecualian eksplisit pemilik terhadap aturan fail-closed untuk seluruh platform dan revisi firmware. Bila dipilih, launch wajib menolak platform yang perangkat atau revisi firmware-nya berbeda dari yang diaudit (§8.8).
+- **IOPM.** Baseline meng-intercept IOIO_PROT (vector 3 `9C440008h`) sejak keputusan pemilik 2026-12-17 (§8.8, pilihan A; §18). Peta di `iopm_pa` berisi image `lapisid_svm_iopm_initialize()` (setiap byte FFh) dan lolos `lapisid_svm_iopm_check()`.
+  - Setiap IN, OUT, INS dan OUTS guest yang lolos pemeriksaan virtual-8086, IOPL dan bitmap TSS menjadi exit, termasuk port konfigurasi PCI CF8h–CFFh. Akses multi-byte menjadi exit bila bit salah satu byte-nya diset (§15.10.2).
+  - Exception lain diperiksa setelah intercept, jadi menjadi milik handler (§15.10.2). Handler IOIO belum ada, sehingga setiap exit IOIO menghentikan aktivasi.
+  - Port yang kelak dilewatkan memerlukan audit per kelas, perangkat dan revisi firmware, setelah biaya handler diukur.
+  - Keputusan itu juga mencakup jalan lain ke register yang sama: jendela ECAM dan halaman ACPI MMIO FCH yang meng-alias port tetap hanya READ, dan tulisan ke keduanya mengikuti kebijakan port yang sama (§16.2 R9, R10).
 
-  Dalam kedua kasus, peta di `iopm_pa` berisi image `lapisid_svm_iopm_initialize()` (setiap byte FFh) dan lolos `lapisid_svm_iopm_check()`. Dengan IOIO_PROT menyala, setiap port menjadi exit sampai ada policy port yang diaudit (§8.8).
+  Sebelum keputusan itu baseline adalah `94440008h` tanpa IOIO_PROT. Setiap IN dan OUT guest saat itu mencapai port tanpa exit dan tanpa audit; pilihan yang ditimbang tercatat di §8.8.
 - **Memori peta.** Kedua peta ditulis dan diperiksa pada alamat fisiknya lewat mapping WB dengan C-bit 0, dan tidak ada perangkat yang menulisnya lewat DMA (§8.5).
 - **TLB_CONTROL.** Runtime menulis flush capability (`03h`/`01h`) sebelum VMRUN pertama pada ASID dan setelah setiap perubahan NPT yang mengurangi izin, menghapus present bit atau mengubah translasi (§15.16.1 hanya mengizinkan 011b/001b di sana, tidak 07h). Nilai `00h` hanya ditulis setelah VMRUN memakai flush itu.
 
@@ -195,7 +197,7 @@ Rekomendasi untuk milestone lab pertama: **B**. Pilihan ini tidak menambah inter
 - Belum ada intercept #AC/#DB. Tanpanya, guest dapat memicu loop exception mikrokode (kelas CVE-2015-5307/8104). Ini harus dirancang bersama encoder injeksi `#GP(0)`.
 - Struktur host di luar range ledger tidak terlindungi. Pemeriksaan bahwa semua halaman LapisID ada di range dan diklaim adalah tugas loader dan belum ada.
 - IOMMU/AMD-Vi dan DMA (termasuk driver AMD-RAID) adalah tahap tersendiri.
-- Peta izin MSR/IO: IOIO_PROT mati, biaya exit setiap RDMSR/WRMSR, atribut enkripsi pembacaan peta, dan urutan bit dalam byte MSRPM. Rinciannya di §8.8.
+- Peta izin MSR/IO: handler exit IOIO (IOIO_PROT menyala sejak 2026-12-17), biaya exit setiap RDMSR/WRMSR dan IN/OUT, atribut enkripsi pembacaan peta, dan urutan bit dalam byte MSRPM. Rinciannya di §8.8.
 - Pengukuran overhead pada frekuensi kerja memerlukan runtime lab. Offset timer global tidak dipakai sebagai perbaikan default.
 
 ## 8. Peta izin MSR dan I/O (`src/vmm/svm/permission_maps.{h,c}`)
@@ -248,7 +250,7 @@ Sebagian ide dari dua rancangan lain ikut dipakai: aturan bayangan TSC Ratio, ca
 - Dengan MSR_PROT (vector 3 bit 28, dipaku `check_control`), setiap RDMSR/WRMSR guest yang lolos exception umum semua MSR (#GP di luar CPL 0) exit dengan VMEXIT_MSR (7Ch). MSR di dalam peta exit lewat bitnya. MSR di luar ketiga range selalu exit (§15.11), termasuk 4000_0000h–4000_00FFh milik P3 dan bank MCA di C000_2000h ke atas.
 - Exception khusus MSR (MSR tidak diimplementasikan, bit reserved, MSR x2APIC di luar mode x2APIC) diperiksa setelah intercept, jadi menjadi tanggung jawab handler langkah 5.
 - Handler itu belum ada, sehingga setiap exit MSR menghentikan aktivasi. Ini sesuai dengan loader yang tetap gagal eksplisit.
-- IOIO_PROT mati di baseline, jadi isi IOPM tidak dibaca prosesor. VMRUN hanya memeriksa jangkauannya (§15.5.1). Lihat risiko di §8.8.
+- IOIO_PROT menyala di baseline sejak keputusan pemilik 2026-12-17 (§8.8), jadi setiap port menjadi exit lewat IOPM yang seluruhnya FFh. Handler IOIO juga belum ada, sehingga setiap exit IOIO menghentikan aktivasi. Sebelum keputusan itu isi IOPM tidak dibaca prosesor.
 - **Biaya.** Setiap RDMSR dan WRMSR guest di CPL 0 menjadi exit. Ini biaya terbesar yang mungkin dan juga permukaan deteksi lewat waktu, dan belum diukur. Urutannya:
   1. ukur biaya handler;
   2. optimalkan jalur exit;
@@ -323,9 +325,9 @@ Byte 0840h (FS.Base, GS.Base, KernelGSbase, TSC_AUX) tidak memuat bit lantai. Te
 
 Tiga pemeriksaan membuktikan bagian yang berbeda:
 
-- `lapisid_vmcb_check_control()`: V3 tepat `94440008h` (MSR_PROT nyala, IOIO_PROT mati), 040h/048h sama dengan layout, dan clean bits 0. Clean bit 1 hanya mencakup IOPM_BASE dan MSRPM_BASE (Figure 15-4). APM tidak membahas tembolok isi peta; isinya aman karena peta selesai dan diperiksa sebelum VMRUN pertama pada LP mana pun dan tidak pernah ditulis lagi.
+- `lapisid_vmcb_check_control()`: V3 tepat `9C440008h` (MSR_PROT dan IOIO_PROT nyala; sampai 2026-12-17 `94440008h`, §8.8), 040h/048h sama dengan layout, dan clean bits 0. Clean bit 1 hanya mencakup IOPM_BASE dan MSRPM_BASE (Figure 15-4). APM tidak membahas tembolok isi peta; isinya aman karena peta selesai dan diperiksa sebelum VMRUN pertama pada LP mana pun dan tidak pernah ditulis lagi.
 - `lapisid_vmcb_check_ownership()`: basis peta adalah klaim shared tunggal yang tidak terjangkau lewat NPT.
-- `lapisid_svm_msrpm_check()` dan `lapisid_svm_iopm_check()`: isi byte peta. Pemeriksaan MSRPM tidak membuktikan apa pun tanpa MSR_PROT, dan pemeriksaan IOPM tidak membuktikan apa pun tanpa IOIO_PROT, yang mati di baseline. Karena itu keduanya selalu berpasangan dengan `check_control`. Test `test_svm_permission_maps_with_vmcb` memperlihatkan hal itu.
+- `lapisid_svm_msrpm_check()` dan `lapisid_svm_iopm_check()`: isi byte peta. Pemeriksaan MSRPM tidak membuktikan apa pun tanpa MSR_PROT, dan pemeriksaan IOPM tidak membuktikan apa pun tanpa IOIO_PROT. Karena itu keduanya selalu berpasangan dengan `check_control`. Test `test_svm_permission_maps_with_vmcb` memperlihatkan hal itu.
 
 Kewajiban pemanggil yang tidak dapat diperiksa di sini:
 
@@ -394,9 +396,9 @@ Untuk fault dan nilai:
   - `initialize` tidak menulis di luar argumennya: penjaga 4096 byte sebelum dan 4096 byte setelah kedua peta tetap utuh, setiap pembangunan ulang diperiksa byte demi byte, dan peta lain diperiksa pada byte yang sengaja dirusak serta lewat hasil `check`-nya;
   - penjaga peta kedua bernilai FFh di depan dan di belakang, sehingga `initialize` yang membaca di luar petanya dan melewatkan pengisian ketika menemukan FFh ikut terlihat. Pembacaan di luar peta yang tidak mengubah hasil tidak dapat dilihat test ini.
 - `test_svm_permission_maps_with_vmcb`:
-  - V3 bernilai `94440008h` dan basis 040h/048h sesuai;
+  - V3 bernilai `9C440008h` dan basis 040h/048h sesuai;
   - tanpa MSR_PROT, `check_control` menolak sementara `msrpm_check` tetap OK;
-  - IOIO_PROT yang menyala ditolak `check_control`, sementara `iopm_check` tetap OK.
+  - IOIO_PROT yang mati (`94440008h`) ditolak `check_control`, sementara `iopm_check` tetap OK. Sampai keputusan pemilik 2026-12-17 kasus ini terbalik: `9C440008h` yang ditolak (§8.8, §18).
 
 **Implementasi alternatif.** Driver test lanjutan mengganti `REQUIRE` di badan setiap fungsi test terdaftar dengan versi yang mencatat kegagalan lalu lanjut. Helper tetap berhenti pada kegagalan pertamanya dan dihitung sekali di titik panggil. Driver dijalankan dengan header baru, dan hasil Clang 16.0.6 dan GCC 13.2.0 identik:
 
@@ -483,7 +485,9 @@ Setelah perbaikan ini, modul baru lolos test sekarang dengan Clang dan GCC, seda
 
 ### 8.8 Risiko terbuka dan pertanyaan untuk pemilik
 
-**IOIO_PROT mati (risiko lama, tinggi).** Setiap IN, OUT, INS dan OUTS guest mencapai port tanpa exit atau audit, termasuk port konfigurasi PCI CF8h–CFFh (§15.24.5). Tahap IOMMU juga belum ada. Sebelum VMRUN pertama, pemilik memilih salah satu:
+**IOIO_PROT — diputuskan pemilik 2026-12-17: pilihan A, termasuk ECAM dan halaman alias port FCH (§18).** Baseline vector 3 kini `9C440008h`, dan `check_control` menolak `94440008h`. Yang tersisa adalah handler IOIO, pengukuran biayanya dan audit per port; sampai itu ada, setiap exit IOIO menghentikan aktivasi. Teks di bawah adalah pilihan yang ditimbang.
+
+Sebelum keputusan itu (risiko lama, tinggi), setiap IN, OUT, INS dan OUTS guest mencapai port tanpa exit atau audit, termasuk port konfigurasi PCI CF8h–CFFh (§15.24.5). Tahap IOMMU juga belum ada. Sebelum VMRUN pertama, pemilik memilih salah satu:
 
 - (A) Menyalakan IOIO_PROT (V3 `9C440008h`) dengan handler IOIO, di langkah yang menambah dispatcher exit. Karena IOPM sudah FFh, pilihan ini hanya mengubah satu bit baseline: setiap port menjadi exit, dan aktivasi berhenti sampai ada keputusan per port. Port yang kelak dilewatkan memerlukan audit per kelas, perangkat dan revisi firmware, setelah biaya handler diukur.
 - (B) IOIO_PROT tetap mati. Artinya seluruh ruang port 0..FFFFh, termasuk CF8h–CFFh, dilewatkan untuk semua perangkat, termasuk perangkat yang ditambahkan kelak, dan tidak dapat dibatasi per perangkat. Karena itu B adalah pengecualian eksplisit terhadap aturan fail-closed `CLAUDE.md` ("Perintah yang belum dikenal tetap fail-closed. Passthrough memerlukan audit per kelas, perangkat, dan revisi firmware"), yang hanya dapat diberikan pemilik untuk seluruh platform dan revisi firmware. Bila B dipilih, launch wajib mencocokkan inventaris perangkat dan revisi firmware yang diaudit dengan platform aktual dan menolak bila berbeda, sehingga perangkat yang belum diaudit dan sudah ada saat launch membuat launch gagal. Perangkat yang ditambahkan setelah launch (hot-plug) tidak tercakup pencocokan itu dan tetap mendapat passthrough; IOIO_PROT mati tidak dapat menutupnya. Bila B dipilih, launch juga harus menolak platform yang dapat menerima perangkat hot-plug (slot hot-plug, USB4/Thunderbolt aktif).
@@ -1181,7 +1185,7 @@ Pemilik mendelegasikan ketiga keputusan pertama di bawah pada 2026-12-17 (§14.1
    - menyimpan nilai bayangan yang dikembalikan ke RDMSR guest tanpa diterapkan, sehingga tipe yang diharapkan guest berbeda dari tipe sebenarnya.
 
    Rekomendasi: pilihan pertama. Belum diukur apakah Windows menulis MTRR di platform lab, dan dengan nilai apa.
-4. **IOIO_PROT** tetap terbuka (§8.8).
+4. **IOIO_PROT** diputuskan pemilik 2026-12-17: pilihan A (§8.8, §18).
 
 ### 13.8 Bukti
 
@@ -1791,7 +1795,7 @@ AVIC tetap ditolak.
 
   Penolakan ini fail-closed, bukan kegagalan diam-diam. Kecuali validasi itu berhasil, tahap IOMMU berada di jalur kritis menuju VMRUN pertama di lab.
 - **TPM.** Launch ditolak selama TPM2 ada tanpa handler TPM.
-- **ECAM dan halaman alias port** bergantung pada keputusan §8.8 (IOIO_PROT), yang tetap milik pemilik.
+- **ECAM dan halaman alias port** mengikuti keputusan §8.8 (pilihan A, 2026-12-17, §18): jendela ECAM dan halaman ACPI MMIO FCH hanya READ, dan tulisan ke keduanya mengikuti kebijakan port yang sama (R9, R10).
 - **Capture bersama.** TOP_MEM, IORR dan C001_0058h diperlukan oleh D1 R2/R3 maupun oleh D3 S2.
 - **Lantai MSRPM.** Baca MTRR masuk lantai (D3 R5).
 
@@ -1812,14 +1816,14 @@ Tidak ada yang dijalankan sekarang. Setiap butir memerlukan persetujuan khusus s
    Hasilnya disimpan ke output lab privat.
 3. **Ekspor sisi Windows:** jendela _CRS root bridge, resource PNP0C02 dan mode APIC Windows.
 4. **Penandatanganan catatan platform secara lokal**, seperti bundle v2.
-5. **IOMMU lalu x2APIC.**
+5. **IOMMU lalu x2APIC.** Disetujui pemilik secara prinsip pada 2026-12-17 (§18 E3): dijalankan bertahap saat pekerjaan host-side siap, dan setiap langkah tetap disetujui saat dijalankan. Inventaris butir 1 juga ditunda sampai saat itu.
    1. Tangguhkan BitLocker bila menyala.
    2. Nyalakan IOMMU saja, boot native, pastikan IVRS muncul, lalu jalankan pemeriksaan docs/06.
    3. Setel Local APIC Mode = x2APIC dan boot native. Pastikan MADT memuat entri tipe 9 dan 0Ah. Jalankan pemeriksaan docs/06, reboot, sleep/resume, dan boot USB recovery docs/07 atau WinRE.
    4. Ambil ulang capture baseline lab dan baseline latensi native.
 6. **Bukti positif bahwa Windows mempertahankan EXTD = 1** di ke-16 LP setelah inisialisasi HAL. Buktinya dapat berasal dari log aktivasi LapisID pertama atau dari pembacaan ring 0 yang disetujui pemilik. Device Manager dan event log tidak dapat mendeteksi Windows yang diam-diam kembali ke xAPIC.
-7. **TPM.** Tunggu handler TPM, atau matikan fTPM untuk milestone lab. Sebelum mengubahnya, periksa dampaknya pada BitLocker dan Windows Hello di Windows produksi.
-8. **§8.8 (IOIO_PROT).** Keputusan ini juga harus menyatakan apakah ia mencakup ECAM dan halaman alias port FCH.
+7. **TPM.** Tunggu handler TPM, atau matikan fTPM untuk milestone lab. Sebelum mengubahnya, periksa dampaknya pada BitLocker dan Windows Hello di Windows produksi. **Diputuskan 2026-12-17 (§18 E4): tunggu handler TPM; fTPM tetap menyala.**
+8. **§8.8 (IOIO_PROT).** Keputusan ini juga harus menyatakan apakah ia mencakup ECAM dan halaman alias port FCH. **Diputuskan 2026-12-17 (§18 E1): pilihan A, mencakup keduanya.**
 9. **Boot lab pertama (docs/07).**
    - Catatannya menunjukkan apakah Windows menulis MTRR, kapan, dan dengan nilai apa.
    - Probe UEFI opsional dapat menulis lalu memulihkan MTRR. Probe itu menjawab tiga hal: apakah MTRR dibagi antar thread SMT, apakah RdMem/WrMem fault saat MtrrFixDramModEn = 0, dan apakah bit 51:48 fault.
@@ -1833,7 +1837,7 @@ Langkah 1 sampai 3 tidak menunggu pemilik.
 2. **Lantai MSRPM untuk baca MTRR** (D3 R5). Selesai di §17.7.
 3. **Pengklasifikasi memory map.** Memory map dipetakan menjadi range sumber untuk RAM, FIRMWARE_DATA, LEGACY dan LOW_MMIO, ditambah potongan yang tidak bergantung pada catatan platform. Penolakan memory map R13 termasuk di sini.
 4. **Format catatan platform dan pencocokannya.** Data nyatanya butuh tindakan pemilik 2–4, tetapi formatnya dapat diuji dengan data sintetis.
-5. **CONFIG dan PORT_ALIAS**, setelah §8.8 diputuskan dan PPR 56214 diperiksa.
+5. **CONFIG dan PORT_ALIAS**, setelah PPR 56214 diperiksa. §8.8 sudah diputuskan (A, §18), jadi keduanya hanya READ.
 6. **Handler bayangan MTRR (D3).** Butuh EVENTINJ #GP(0) di `check_control` dan jalur fatal runtime.
 7. **Tahap IOMMU**, yang berada di jalur kritis (§16.5).
 
@@ -1977,3 +1981,49 @@ Yang tidak dibuktikan:
 - **PPR 56214** belum diperiksa: C001_0058h dan cakupan instance MSR.
 - **Test memakai dua LP**, seperti di §13.9.
 - **Zona belum di launch.** Pengikatannya menunggu pengklasifikasi memory map.
+
+## 18. Keputusan pemilik 2026-12-17 (E1–E4) dan IOIO_PROT di baseline (`src/vmm/svm/vmcb.{h,c}`)
+
+Status 2026-12-17: **host-side saja.** Pemilik memilih dari empat pilihan yang dijelaskan dalam bahasa awam, dan keempatnya adalah pilihan yang direkomendasikan. Pilihan itu tidak memberi izin mengubah firmware, TPM, BitLocker, disk atau key. Setiap tindakan itu tetap memerlukan persetujuan khusus saat dijalankan.
+
+### 18.1 Keputusan
+
+| # | Keputusan | Akibat |
+|---|---|---|
+| E1 | IOIO_PROT: pilihan A (§8.8), mencakup jendela ECAM dan halaman alias port FCH | Baseline vector 3 `9C440008h`, dan `check_control` menolak V3 lain, termasuk `94440008h`. ECAM dan halaman ACPI MMIO FCH hanya READ (§16.2 R9, R10). Handler IOIO belum ada, jadi setiap exit IOIO menghentikan aktivasi. Port yang kelak dilewatkan memerlukan audit per kelas, perangkat dan revisi firmware setelah biaya handler diukur |
+| E2 | `migrate-v1` sekarang, dijalankan pemilik | Agen menyiapkan perintah dengan nilai topologi tingkat model: 16 LP dan Fn8000_0008_ECX `400Fh` (docs/16 §2). Pemilik menjalankan `migrate-v1` lalu `verify` secara lokal dan melaporkan `[PASS]` atau `[FAIL]`. Agen tidak membaca bundle, payload atau key, dan tidak menjalankan tool dengan key asli |
+| E3 | IOMMU lalu x2APIC disetujui secara prinsip, dijalankan bertahap saat pekerjaan host-side siap (§16.6 butir 5) | Tidak ada yang diubah sekarang, termasuk inventaris butir 1. Fallback xAPIC (§16.3) tidak dibangun. Tahap IOMMU tetap di jalur kritis (§16.5) |
+| E4 | TPM: tunggu handler TPM; fTPM tetap menyala (§16.6 butir 7) | Launch tetap ditolak selama TPM2 ada tanpa handler TPM (§16.5). Handler TPM masuk jalur kritis menuju boot lab pertama (docs/02 §6) |
+
+### 18.2 E1 di kode
+
+- **`vmcb.c`.** `LAPISID_VMCB_BASELINE_V3` memuat `LAPISID_VMCB_V3_IOIO_PROT` (bit 27). Jadi `initialize_control` menulis `9C440008h`, dan `check_control` hanya menerima nilai itu.
+- **Komentar `vmcb.h` dan `permission_maps.{h,c}`.** IOPM FFh kini menentukan setiap port. Pemeriksaan virtual-8086, IOPL dan bitmap TSS terjadi sebelum intercept, dan exception lain sesudahnya, sehingga menjadi milik handler (§15.10.2).
+- **Tidak ada perubahan lain** di layout atau peta. `check_launch` memanggil `check_control` untuk setiap LP, jadi satu LP tanpa IOIO_PROT membuat launch gagal dan me-rollback semua LP.
+
+### 18.3 Test
+
+- `vmcb_expected_image` menyimpan `9C440008h`.
+- `test_svm_permission_maps_with_vmcb`:
+  - byte 00Fh bernilai 9Ch;
+  - tanpa MSR_PROT ditolak;
+  - IOIO_PROT mati (`94440008h`) ditolak, sementara `iopm_check` tetap OK;
+  - kembali ke `9C440008h` diterima.
+
+  Kasus yang dulu menolak `9C440008h` kini menolak `94440008h`.
+- `test_vmcb_check_launch`: kasus baru menghapus bit 27 di LP terakhir. Hasilnya `AUDIT_REQUIRED` dengan indeks LP 1 dan rollback semua LP.
+- Jumlah `REQUIRE` naik dari 2850 ke 2854.
+
+### 18.4 Bukti
+
+- **Mutasi** (`run20-ioio-*.txt`; prediksi ditulis sebelum run):
+  - I01 (baseline tanpa IOIO_PROT), I02 (`check_control` mengabaikan bit 27) dan I03 (`initialize` tanpa bit 27) mati di Clang dan GCC.
+  - I04 (konstanta bit 26) tercatat bertahan di `run_mutants.py`. Penyebabnya keterbatasan runner: runner hanya mengganti satu objek `.c`, jadi mutan header tidak pernah ikut di-build. Dengan salinan tree penuh dan `tools/test-native.sh`, I04 mati di Clang dan GCC (`run20-ioio-analysis.txt`). Mutan header berikutnya harus memakai build tree penuh.
+- **Repro.** Test lama (HEAD `60e89d3`) gagal terhadap source baru. Jadi test berubah bersama keputusan, bukan dilemahkan.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 18.5 Yang tersisa
+
+- **Handler IOIO**, bersama dispatcher exit dan EVENTINJ: dekode EXITINFO1, RIP berikutnya dari EXITINFO2, exception sesudah intercept, serta emulasi atau `#GP(0)` menurut kebijakan port.
+- **Kebijakan port** per kelas, perangkat dan revisi firmware, setelah biaya handler diukur.
+- **E2** menunggu pemilik menjalankan perintahnya. **E3 dan E4** menunggu pekerjaan host-side.

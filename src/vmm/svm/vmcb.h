@@ -232,22 +232,22 @@ typedef struct {
  *   table before any host RDMSR or WRMSR, never by letting the host take
  *   #GP: any IRET clears the NMI mask (see NMI above). No handler exists
  *   yet, so every MSR exit stops activation.
- * - IOPM. The baseline has no IOIO_PROT intercept, so every guest IN, OUT,
- *   INS and OUTS reaches its port without an exit or an audit, the PCI
- *   configuration ports CF8h..CFFh included (section 15.24.5); VMRUN
- *   checks only the IOPM's extent (section 15.5.1). Before the first VMRUN
- *   the owner decides between two things. One is IOIO_PROT on (vector 3
- *   9C440008h) with an IOIO exit handler; any port a later map passes
- *   through then needs its own audit per device class, device and
- *   firmware revision. The other is IOIO_PROT off, which passes the whole
- *   port space through for every device, present or added later, cannot
- *   be narrowed to one device, and so is an explicit owner exception to
- *   the fail-closed rule for the whole platform and firmware revision;
- *   launch must then refuse a platform whose devices or firmware revision
- *   differ from the audited ones. Either way the map at iopm_pa holds the
- *   image lapisid_svm_iopm_initialize writes (every byte FFh) and passes
- *   lapisid_svm_iopm_check, so with IOIO_PROT on every port exits until an
- *   audited port policy exists.
+ * - IOPM. The baseline intercepts IOIO_PROT (vector 3 9C440008h), the
+ *   owner's decision of 2026-12-17 (docs/18 section 8.8, option A). Before
+ *   the first VMRUN on any LP the map at iopm_pa holds the image
+ *   lapisid_svm_iopm_initialize writes (every byte FFh) and passes
+ *   lapisid_svm_iopm_check, and nothing writes it again. Every guest IN,
+ *   OUT, INS and OUTS that passes the virtual-8086, IOPL and TSS-bitmap
+ *   checks then exits, the PCI configuration ports CF8h..CFFh included;
+ *   a multi-byte access exits if any of its bytes' bits is set, and every
+ *   other exception is checked after the intercept, so the exit handler
+ *   owns it (section 15.10.2). No IOIO handler exists yet, so every IOIO
+ *   exit stops activation. A port a later map passes through needs its own
+ *   audit per device class, device and firmware revision, after the
+ *   handler's cost is measured. The decision also covers the other ways to
+ *   the same registers: the ECAM window and the FCH ACPI MMIO page that
+ *   aliases ports stay READ only, their writes going to the same port
+ *   policy (docs/18 section 16.2, R9 and R10).
  * - Map memory. Both maps are written and checked at their physical
  *   addresses through WB mappings with the C-bit clear, and no device
  *   writes them by DMA (permission_maps.h).
@@ -264,18 +264,20 @@ typedef struct {
 
 /*
  * Zeroes the whole VMCB page and writes the LapisID control baseline:
- * - Intercepts INIT, CPUID, INVD, INVLPGA, MSR_PROT and SHUTDOWN (vector
- *   3), and VMRUN plus every other SVM instruction (vector 4). VMRUN must be
- *   intercepted (section 15.5.1). An INIT that is not intercepted would be
- *   taken normally while R_INIT is clear, reinitializing the LP, or raised
- *   as #SX inside the guest while it is set (Table 15-12). INVD writes no
- *   modified line back (Vol. 3, INVD), so a guest INVD would discard data
- *   in caches it shares with the host, hypervisor pages included. VMLOAD,
- *   VMSAVE, STGI, CLGI and SKINIT run unvirtualized in a guest, so they
- *   stay intercepted too.
- * - Nothing else: no CR/DR/exception, interrupt, RDTSC, HLT, PAUSE or IOIO
- *   intercepts (so the processor does not consult the IOPM), TSC_OFFSET 0,
- *   no clean bits, and no AVIC, SEV, LBR or VMSAVE virtualization.
+ * - Intercepts INIT, CPUID, INVD, INVLPGA, IOIO_PROT, MSR_PROT and
+ *   SHUTDOWN (vector 3), and VMRUN plus every other SVM instruction
+ *   (vector 4). VMRUN must be intercepted (section 15.5.1). An INIT that
+ *   is not intercepted would be taken normally while R_INIT is clear,
+ *   reinitializing the LP, or raised as #SX inside the guest while it is
+ *   set (Table 15-12). INVD writes no modified line back (Vol. 3, INVD),
+ *   so a guest INVD would discard data in caches it shares with the host,
+ *   hypervisor pages included. VMLOAD, VMSAVE, STGI, CLGI and SKINIT run
+ *   unvirtualized in a guest, so they stay intercepted too. IOIO_PROT and
+ *   MSR_PROT make the IOPM and MSRPM decide each port and MSR (see the
+ *   obligations above).
+ * - Nothing else: no CR/DR/exception, interrupt, RDTSC, HLT or PAUSE
+ *   intercepts, TSC_OFFSET 0, no clean bits, and no AVIC, SEV, LBR or
+ *   VMSAVE virtualization.
  * - NP_ENABLE with N_CR3, IOPM/MSRPM base and guest ASID. TLB_CONTROL for
  *   the first VMRUN is the capability's flush: 03h (this guest) with
  *   FlushByAsid, else 01h, which Table 15-9 reserves for legacy hardware.

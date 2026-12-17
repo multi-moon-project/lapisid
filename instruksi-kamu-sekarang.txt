@@ -42,7 +42,8 @@ INSTRUKSI KERJA LAPISID — RISET VIRTUALISASI DEFENSIF AMD
    selesai. Host/guest state, integrasi ownership ledger dengan lifecycle per-LP,
    dan kelengkapan topologi GATE4-01 masih harus diselesaikan sebelum klaim runtime
    yang sesuai. Peta MSR/IO host-side sudah tersedia tetapi belum dipanggil launch;
-   handler exit belum ada dan IOIO_PROT masih membutuhkan keputusan pemilik.
+   handler exit belum ada. IOIO_PROT menyala di baseline VMCB sejak keputusan pemilik
+   2026-12-17 (docs/18 §8.8 dan §18).
 
    Pekerjaan host-side berikutnya adalah desain/implementasi langkah 4 sesuai keputusan
    desain B: bangun dan audit NPT lengkap sebelum VMRUN pertama, kaitkan ke ledger,

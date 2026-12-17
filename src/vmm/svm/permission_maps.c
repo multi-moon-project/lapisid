@@ -1,7 +1,7 @@
 #include "permission_maps.h"
 
 /* Every bit set. A set bit intercepts its access; the IOPM's bits take
- * effect only once IOIO_PROT is on (permission_maps.h). */
+ * effect under IOIO_PROT, which the VMCB baseline sets (permission_maps.h). */
 #define LAPISID_SVM_MAP_INTERCEPT_ALL 0xffu
 
 static void fill_intercept_all(uint8_t *bytes, size_t size)

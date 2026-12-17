@@ -1,8 +1,10 @@
 #include "vmcb.h"
 
+/* 9C440008h. IOIO_PROT is the owner's decision of 2026-12-17 (docs/18
+ * section 8.8, option A): every port exits through the all-FFh IOPM. */
 #define LAPISID_VMCB_BASELINE_V3 (LAPISID_VMCB_V3_INIT | LAPISID_VMCB_V3_CPUID | \
-    LAPISID_VMCB_V3_INVD | LAPISID_VMCB_V3_INVLPGA | LAPISID_VMCB_V3_MSR_PROT | \
-    LAPISID_VMCB_V3_SHUTDOWN)
+    LAPISID_VMCB_V3_INVD | LAPISID_VMCB_V3_INVLPGA | LAPISID_VMCB_V3_IOIO_PROT | \
+    LAPISID_VMCB_V3_MSR_PROT | LAPISID_VMCB_V3_SHUTDOWN)
 #define LAPISID_VMCB_BASELINE_V4 LAPISID_VMCB_V4_SVM_INSTRUCTIONS
 
 static void put_le(uint8_t *bytes, uint32_t offset, uint64_t value,

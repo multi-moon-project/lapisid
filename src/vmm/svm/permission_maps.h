@@ -33,11 +33,10 @@
  *   bit of each byte, so bits 10000h..10002h (byte 2000h bits 0..2) are
  *   reached only by a 2-byte access at FFFFh and by 4-byte accesses at
  *   FFFDh, FFFEh and FFFFh. The rest of the third page is never consulted
- *   and is FFh too. The baseline has no IOIO_PROT intercept, so today the
- *   processor reads none of these bits and only the map's extent matters
- *   (section 15.5.1); the port I/O that leaves unmediated is a VMCB
- *   decision (see the IOPM obligation in vmcb.h). All ones makes a later
- *   IOIO_PROT fail closed.
+ *   and is FFh too. The baseline intercepts IOIO_PROT (the owner's
+ *   decision of 2026-12-17, docs/18 section 8.8 option A), so all ones
+ *   makes every guest IN, OUT, INS and OUTS exit (section 15.10.2; see the
+ *   IOPM obligation in vmcb.h).
  * Neither map passes anything through: no MSR or port has an audited
  * passthrough decision (msr_policy.h, dispatch_policy.h). A later map that
  * passes an MSR through must still intercept at least this floor, which
@@ -75,10 +74,10 @@
  * - each map is initialized and checked after its last write and before
  *   the first VMRUN on any LP, and is never written again; no device
  *   writes it by DMA (no IOMMU stage exists yet).
- * lapisid_vmcb_check_control proves MSR_PROT on, IOIO_PROT off and both
+ * lapisid_vmcb_check_control proves MSR_PROT and IOIO_PROT on and both
  * bases, and lapisid_vmcb_check_ownership proves the claims; neither reads
  * the maps. The MSRPM check proves nothing without MSR_PROT, and the IOPM
- * check nothing without IOIO_PROT, which the baseline keeps off. The map
+ * check nothing without IOIO_PROT, so each pairs with check_control. The map
  * checks and check_ownership belong to launch, since nothing changes the
  * maps or (under design B) the NPT after it; check_control is meant to
  * run before every VMRUN, re-entry after a #VMEXIT included (vmcb.h).
