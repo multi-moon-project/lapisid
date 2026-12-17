@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, serta bukti platform di launch
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, serta keputusan D1–D3
 
-Status 2026-12-16, ditambah §9 sampai §15 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §16 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -1165,7 +1165,7 @@ Yang tidak dibuktikan:
 
 ### 13.7 Keputusan pemilik
 
-Pemilik mendelegasikan ketiga keputusan pertama di bawah pada 2026-12-17. Status dan alasannya ada di §14.1. Pilihan di bawah tetap dicatat sebagai latar keputusan itu.
+Pemilik mendelegasikan ketiga keputusan pertama di bawah pada 2026-12-17 (§14.1). Keputusannya dicatat di §16: peta zona teraudit untuk butir 1, x2APIC lewat setelan firmware untuk butir 2, dan bayangan MTRR yang diperiksa untuk butir 3. Rekomendasi butir 1 dan 3 di bawah tidak dipakai lagi. Pilihan di bawah tetap dicatat sebagai latar keputusan itu.
 
 1. **Range yang boleh dicapai guest.** Ini blocker untuk pemanggil `lapisid_npt_regions_build`. Pilihannya:
    - (A) **Range yang didaftar:** RAM dan MMIO dari memory map UEFI, aperture memori root bridge PCI (misalnya dari `EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL.Configuration`), dan MMIO platform yang disebut tabel ACPI. Akses lain menjadi #VMEXIT(NPF). NPT desain B tidak berubah setelah launch, jadi alamat yang tidak didaftar tidak dapat ditambahkan kemudian. Handler NPF hanya dapat mengemulasi atau menghentikan guest. Pilihan ini sesuai aturan fail-closed. Akibatnya, perangkat dengan MMIO yang tidak didaftar membuat Windows gagal.
@@ -1214,7 +1214,7 @@ Pemilik mendelegasikan ketiga keputusan pertama di bawah pada 2026-12-17. Status
 ### 13.9 Risiko terbuka
 
 - **Runtime belum ada.** Belum ada pengambilan MSR per LP, pembacaan memory map UEFI, pemuatan PAT host, maupun pemanggil. Sejak §14 `check_launch` menjalankan `regions_check` sendiri.
-- **Keputusan (§14.1).** Keputusan 2 sudah diterapkan: launch mewajibkan x2APIC. Keputusan 1 (range sumber, untuk pemanggil build region) dan 3 (handler tulisan MTRR) belum dicatat.
+- **Keputusan (§14.1, §16).** Keputusan 2 sudah diterapkan: launch mewajibkan x2APIC. Keputusan 1 (range sumber, untuk pemanggil build region) dan 3 (handler tulisan MTRR) dicatat di §16, tetapi kodenya belum ada.
 - **WC+** tetap berbeda dari native (§13.3).
 - **Routing tidak dimodelkan** (§13.5).
 - **MTRR lab belum dibaca.** Fixture berbentuk program firmware AMD, bukan nilai lab. Launch ditolak sampai diaudit bila firmware lab memprogram salah satu dari ini: overlap yang tidak terdefinisi, tipe yang berbeda antar LP, atau halaman APIC yang bukan UC.
@@ -1236,12 +1236,12 @@ Pada 2026-12-17 pemilik mendelegasikan ketiga keputusan §13.7: "keputusan saya 
 
 Akibatnya, platform yang firmware-nya menyerahkan LP dalam mode xAPIC ditolak saat launch. Mode yang menentukan adalah mode saat capture, sebelum Windows berjalan. Mode Windows di lab belum diketahui (§8.8). Ada dua jalan ke x2APIC, dan keduanya belum dijalankan:
 
-- **Setelan firmware "Local APIC Mode" = x2APIC.** Ini tindakan pemilik pada setelan firmware dan memerlukan persetujuan khusus saat aktivasi.
-- **Loader mengeset EXTD di setiap LP sebelum capture.** Ini perlu dirancang tersendiri, karena kode firmware yang masih berjalan, misalnya MP services, mungkin mengandalkan mode xAPIC.
+- **Setelan firmware "Local APIC Mode" = x2APIC.** Ini tindakan pemilik pada setelan firmware dan memerlukan persetujuan khusus saat aktivasi. *Sejak §16.3 ini satu-satunya jalan, bersama IOMMU yang menyala.*
+- **Loader mengeset EXTD di setiap LP sebelum capture.** Ini perlu dirancang tersendiri, karena kode firmware yang masih berjalan, misalnya MP services, mungkin mengandalkan mode xAPIC. *Jalan ini ditarik di §16.3.*
 
 Tulisan guest ke APIC_BASE tetap di-intercept (lantai MSRPM, §8.4). Selama `msr_policy.h` menandainya `AUDIT_REQUIRED`, tulisan itu menghentikan aktivasi. Handler-nya kelak hanya boleh menerima tulisan yang mempertahankan AE, EXTD dan base. Selebihnya fail-closed, karena guest yang keluar dari mode x2APIC akan kembali memakai halaman APIC yang tidak punya handler.
 
-**Keputusan 1 (range sumber) dan keputusan 3 (tulisan MTRR guest)** belum dicatat. Analisis independen, dengan satu analis dan satu verifikator adversarial per keputusan, masih berjalan saat potongan ini dikomit. Aturannya dicatat di sini setelah analisis itu selesai. Tidak ada kode potongan ini yang bergantung padanya: build region belum punya pemanggil, dan handler MSR belum ada.
+**Keputusan 1 (range sumber) dan keputusan 3 (tulisan MTRR guest)** belum dicatat saat potongan ini dikomit, karena analisis independennya masih berjalan. Tidak ada kode potongan ini yang bergantung padanya: build region belum punya pemanggil, dan handler MSR belum ada. *Keduanya kini dicatat di §16, bersama koreksi atas keputusan 2 (prasyarat IOMMU).*
 
 ### 14.2 Pengikatan ke `lapisid_vmcb_check_launch`
 
@@ -1277,10 +1277,10 @@ Yang tidak dibuktikan langkah ini:
 
 ### 14.4 Risiko terbuka
 
-- **Platform xAPIC ditolak saat launch** sampai salah satu jalan di §14.1 dijalankan.
+- **Platform xAPIC ditolak saat launch** sampai setelan firmware di §16.3 dijalankan.
 - **Peta tidak dibangun ulang dari capture saat launch (§14.2).** Ditutup di §15: capture gate, pencocokan daftar LP firmware dan capture MTRR kini diikat ke `check_launch`, dan capability serta peta dihitung ulang dari capture yang sama.
 - **PAT host** tetap janji pemanggil sampai runtime memuatnya (§9.5).
-- **Keputusan 1 dan 3** belum dicatat (§14.1).
+- **Keputusan 1 dan 3** dicatat di §16. Kodenya belum ada.
 
 ## 15. Langkah 4 (desain B) — bukti platform di launch (`lapisid_svm_launch_evidence`, `src/vmm/svm/vmcb.{h,c}`)
 
@@ -1419,4 +1419,441 @@ Tidak ada frame yang mencapai 4096 byte, batas probe `__chkstk` di target MSVC (
 - **Platform layer belum ada.** Belum ada yang mengisi bukti dari MP services, MADT, CPUID dan MSR di setiap LP.
 - **MAC profil** tidak diperiksa di sini (§15.3).
 - **Test memakai dua LP**, seperti di §13.9.
-- **Keputusan 1 dan 3** (§14.1).
+- **Keputusan 1 dan 3** dicatat di §16. Kodenya belum ada.
+
+## 16. Keputusan delegasi D1–D3 — range sumber NPT, jalan ke x2APIC dan tulisan MTRR guest
+
+Status 2026-12-17: **keputusan desain, dicatat sebelum kodenya.** Bagian ini menutup tiga keputusan §13.7 yang didelegasikan pemilik (§14.1). Satu-satunya kode yang sudah mengikutinya adalah `check_launch` langkah 11, x2APIC wajib (§14.2 dan §15.2). Urutan implementasi ada di §16.7.
+
+### 16.1 Cara keputusan diambil
+
+- **Batas delegasi.** Delegasi pemilik hanya mencakup keputusan desain (§14.1). Aturan yang kelak memerlukan perubahan firmware, BCD, boot, setelan keamanan atau tulisan disk dicatat sebagai tindakan pemilik (§16.6) dan tidak dijalankan.
+- **Analisis.** Setiap keputusan dianalisis satu analis. Satu verifikator adversarial yang independen lalu mencoba membantahnya. Ketiga verdict-nya "diubah": inti pilihan analis bertahan, dan koreksi verifikator sudah dimasukkan di bawah.
+- **Sumber.** Sumber arsitekturnya AMD64 APM Vol. 2 (24593) rev. 3.46.
+  - Fakta dari PPR 56569 (Family 19h Model 51h) dan OSRR 56255 (Family 17h) bukan untuk model lab (Model 21h), jadi diberi tanda.
+  - PPR 56214 (Model 21h) belum diperiksa.
+  - Dokumentasi EDK2, Microsoft dan Linux hanya menjadi bukti sekunder tentang perilaku firmware dan OS, tidak pernah tentang arsitektur.
+  - Teks Intel VMX/EPT tidak dipakai.
+- **Bukti yang diizinkan.** Bukti yang diizinkan tidak menunjukkan keadaan IOMMU/IVRS dan isi MADT lab. `baseline*.json` hanya memuat status VBS dan `hypervisor_present`, tanpa field IOMMU. Tidak ada aturan di bawah yang bergantung pada keadaan itu, karena launch memeriksanya dari capture.
+
+### 16.2 Keputusan 1 — range yang dipetakan NPT: peta zona teraudit
+
+**Pilihan.** NPT memetakan empat zona:
+- seluruh 1 MiB pertama;
+- DRAM persis menurut memory map UEFI;
+- seluruh [TOP_MEM, 4 GiB) sebagai MMIO;
+- di atas 4 GiB, hanya jendela memori _CRS root bridge dan MMIO platform yang disebut catatan platform bertanda tangan pemilik.
+
+Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya menjadi #VMEXIT(NPF) yang menghentikan guest secara fail-closed. Saat launch, seluruh peta non-RAM, inventaris PCI dan revisi firmware dicocokkan dengan catatan itu. Perbedaan apa pun memberi `AUDIT_REQUIRED` sebelum VMRUN.
+
+**Pilihan yang ditolak.**
+- **(A) seperti tertulis di §13.7.** Dua sumbernya tidak cukup untuk NPT yang tidak pernah berubah.
+  - Di EDK2, `EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL.Configuration()` mengembalikan jendela yang sudah dialokasikan (`ResAllocNode`), bukan aperture-nya. Padahal Windows (WDDM v2 ke atas) mengubah ukuran BAR GPU setelah inisialisasi firmware, dan PnP dapat memindahkan BAR.
+  - Register FCH/SoC yang hanya dicapai AML lewat OperationRegion SystemMemory, atau yang hanya disebut _CRS perangkat, tidak ada di memory map UEFI maupun di tabel statis. Loader juga tidak punya interpreter AML.
+- **(B) seluruh ruang alamat.** Pilihan ini membutuhkan 262.657 tabel, di atas batas pool 65.536 (§9.7), atau leaf 1 GiB yang belum ada. Ruang yang tidak dideskripsikan juga ikut dilewatkan.
+- **(C2) 0 sampai alamat tertinggi yang dideskripsikan.** Celah yang tidak dideskripsikan antara TOP_MEM2 dan jendela 64-bit ikut dipetakan. Jumlah tabelnya bergantung pada tempat firmware menaruh jendela itu.
+
+**Dasar zona (APM 3.46 §3.2.1, §7.9.2 dan §7.9.4).**
+- Akses dari 0 sampai TOP_MEM − 1, dan dari 4 GiB sampai TOP_MEM2 − 1, diarahkan ke memori sistem. Akses lainnya diarahkan ke MMIO.
+- TOP_MEM dan IORR hanya aktif bila SYSCFG.MtrrVarDramEn (bit 20) = 1. TOP_MEM2 hanya aktif bila MtrrTom2En (bit 21) = 1. Bila register itu tidak aktif, akses default ke MMIO.
+- TOP_MEM dan TOP_MEM2 memakai bit 51:23 (Figure 7-18). Bit lainnya reserved dan diabaikan.
+- IORRBase/Mask n (C001_0016h–0019h, Figure 7-15 dan 7-16) memakai PhysBase/PhysMask 51:12, RdMem bit 4, WrMem bit 3 dan V bit 11. Bit lainnya IGN. IORR yang tumpang tindih bergantung implementasi (§7.9.3).
+
+**Aturan.**
+
+- **R1 Waktu.**
+  - Dibangun sekali di BSP, setelah gate SVM, peta MTRR dan alokasi terakhir LapisID (setiap range ledger sudah diklaim).
+  - Dibangun selambat mungkin sebelum kendali ke Windows Boot Manager, selagi boot services masih ada, dan sebelum VMRUN mana pun.
+  - Semua input adalah snapshot. Tidak ada yang dibaca ulang setelah launch (desain B).
+- **R2 Input.**
+  - **Per LP:** SYSCFG dari capture gate, TOP_MEM (C001_001Ah), TOP_MEM2 (C001_001Dh), IORRBase/Mask 0–1 (C001_0016h–0019h) dan MmioCfgBaseAddr (C001_0058h, khusus model, dari PPR). TOP_MEM, IORR dan C001_0058h adalah field capture baru.
+  - **Peta MTRR**, termasuk basis APIC dan mode x2APIC.
+  - **Peta memori UEFI:** snapshot `GetMemoryMap` dan peta GCD memory space DXE.
+  - **Root bridge PCI:** setiap instance `EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL`, yaitu jendela `Configuration()` dan range bus-nya.
+  - **Config space PCI:** penelusuran baca-saja setiap fungsi, yaitu BAR, BAR ROM ekspansi, BAR VF SR-IOV, jendela bridge, VGA Enable, serta Hot-Plug Capable di Slot Capabilities PCIe.
+  - **ACPI:** daftar signature XSDT, dan MADT, MCFG, HPET, TPM2 (control area CRB dan buffer-nya), IVRS serta FADT yang sudah di-parse. Juga setiap GAS SystemMemory atau alamat basis di tabel yang di-parse.
+  - **Catatan platform** bertanda tangan pemilik untuk revisi firmware ini. Isinya:
+    - jendela memori _CRS root bridge dan resource PNP0C02 seperti yang dievaluasi Windows (kolektor sisi Windows wajib);
+    - daftar sumber non-RAM;
+    - inventaris PCI: vendor, device, class dan BDF, tanpa serial;
+    - port hot-plug yang diizinkan;
+    - signature XSDT;
+    - identitas firmware.
+- **R3 Zona.**
+  - SYSCFG.MtrrVarDramEn harus 1, atau hasilnya `AUDIT_REQUIRED`.
+  - Zona DRAM adalah [0, TOP_MEM), ditambah [4 GiB, TOP_MEM2) bila MtrrTom2En = 1. Zona MMIO adalah sisa [0, 2^lebar).
+  - Bit 20–21 SYSCFG, TOP_MEM, TOP_MEM2, IORR dan C001_0058h harus sama di setiap LP, atau hasilnya `AUDIT_REQUIRED`.
+  - Pasangan IORR dengan V = 1 memberi `AUDIT_REQUIRED`, karena routing itu tidak dimodelkan.
+  - Deskriptor yang melintasi batas zona dipecah di batas itu.
+- **R4 Kelas RAM.**
+  - Cakupannya tipe memory map LoaderCode/Data, BootServicesCode/Data, RuntimeServicesCode/Data, ConventionalMemory dan ACPIReclaimMemory di zona DRAM.
+  - Izinnya present R|W|X dengan `writable_executable_audited` = 1.
+  - Alasannya, guest menegakkan W^X di page table-nya sendiri, dan desain B tidak dapat membalik X saat Windows memuat kode.
+- **R5 Kelas FIRMWARE_DATA.** EfiReservedMemoryType dan EfiACPIMemoryNVS di zona DRAM. Izinnya present R|W, NX.
+- **R6 Kelas LEGACY.**
+  - Cakupannya setiap byte [0, 1 MiB) yang tidak tercakup R4, R5 atau R11: jendela VGA, area ROM opsi/BIOS, dan halaman yang tidak dideskripsikan.
+  - Izinnya present R|W, NX.
+  - Routing native, yaitu RdMem/WrMem fixed range dan decode VGA, diserahkan ke hardware.
+- **R7 Kelas LOW_MMIO.**
+  - Cakupannya seluruh [TOP_MEM, 4 GiB) yang tidak diambil R9, R10 atau R11.
+  - Izinnya present R|W, NX.
+  - Isinya jendela PCI 32-bit, register FCH/SoC, IOAPIC, HPET, SPI/flash dan region yang hanya dicapai AML.
+- **R8 Kelas HIGH_MMIO.**
+  - Di atas 4 GiB, cakupannya persis jendela memori _CRS root bridge dari catatan, ditambah MMIO platform yang disebut catatan. Izinnya present R|W, NX.
+  - Launch mewajibkan semua yang berikut berada di dalamnya, atau hasilnya `AUDIT_REQUIRED`:
+    - setiap aperture GCD MemoryMappedIo;
+    - setiap jendela `Configuration()`;
+    - setiap BAR, BAR ROM, BAR VF dan jendela bridge di atas 4 GiB;
+    - setiap deskriptor Reserved atau MMIO di atas TOP_MEM2;
+    - setiap alamat MMIO bernama ACPI di atas TOP_MEM2.
+  - FD_0000_0000h–FF_FFFF_FFFFh tidak dikecualikan di sisi CPU, karena PPR 56569 hanya mereservasi FFFD_0000_0000h ke atas. Range itu urusan tahap IOMMU.
+- **R9 Kelas CONFIG.**
+  - **Jendela ECAM.**
+    - Jendela ECAM adalah [MmioCfgBaseAddr, MmioCfgBaseAddr + BusRange × 1 MiB) dengan Enable = 1, digabung dengan [base + start_bus × 1 MiB, base + (end_bus + 1) × 1 MiB) setiap entri MCFG.
+    - Hasilnya `AUDIT_REQUIRED` bila ada range MCFG di luar jendela MSR, atau bila MCFG ada sementara jendela MSR mati.
+    - Layout MSR ini berasal dari PPR 56569 dan harus dikonfirmasi di PPR 56214.
+  - **Izin.**
+    - Jendela itu dipotong dari kelas yang memuatnya dan hanya READ.
+    - Tulisan menjadi NPF yang ditangani kebijakan tulis konfigurasi yang sama dengan CF8h–CFFh, diperluas ke 4 KiB per fungsi.
+    - Dekodernya hanya menerima bentuk PPR (`mov` mem, eax/ax/al) dan berhenti pada bentuk lain.
+  - **Pengecualian §8.8.**
+    - Jendela itu R|W hanya bila keputusan pemilik di §8.8 secara eksplisit memperluas passthrough ke jendela konfigurasi memory-mapped.
+    - Pengecualian port (B) tidak mencakupnya. Sebelum boot OS, firmware mematikan akses I/O ke extended config space, sedangkan ECAM mencapai 4 KiB penuh per fungsi, termasuk fungsi prosesor di bus 0.
+    - Jendela itu tidak pernah X.
+  - **Launch.** `check_launch` menolak daftar region yang izin CONFIG-nya tidak sesuai dengan keputusan itu dan dengan IOIO_PROT.
+- **R10 Kelas PORT_ALIAS.**
+  - Selama IOIO_PROT menyala, halaman ACPI MMIO FCH FED80000h–FED80FFFh hanya READ. Bila IOIO_PROT mati, halaman itu R|W.
+  - Bank yang dipetakan ganda ke port adalah PMIO (CD6h/CD7h), CMOS RAM (72h/73h), CMOS (70h/71h), ACPI, ASF dan SMBus. Halaman itu juga memuat SM_PCI, GPIO_100, SMI, PMIO2, BIOSRAM, WDT, HPET, IOMUX dan MISC.
+  - Emulator tulis NPF-nya meneruskan atau menolak setiap register di setiap bank menurut kebijakan port.
+  - Peta bank berasal dari coreboot untuk SoC AMD lain. Peta itu harus dikonfirmasi untuk Model 21h sebelum dipakai, dan laju exit-nya harus diukur.
+  - Deskriptor EfiMemoryMappedIOPortSpace memberi `AUDIT_REQUIRED`.
+- **R11 Tidak present.** Aturan ini diterapkan terakhir dan mengalahkan kelas mana pun:
+  - range ledger;
+  - seluruh range alamat interrupt FEE00000h–FEEFFFFFh, dan halaman APIC_BASE di mana pun ia menunjuk, karena x2APIC ditegakkan saat launch;
+  - halaman antarmuka TPM: TIS FED40000h–FED44FFFh, serta control area CRB dan buffer command/response dari TPM2;
+  - ruang register IOMMU (basis IVHD, 512 KiB);
+  - EfiUnusableMemory;
+  - setelah tahap identitas ada: entry point dan tabel SMBIOS, jendela flash memory-mapped, dan halaman pengendali SPI;
+  - setiap byte yang tidak tercakup R4–R10.
+- **R12 Penggabungan.**
+  - **Bentuk range.** Range dibentuk selaras halaman. Potongan dan pemeriksaan cakupan membulatkan alamat MMIO keluar ke 4 KiB.
+  - **Prioritas tumpang tindih**, dari yang tertinggi: potongan, CONFIG/PORT_ALIAS, RAM/FIRMWARE_DATA, LEGACY, lalu LOW_MMIO/HIGH_MMIO. Deskriptor bertipe RAM atau NVS di zona MMIO ditolak, tidak diselesaikan.
+  - **Keluaran.** Hasilnya entri `lapisid_npt_source_range` yang naik dan disjoint, paling banyak 1024. Entri itu lalu melewati `lapisid_npt_regions_build`, `lapisid_npt_space_required_tables` (paling banyak 65.536), build dan audit.
+  - **Launch.** `check_launch` sudah menjalankan ulang `lapisid_npt_regions_check` dan mewajibkan x2APIC. Pencocokan catatan dan pemeriksaan izin CONFIG/PORT_ALIAS ditambahkan kelak.
+- **R13 Penolakan.** Statusnya `AUDIT_REQUIRED`, kecuali disebut lain.
+  - **Register zona:** MtrrVarDramEn = 0; register zona atau ECAM yang tidak seragam; IORR dengan V = 1; MCFG di luar jendela MmioCfgBaseAddr yang menyala.
+  - **Memory map:**
+    - tipe yang tidak dikenal, tipe OEM atau tipe OS;
+    - PersistentMemory, UnacceptedMemory dan PalCode;
+    - deskriptor yang tumpang tindih (`INVALID_ARGUMENT`);
+    - deskriptor bertipe RAM atau NVS di luar zona DRAM;
+    - EfiMemoryMappedIO di zona DRAM di atas 1 MiB;
+    - halaman ledger di dalam deskriptor kelas R4. Windows akan memakai halaman itu sebagai memori bebas, lalu NPF di ledger menghentikan guest. Karena itu LapisID harus mengalokasikan halamannya dengan tipe yang menurut spesifikasi UEFI tidak dipakai OS;
+    - range yang dideskripsikan dan memotong [2^lebar efektif − 12 GiB, 2^lebar efektif). Region ini berasal dari PPR 56569, dan pergeserannya oleh SME bersumber dari pihak kedua;
+    - MMIO yang dideskripsikan firmware di luar setiap kelas present dan potongan.
+  - **Catatan platform:**
+    - tidak ada, tidak bertanda tangan, atau tanpa jendela _CRS;
+    - signature XSDT, identitas firmware, daftar sumber non-RAM atau inventaris PCI yang berbeda dari catatan;
+    - port Hot-Plug Capable atau host USB4/Thunderbolt yang tidak ada di catatan.
+  - **Perangkat:**
+    - IVRS yang mendeskripsikan IOMMU, sampai tahap IOMMU ada;
+    - TPM2 ada tanpa handler TPM, karena docs/02 §6 melarang passthrough TPM.
+  - **Ukuran:** lebih dari 1024 region atau 65.536 tabel (`UNSUPPORTED`).
+- **R14 NPF saat runtime.**
+  - **Potongan.** Fault di potongan diteruskan ke handler-nya: tulisan CONFIG/PORT_ALIAS ke kebijakan config/port, dan halaman TPM ke handler TPM bila kelak ada.
+  - **APIC, range interrupt dan ledger.** Tidak ada handler-nya, jadi fault di sana menghentikan guest.
+  - **Di tempat lain**, guest berhenti fail-closed dengan GPA, jenis akses dan RIP dicatat.
+  - Milestone pertama tidak punya emulasi yang mengembalikan semua-satu untuk pembacaan yang tidak diklaim.
+- **R15 Setelah launch tidak ada yang berubah.**
+  - Pemindahan BAR di dalam jendela R8 tidak memerlukan tindakan.
+  - Potongan di register yang dapat dipindah, misalnya basis IOMMU di capability PCI-nya, hanya dapat ditegakkan selama tulisan konfigurasi dimediasi. Kebijakan tulis konfigurasi harus menolak relokasinya.
+  - Di bawah pengecualian passthrough ECAM atau port, potongan seperti itu tidak boleh diandalkan.
+- **R16 (sebaiknya, tidak memblokir).**
+  - Range ledger dialokasikan sebagai kelipatan 2 MiB yang selaras 2 MiB, dan jumlah himpunan izin yang berbeda dibuat kecil. Tujuannya agar RAM guest tetap memakai leaf 2 MiB.
+  - Leaf nested 4 KiB memecah halaman besar guest di TLB (APM 3.46 §15.25.10).
+
+**Perkiraan tabel (belum diukur di lab).**
+- Tanpa Above-4G decoding, sekitar 50–130 tabel untuk RAM 16–64 GiB.
+- Bertambah satu page directory per GiB sampai TOP_MEM2.
+- Bila aperture 64-bit berakhir di 1 TiB, sekitar 1.100 tabel.
+- Semuanya muat di pool 65.536, kecuali jendela 64-bit yang mencakup puluhan TiB.
+
+### 16.3 Keputusan 2 — x2APIC wajib, dicapai lewat setelan firmware native
+
+**Pilihan.**
+- **x2APIC wajib saat launch.** Launch mewajibkan AE = 1 dan EXTD = 1 di setiap LP. Ini sudah diterapkan sebagai `check_launch` langkah 11.
+- **Lewat setelan firmware.** Mode itu dicapai hanya lewat setelan firmware native "Local APIC Mode" = x2APIC. Dengan begitu Windows native dan Windows di bawah LapisID berjalan dalam mode yang sama.
+- **EXTD tidak disentuh LapisID.** LapisID tidak pernah menyetel atau mengubah EXTD. **Jalan "loader menyetel EXTD" dari §14.1 ditarik.**
+- **Milestone pertama.** Milestone lab pertama tidak membangun emulator xAPIC maupun AVIC.
+
+**Alasan.**
+- **Biaya exit.**
+  - Di mode x2APIC, akses APIC adalah RDMSR/WRMSR yang membawa ECX, EDX:EAX dan nRIP, jadi tidak perlu decoder.
+  - Setelah diukur dan diaudit, EOI, SELF_IPI, TPR dan timer dapat dilewatkan per MSR dan per arah.
+  - Di mode xAPIC, EOI dan ICR berbagi satu halaman 4 KiB yang tidak pernah dipetakan. Akibatnya setiap EOI menjadi NPF dengan nRIP 0 yang memerlukan decode x86 penuh.
+- **BCD `x2apicpolicy` ditolak.** Mode baru berpindah di HAL, setelah LapisID diluncurkan, jadi fase boot tetap memerlukan emulator xAPIC.
+- **Loader yang menyetel EXTD ditolak.**
+  - Mode berubah di bawah kode SMM/runtime firmware yang diinisialisasi untuk xAPIC.
+  - Muncul perbedaan dari native.
+  - Perubahan itu harus dibatalkan bila launch gagal.
+- **AVIC ditolak.**
+  - Di lab, Fn8000_000A_EDX = 101BBCFFh: AVIC (bit 13) bernilai 1 tetapi x2AVIC (bit 18) bernilai 0. Jadi AVIC hanya untuk guest mode xAPIC.
+  - Halaman backing AVIC mengambil APIC fisik dari guest, sehingga model tipis tanpa intercept INTR rusak.
+
+**Prasyarat IOMMU (koreksi verifikator).**
+- AMD menyatakan "Enabling IOMMU is required when using x2APIC" (pub. 58011, panduan EPYC 9004). Berlakunya untuk AM4 belum diverifikasi.
+- Linux mematikan x2APIC yang dinyalakan firmware bila interrupt remapping tidak ada.
+- Karena itu konfigurasi yang divalidasi adalah **IOMMU menyala dengan tabel IVRS, ditambah Local APIC Mode = x2APIC**.
+- Akibatnya Windows memiliki interrupt remapping lewat IOMMU. Tahap IOMMU/DMA (docs/02 §4, docs/15 §5) harus memediasi IOMMU milik guest, yaitu MMIO IOMMU di-intercept dan pembaruan tabel di-shadow, alih-alih memilikinya secara eksklusif.
+
+**Gate launch.**
+- **Yang tetap berlaku:**
+  - mode x2APIC dari peta MTRR;
+  - halaman APIC tidak present;
+  - MSRPM semua FFh;
+  - AVIC Enable dan V_INTR_MASKING bernilai 0;
+  - pencocokan daftar LP firmware yang menerima entri MADT tipe 9.
+- **Yang ditambahkan pada potongan pengikatan berikutnya:**
+  - **(g)** Capture dengan EXTD = 1 tetapi tanpa tabel IVRS memberi `AUDIT_REQUIRED`, sampai validasi native atas konfigurasi persis itu tercatat.
+  - **(h)** APIC_BASE setiap LP, tipe entri MADT, serta keberadaan IVRS dan tipe IVHD-nya dicatat sebagai bukti launch.
+- **Relaksasi §10.7** untuk entri ganda tipe 0/tipe 9 baru diterapkan setelah pemilik meninjau capture x2APIC pertama.
+
+**Aturan runtime.**
+- **Halaman APIC.** NPF di halaman APIC menghentikan aktivasi.
+- **APIC_BASE.** Tulisan APIC_BASE harus mempertahankan AE, EXTD dan base. Tulisan lain menghentikan aktivasi. Tidak ada fallback xAPIC saat runtime.
+- **MSR x2APIC 800h–8FFh.**
+  - Semuanya tetap di-intercept dan fail-closed (`msr_policy` `UNSUPPORTED`) sampai ada entri teraudit per register yang diturunkan dari APM Table 16-6.
+  - Setiap entri menyatakan arah yang diizinkan, bit reserved dan kasus #GP(0), efek pada APIC fisik, serta interaksi dengan jalur NMI dan INIT LapisID.
+  - Entri-entri itu harus mencakup SVR, LINT0/LINT1, LVT Error dan 840h–853h.
+  - Hanya akses yang tervalidasi yang dijalankan di x2APIC fisik LP itu sendiri. Nilai tidak pernah dikarang.
+- **ICR 830h.**
+  - Tetap di-intercept untuk baca dan tulis secara permanen.
+  - INIT, STARTUP, NMI dan SMI hanya boleh menuju LP yang di-capture, dengan tujuan fisik eksplisit (`vmcb.h`).
+  - Bentuk shorthand, logical-cluster atau broadcast untuk keempat tipe itu menghentikan aktivasi sampai diaudit.
+- **Passthrough** adalah optimasi jalur exit, dan hanya dilakukan setelah pengukuran dan audit per register. Kandidatnya EOI 80Bh (tulis), SELF_IPI 83Fh (tulis), TPR 808h, timer dan register baca-saja.
+
+**Fallback, hanya bila ada bukti.** Fallback dipakai bila pemilik menolak salah satu setelan, atau bila Windows native gagal atau kembali ke xAPIC di mode x2APIC. Langkahnya:
+- Setelan yang tercatat dikembalikan.
+- Dibangun decoder xAPIC NPF terbatas yang fail-closed. Decoder itu hanya menerima MOV 32-bit ke offset yang selaras 16 byte, dengan operand memori sama dengan EXITINFO2. Decoder berhenti bila byte decode tidak ada.
+- Biaya exit-nya diukur sebelum langkah 11 dilonggarkan.
+
+AVIC tetap ditolak.
+
+### 16.4 Keputusan 3 — tulisan guest ke MTRR: bayangan yang diperiksa (3c)
+
+**Pilihan.**
+- **Tidak ada tulisan hardware.** LapisID tidak pernah menulis MSR kelas ini ke hardware. Tulisan MTRR guest hanya memperbarui bayangan.
+- **#GP(0) dan penghentian.** #GP(0) hanya diinjeksi di tempat APM 3.46 menyatakannya. Tulisan yang hasil native-nya tidak ditetapkan menghentikan guest.
+- **Pemeriksaan di akhir pembaruan.** Saat guest selesai memperbarui (CR0.CD guest = 0), bayangan didekode dan dibandingkan dengan peta launch. Guest lanjut hanya bila tipe sebenarnya sama dengan yang diminta, atau UC.
+- **Register routing.** SYSCFG, TOP_MEM/TOP_MEM2, IORR dan C001_0058h hanya menerima tulisan tanpa efek.
+
+**Pilihan yang ditolak.**
+- **Hanya menerima tulisan yang sama dengan capture** (rekomendasi lama §13.7). Pilihan ini menolak tulisan yang diterima hardware. Contohnya langkah MTRRdefType E = 0 dari urutan pembaruan standar, yang dijalankan Linux di setiap AP, dan salinan nilai mentah BSP ke AP yang diizinkan build peta. Itu melanggar semantik fault docs/15 §3 dan §8.6.
+- **Bayangan polos.** Bayangan menyimpang diam-diam ke segala arah, termasuk UC yang diminta di atas memori yang sebenarnya WB.
+- **Bayangan dengan catatan tanpa henti (3a).** Guest tetap lanjut walau tipe sebenarnya lebih lemah dari yang diminta.
+- **Henti pada perbedaan apa pun (3b).** Guest juga dihentikan saat tipe sebenarnya UC, padahal ia mendapat jaminan yang diminta.
+- **Menerapkan perubahan saat runtime.** Bertentangan dengan desain B.
+
+**Dasar.**
+- Di bawah nested paging, MTRR tidak direplikasi dan tidak ada MTRR guest. gCR0.CD saja sudah mematikan cache (APM 3.46 §15.25.2 dan §15.25.9).
+- Dengan PAT host indeks 0 = WB, MTRR UC memberi guest UC atau WC dari PAT-nya sendiri, tidak pernah tipe yang lebih lemah (§13.3).
+- WRMSR yang memperbarui MTRR membatalkan seluruh TLB, termasuk halaman global (APM 3.46 §5.5.3). WRMSR yang di-intercept tidak melakukannya.
+
+**Aturan.**
+
+- **Lingkup dan penyelesaian.**
+  - **Pemicu.** Handler hanya berjalan pada VMEXIT_MSR (EXITCODE 7Ch) dengan EXITINFO1 0 (RDMSR) atau 1 (WRMSR). Indeks MSR diambil dari ECX guest.
+  - **Kelas MSR:**
+    - MTRRcap 0FEh;
+    - MTRRphysBase/Mask n, 200h–20Fh;
+    - fixed range 250h, 258h, 259h dan 268h–26Fh;
+    - MTRRdefType 2FFh;
+    - SYSCFG C001_0010h;
+    - IORR C001_0016h–0019h;
+    - TOP_MEM C001_001Ah dan TOP_MEM2 C001_001Dh;
+    - MmioCfgBaseAddr C001_0058h.
+  - **Penyelesaian** mengikuti §8.6: RIP = nRIP, RF dan interrupt shadow dibersihkan, dan #DB single-step dinaikkan bila TF = 1 dan BTF = 0.
+  - **#GP(0)** memakai EVENTINJ 0000_0000_8000_0B0Dh. RIP tetap di instruksi, RAX/RDX tidak berubah, dan tidak ada flush TLB.
+  - **"Berhenti"** berarti mencatat, lalu mengambil jalur fatal runtime. Tidak ada VMRUN lagi di LP mana pun, tidak ada tulisan hardware, dan tidak ada fault yang diinjeksi.
+- **S1 Domain berbagi.**
+  - Setiap bayangan milik domain D tempat instance hardware register itu berada pada model lab, menurut PPR 56214. PPR itu belum diperiksa.
+  - OSRR 56255 (Family 17h) mencatat instance per core, yang dibagi kedua thread SMT, untuk MTRR, SYS_CFG (kecuali bit 19, yang per thread), IORR, TOP_MEM dan TOM2.
+  - Sampai 56214 diperiksa, D = satu LP. Read-back lintas thread dicatat sebagai perbedaan fidelity yang diketahui.
+  - Bila cakupan per core terkonfirmasi, D = core. Satu bayangan MTRR per core diperbarui dengan lock per core, sedangkan penyamaran RdMem/WrMem tetap per LP.
+- **S2 State.** Semua state tinggal di halaman LapisID yang dilindungi ledger dan tidak dipetakan NPT.
+  - **Per D:** bayangan def, fix[11], base[8] dan mask[8], diinisialisasi dari capture yang diterima `lapisid_mtrr_map_build`, serta `pending_D` dan `diverged_D`.
+  - **Per LP i:** cap_i, syscfg_i, top_mem_i, top_mem2_i, iorr_i[4], mmio_cfg_i, `open_i`, penghitung tulisan, dan ring catatan berukuran tetap.
+- **S3 Tanpa tulisan hardware.**
+  - Handler tidak pernah menjalankan WRMSR pada MSR kelas ini. Hardware mempertahankan nilai launch, jadi peta launch, daftar region NPT dan aturan lebar ledger tetap benar.
+  - Pemeriksaan integritas: pada setiap exit kelas ini, handler menjalankan RDMSR host untuk register yang diakses dan membandingkannya dengan capture. Register itu sudah dibaca saat capture, jadi pembacaan ini tidak dapat fault.
+  - Ketidakcocokan berarti SMM atau firmware mengubahnya di belakang LapisID, dan guest dihentikan.
+- **R1–R4 Baca.**
+  - RDMSR 0FEh mengembalikan cap_i.
+  - RDMSR 200h–20Fh dengan n < VCNT mengembalikan bayangan D.
+  - RDMSR fixed range mengembalikan bayangan D. Bit 4:3 setiap byte dibersihkan selama bit 19 syscfg_i = 0 (APM 3.46 §3.2.1).
+  - RDMSR 2FFh mengembalikan bayangan D.
+  - Pasangan di atau di atas VCNT, atau fixed range selama FIX = 0, menghentikan guest, karena APM tidak menyatakan hasilnya.
+- **R5 Intercept baca.**
+  - Baca MTRR tetap di-intercept selama sesi.
+  - Baris lantai §8.4 untuk 200h–20Fh, 250h, 258h, 259h, 268h–26Fh dan 2FFh berubah dari W menjadi R+W.
+  - Bit bacanya dipaku di `test_svm_msrpm_floor`.
+- **W1–W2 MTRR yang tidak ada atau baca-saja.**
+  - WRMSR 0FEh menginjeksi #GP(0), karena MTRRcap baca-saja (APM 3.46 §7.7.3).
+  - Tulisan ke pasangan di atau di atas VCNT, atau ke fixed range selama FIX = 0, menghentikan guest.
+- **W3–W4 Fault yang dinyatakan APM.**
+  - **Bit MBZ.** Tulisan yang menyetel bit MBZ menginjeksi #GP(0). Bit MBZ-nya:
+    - 2FFh: bit 63:12 atau 9:8;
+    - PhysBase: bit 63:52 atau 11:8;
+    - PhysMask: bit 63:52 atau 10:0.
+
+    Sumbernya APM 3.46 Figure 7-9 sampai 7-11 dan Table 8-6.
+  - **Encoding tipe.** Encoding tipe yang tidak valid menginjeksi #GP(0), apa pun nilai E dan V. Yang tidak valid:
+    - 2FFh[7:0] atau PhysBase[7:0] di luar {00h, 01h, 04h, 05h, 06h};
+    - byte fixed range yang bit 2:0-nya 2, 3 atau 7.
+- **W5 Hasil native tidak ditetapkan.** Untuk kasus berikut guest dihentikan dan bayangan tidak berubah. W3 dan W4 diperiksa lebih dulu.
+  - tipe 01h di mana pun selama WCcap = 0;
+  - bit apa pun di PhysBase[51:W] atau PhysMask[51:W], termasuk pola semua-satu. APM diam soal ini, sedangkan OSRR 56255 menandai bit 63:48 sebagai Error-on-write-1;
+  - byte fixed range dengan bit 7:5 diset;
+  - byte fixed range dengan bit 4:3 diset selama bit 18 syscfg_i = 0.
+- **W6 RdMem/WrMem selama bit 18 syscfg_i = 1.**
+  - Bila bit 19 = 0, bit yang ditulis dibuang dan bayangan mempertahankan nilainya sendiri (APM 3.46 §3.2.1 dan §7.9.1). OSRR 56255 justru menyebut error-on-write-1, sehingga kasus ini masuk daftar probe.
+  - Bila bit 19 = 1, bit itu disimpan.
+- **W7 Simpan.** Selain kasus di atas, nilai disimpan di bayangan D. Bila D adalah core, penyimpanan dilakukan di bawah lock D. Setelah itu:
+  - penghitung dinaikkan;
+  - {MSR, nilai, CR0.CD guest, RIP guest} ditambahkan ke ring selama masih ada tempat;
+  - `pending_D` = 1 bila bayangan berubah;
+  - `open_i` = 1 bila CR0.CD guest = 1.
+- **W8 Efek samping TLB.**
+  - Setiap WRMSR kelas ini yang selesai menyetel TLB_CONTROL ke flush capability untuk VMRUN berikutnya: 03h dengan FlushByAsid, selain itu 01h. Yang selesai mencakup W6, W7 dan penyelesaian tanpa efek K1–K4.
+  - Runtime baru menulis 00h setelah VMRUN itu memakai flush-nya (`vmcb.h`).
+  - #GP(0) dan penghentian tidak meminta flush.
+- **X1 Titik pemeriksaan.** Pemeriksaan berjalan setelah tulisan W7, dan pada setiap #VMEXIT LP i sebelum dispatch:
+  - bila CR0.CD guest (VMCB 558h bit 30) = 0, `open_i` dibersihkan;
+  - lalu, bila `pending_D` = 1, CR0.CD guest = 0 dan tidak ada LP lain di D yang `open`, aturan C dijalankan.
+
+  Di luar itu biayanya hanya satu pengujian flag. Selama CR0.CD = 1, akses guest tidak di-cache (APM 3.46 §7.6.2 dan §15.25.9), jadi jendela pembaruan standar tidak pernah dinilai di tengah jalan.
+- **C1–C2 Dekode.**
+  - Bayangan D didekode persis seperti `lapisid_mtrr_map_build` mendekode capture: aturan field yang sama, prioritas §7.7.4, serta SYSCFG dan TOP_MEM2 dari capture untuk Tom2ForceMemTypeWB. E = 0 berarti UC di mana pun.
+  - Kombinasi yang ditolak dekoder diberi kelas UNDEFINED. Contohnya mask yang tidak kontigu dari atas, base yang tidak selaras ukurannya, base di atau di atas 2^W, dan overlap yang tidak terdefinisi.
+  - Bila bit 19 syscfg_i = 1 dan bit 4:3 byte fixed range mana pun berbeda dari capture, kelasnya ROUTING.
+- **C3 Bandingkan.** Tipe hasil dekode dibandingkan dengan peta launch **hanya di dalam daftar region NPT yang dipublikasikan**, yang tidak berubah setelah launch.
+  - Di luar daftar region, perbedaan hanya dicatat, karena tidak ada akses guest yang mencapai alamat itu dan akses host memakai MTRR hardware yang tidak berubah.
+  - Di dalam daftar region:
+    - tipe identik: EQUAL;
+    - setiap alamat yang berbeda bertipe launch UC: STRICTER_ACTUAL;
+    - selain itu: WEAKER_ACTUAL.
+- **C4 Tindakan.**
+  - **EQUAL:** `pending_D` = 0 dan `diverged_D` = 0, lalu guest lanjut.
+  - **STRICTER_ACTUAL:** `pending_D` = 0 dan `diverged_D` = 1, perbedaan dicatat, lalu guest lanjut. Ini perbedaan fidelity terbuka yang harus diukur.
+  - **WEAKER_ACTUAL, UNDEFINED dan ROUTING:** guest berhenti.
+
+  Ketiga kelas terakhir tidak pernah menginjeksi fault dan tidak pernah lanjut diam-diam.
+- **I1 INIT dan akhir sesi.**
+  - INIT yang diemulasikan tidak mengubah bayangan maupun flag. INIT memang tidak mengubah MTRR, CR0.CD maupun NW (APM 3.46 Table 14-1).
+  - RESET, S3, S4 dan S5 mengakhiri sesi. Jalur resume mana pun kelak harus mengambil capture baru dan membangun ulang peta sebelum guest berjalan.
+- **K1 SYSCFG C001_0010h.**
+  - RDMSR mengembalikan syscfg_i.
+  - WRMSR yang sama dengan syscfg_i di ke-64 bit adalah penyelesaian tanpa efek, dengan flush W8. Nilai lain menghentikan guest.
+  - Tidak ada #GP yang diinjeksi, karena Figure 3-11 tidak memuat bit khusus implementasi dan PPR 56214 belum diperiksa.
+- **K2–K4 Register routing.** Setiap tulisan hanya selesai sebagai tulisan tanpa efek. Nilai lain menghentikan guest, dan RDMSR mengembalikan capture.
+  - **K2, TOP_MEM dan TOP_MEM2:** tanpa efek bila bit 51:23 sama dengan capture. Bit lainnya IGN (Figure 7-18).
+  - **K3, IORR:** IORRBase tanpa efek bila bit 51:12 dan 4:3 sama dengan capture. IORRMask tanpa efek bila bit 51:12 dan 11 sama dengan capture. Bit lainnya IGN (Figure 7-15 dan 7-16).
+  - **K4, C001_0058h:** tanpa efek bila sama dengan capture.
+- **T1–T2 Test dan pengukuran.**
+  - **Test host-side** ditulis sebelum integrasi, dengan kasus berikut:
+    - urutan Linux dengan nilai tidak berubah memberi EQUAL;
+    - nilai mentah BSP yang disalin ke AP dengan tipe sama memberi EQUAL;
+    - WC atau WB di atas UC launch memberi STRICTER_ACTUAL;
+    - UC di atas WB launch memberi WEAKER_ACTUAL, begitu pula E = 0 yang dibiarkan setelah CD = 0;
+    - perbedaan WEAKER yang hanya ada di luar daftar region memberi EQUAL dan sebuah catatan;
+    - mask tidak kontigu memberi UNDEFINED;
+    - PhysMask bit 51:W semua diset menghentikan guest;
+    - setiap aturan #GP dan penghentian tidak mengubah state;
+    - setiap tulisan yang selesai meminta flush, sedangkan #GP tidak;
+    - bila D adalah core, jendela `open` saudaranya menunda pemeriksaan.
+  - **Stack.** Setiap frame stack tetap di bawah 4 KiB pada target UEFI MSVC.
+  - **Pengukuran.** Jalur baca, tulis, pemeriksaan dan pengujian flag per exit diukur dalam siklus di LP lab pada frekuensi kerja.
+- **Ketergantungan.**
+  - `check_control` harus menerima encoding EVENTINJ #GP(0).
+  - Harus ada jalur fatal runtime yang menghentikan semua LP.
+  - PAT (277h) diemulasikan lewat G_PAT dengan aturan #GP APM 3.46 §7.8.1, karena VMRUN menolak G_PAT yang tidak valid (§15.25.4).
+
+### 16.5 Akibat gabungan
+
+- **IOMMU ada di jalur kritis.** Tiga aturan bertemu di sini:
+  - Keputusan 2 mewajibkan IOMMU menyala (panduan AMD, belum diverifikasi untuk AM4).
+  - Keputusan 1 menolak launch selama IVRS mendeskripsikan IOMMU dan tahap IOMMU belum ada.
+  - Aturan (g) menolak x2APIC tanpa IVRS sampai divalidasi.
+
+  Jadi setiap konfigurasi x2APIC ditolak sampai salah satu dari dua hal ini terpenuhi:
+  - tahap IOMMU sudah ada, yang memediasi IOMMU milik guest dan memotong ruang registernya (R11);
+  - validasi native dengan persetujuan pemilik membuktikan bahwa Windows tetap di x2APIC tanpa interrupt remapping. Hanya dengan validasi itu konfigurasi tanpa IVRS boleh diluncurkan.
+
+  Penolakan ini fail-closed, bukan kegagalan diam-diam. Kecuali validasi itu berhasil, tahap IOMMU berada di jalur kritis menuju VMRUN pertama di lab.
+- **TPM.** Launch ditolak selama TPM2 ada tanpa handler TPM.
+- **ECAM dan halaman alias port** bergantung pada keputusan §8.8 (IOIO_PROT), yang tetap milik pemilik.
+- **Capture bersama.** TOP_MEM, IORR dan C001_0058h diperlukan oleh D1 R2/R3 maupun oleh D3 S2.
+- **Lantai MSRPM.** Baca MTRR masuk lantai (D3 R5).
+
+### 16.6 Tindakan pemilik kelak
+
+Tidak ada yang dijalankan sekarang. Setiap butir memerlukan persetujuan khusus saat dijalankan, dan setiap kegagalan dikembalikan ke nilai yang tercatat.
+
+1. **Inventaris baca-saja.**
+   - Catat nilai Local APIC Mode dan opsi IOMMU di setup firmware.
+   - Catat baris `x2apicpolicy` dan `uselegacyapicmode` dari `bcdedit /enum {current}` yang dijalankan dengan elevasi. Filter keluarannya agar tidak ada GUID yang tercetak.
+   - Catat keadaan BitLocker.
+2. **Run UEFI khusus koleksi**, tanpa SVM dan tanpa perubahan firmware atau disk, diulang di beberapa boot. Yang dicatat:
+   - memory map dan peta GCD;
+   - tabel ACPI;
+   - inventaris PCI dengan jendela bridge dan bit hot-plug;
+   - SYSCFG, TOP_MEM, TOP_MEM2, IORR dan C001_0058h per LP.
+
+   Hasilnya disimpan ke output lab privat.
+3. **Ekspor sisi Windows:** jendela _CRS root bridge, resource PNP0C02 dan mode APIC Windows.
+4. **Penandatanganan catatan platform secara lokal**, seperti bundle v2.
+5. **IOMMU lalu x2APIC.**
+   1. Tangguhkan BitLocker bila menyala.
+   2. Nyalakan IOMMU saja, boot native, pastikan IVRS muncul, lalu jalankan pemeriksaan docs/06.
+   3. Setel Local APIC Mode = x2APIC dan boot native. Pastikan MADT memuat entri tipe 9 dan 0Ah. Jalankan pemeriksaan docs/06, reboot, sleep/resume, dan boot USB recovery docs/07 atau WinRE.
+   4. Ambil ulang capture baseline lab dan baseline latensi native.
+6. **Bukti positif bahwa Windows mempertahankan EXTD = 1** di ke-16 LP setelah inisialisasi HAL. Buktinya dapat berasal dari log aktivasi LapisID pertama atau dari pembacaan ring 0 yang disetujui pemilik. Device Manager dan event log tidak dapat mendeteksi Windows yang diam-diam kembali ke xAPIC.
+7. **TPM.** Tunggu handler TPM, atau matikan fTPM untuk milestone lab. Sebelum mengubahnya, periksa dampaknya pada BitLocker dan Windows Hello di Windows produksi.
+8. **§8.8 (IOIO_PROT).** Keputusan ini juga harus menyatakan apakah ia mencakup ECAM dan halaman alias port FCH.
+9. **Boot lab pertama (docs/07).**
+   - Catatannya menunjukkan apakah Windows menulis MTRR, kapan, dan dengan nilai apa.
+   - Probe UEFI opsional dapat menulis lalu memulihkan MTRR. Probe itu menjawab tiga hal: apakah MTRR dibagi antar thread SMT, apakah RdMem/WrMem fault saat MtrrFixDramModEn = 0, dan apakah bit 51:48 fault.
+10. **Setelah update BIOS atau perubahan setelan**, koleksi diulang dan catatan ditandatangani ulang. Launch ditolak sampai keduanya dilakukan.
+
+### 16.7 Urutan implementasi host-side
+
+Langkah 1 sampai 3 tidak menunggu pemilik.
+
+1. **Capture register zona.** Tambahkan TOP_MEM dan IORR, lalu periksa MtrrVarDramEn, keseragaman dan IORR V = 0, dan tetapkan batas zona DRAM/MMIO (R2 per LP, R3). C001_0058h menunggu PPR 56214.
+2. **Lantai MSRPM untuk baca MTRR** (D3 R5).
+3. **Pengklasifikasi memory map.** Memory map dipetakan menjadi range sumber untuk RAM, FIRMWARE_DATA, LEGACY dan LOW_MMIO, ditambah potongan yang tidak bergantung pada catatan platform. Penolakan memory map R13 termasuk di sini.
+4. **Format catatan platform dan pencocokannya.** Data nyatanya butuh tindakan pemilik 2–4, tetapi formatnya dapat diuji dengan data sintetis.
+5. **CONFIG dan PORT_ALIAS**, setelah §8.8 diputuskan dan PPR 56214 diperiksa.
+6. **Handler bayangan MTRR (D3).** Butuh EVENTINJ #GP(0) di `check_control` dan jalur fatal runtime.
+7. **Tahap IOMMU**, yang berada di jalur kritis (§16.5).
+
+### 16.8 Yang belum diverifikasi
+
+- **PPR 56214 (Model 21h):**
+  - cakupan instance MSR, per core atau per thread;
+  - layout C001_0058h;
+  - bit error-on-write;
+  - region reservasi teratas;
+  - peta bank FCH.
+- **Perilaku Windows:**
+  - apakah Windows menulis MTRR;
+  - apakah Windows tetap di x2APIC tanpa interrupt remapping;
+  - cara Windows mengevaluasi _CRS di firmware lab.
+- **Perilaku firmware lab:**
+  - isi GCD dan aperture-nya;
+  - keadaan IOMMU/IVRS;
+  - MADT dalam mode x2APIC;
+  - jendela TIS TPM 5 × 4 KiB.
+- **Lain-lain:**
+  - angka TLB Zen 3 untuk leaf 2 MiB;
+  - apakah firmware mengunci register peta alamat Data Fabric di extended config space.

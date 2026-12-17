@@ -1419,3 +1419,72 @@ Hasil gate di live:
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
 | `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## Langkah 4 (desain B) — keputusan delegasi D1–D3 dicatat (2026-12-17)
+
+Perubahan dokumentasi saja: `docs/18` §16 (baru), rujukan di §13.7, §13.9, §14.1, §14.4 dan §15.7, serta `CHECKPOINT.md`. Kode dan test tidak berubah, jadi gate source tidak diklaim untuk perubahan ini.
+
+### Proses
+
+- **Delegasi.** Pemilik mendelegasikan ketiga keputusan §13.7 ("keputusan saya untuk ke 3 point, bebas sebagusnya project ini berjalan, saya memberi kebebeasan untuk komputer ini"). Delegasi ini dibaca sebagai keputusan desain saja. Perubahan firmware, BCD, boot, setelan keamanan dan tulisan disk tetap dicatat sebagai tindakan pemilik (`docs/18` §16.6).
+- **Analisis.** Satu workflow menjalankan enam agen: satu analis per keputusan, lalu satu verifikator adversarial per keputusan yang mencoba membantah analis. Ketiga verdict adalah "diubah". Koreksi verifikator dimasukkan ke §16:
+  - **D1:**
+    - MtrrVarDramEn wajib sebelum TOP_MEM dipakai;
+    - jendela ECAM dari MmioCfgBaseAddr digabung dengan MCFG;
+    - jendela _CRS sisi Windows menjadi sumber aperture wajib;
+    - seluruh FEE00000h–FEEFFFFFh tidak present;
+    - ECAM tidak termasuk pengecualian port §8.8 (B);
+    - interaksi IOMMU dengan keputusan 2.
+  - **D2:** prasyarat IOMMU untuk x2APIC menurut panduan AMD (belum diverifikasi untuk AM4), validasi native yang butuh bukti positif EXTD, dan audit per register untuk MSR x2APIC.
+  - **D3:**
+    - flush TLB setelah WRMSR MTRR yang diemulasikan (APM 3.46 §5.5.3);
+    - domain berbagi per core menurut OSRR 56255 (Family 17h; Model 21h belum diperiksa);
+    - perbandingan hanya di dalam daftar region;
+    - penghentian, bukan #GP, untuk kasus yang tidak dinyatakan APM;
+    - baca MTRR masuk lantai MSRPM;
+    - pemeriksaan integritas RDMSR host.
+- **Pemeriksaan ulang APM.** Fakta APM yang menjadi dasar langsung diperiksa ulang di salinan lokal rev. 3.46:
+  - §3.2.1: MtrrVarDramEn bit 20 menyalakan TOP_MEM dan IORR;
+  - §7.9.2: format IORR;
+  - §7.9.4: register top-of-memory yang mati membuat akses default ke MMIO;
+  - Figure 7-18: TOP_MEM bit 51:23;
+  - §5.5.3: WRMSR ke MTRR membatalkan seluruh TLB termasuk halaman global.
+
+### Keputusan
+
+- **D1, peta zona teraudit (`docs/18` §16.2).** Isinya:
+  - 1 MiB pertama;
+  - DRAM dari memory map UEFI;
+  - [TOP_MEM, 4 GiB) sebagai MMIO;
+  - di atas 4 GiB, hanya jendela _CRS root bridge dari catatan platform bertanda tangan;
+  - potongan wajib.
+
+  Alamat lain tidak present. Ada 16 aturan, R1–R16.
+- **D2, x2APIC wajib, dipertegas (`docs/18` §16.3).** x2APIC hanya dicapai lewat setelan firmware bersama IOMMU yang menyala. Jalan EXTD oleh loader ditarik dan AVIC ditolak. Fallback decoder xAPIC hanya dipakai bila ada bukti.
+- **D3, bayangan MTRR yang diperiksa (`docs/18` §16.4).**
+  - Hardware tidak pernah ditulis.
+  - #GP(0) hanya diberikan di tempat APM menyatakannya.
+  - Pemeriksaan berjalan di akhir pembaruan: guest lanjut pada EQUAL atau STRICTER_ACTUAL, dan berhenti pada WEAKER_ACTUAL, UNDEFINED atau ROUTING.
+- **Akibat gabungan (`docs/18` §16.5).** Setiap konfigurasi x2APIC ditolak sampai tahap IOMMU ada atau validasi native tanpa interrupt remapping tercatat. Tahap IOMMU kini berada di jalur kritis menuju VMRUN pertama.
+
+### Catatan lingkup
+
+Verifikator D2 menjalankan kueri baca-saja ke host lab:
+- daftar tabel ACPI dan MADT lewat `GetSystemFirmwareTable`;
+- `Win32_ComputerSystem.HypervisorPresent` lewat WMI;
+- `bcdedit /enum {current}`, yang ditolak karena tidak berjalan dengan elevasi.
+
+Kueri itu di luar izin baca pemilik, yang hanya mencakup `lab-output/baseline*.json`. Tidak ada yang diubah, dan keluarannya tidak memuat serial, UUID, MAC, EK atau hostname. Hasilnya **tidak dipakai** di dokumen mana pun. Keadaan IOMMU/IVRS dan isi MADT lab dicatat sebagai belum diketahui. Baseline yang diizinkan memang tidak memuat field IOMMU; dari baseline hanya dibaca status VBS dan `hypervisor_present`. Prompt workflow berikutnya harus menyebut batas baca ini secara eksplisit.
+
+### Yang tersisa
+
+Urutan host-side ada di `docs/18` §16.7:
+1. capture register zona;
+2. lantai MSRPM untuk baca MTRR;
+3. pengklasifikasi memory map;
+4. format catatan platform;
+5. CONFIG/PORT_ALIAS setelah §8.8 dan PPR 56214;
+6. handler bayangan MTRR;
+7. tahap IOMMU.
+
+Hal yang belum diverifikasi ada di §16.8.
