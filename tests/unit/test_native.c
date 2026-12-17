@@ -2505,6 +2505,19 @@ static int test_svm_capability_gate_profile_topology(void)
     svm_profile.topology.logical_processor_count = 16;
     REQUIRE(svm_gate_fails(15, audit, LAPISID_SVM_GATE_LP_SET_INVALID,
                            none) == 0);
+    /* One LP per package (HTT clear, NC 0, ApicIdSize 0, ECX 0): every LP
+     * is a package of its own, so the LP-set checks pass any subset of the
+     * LPs, and the profile's LP count is the gate's only check against an
+     * omitted LP. Three of the four LPs fail, and so do the four against a
+     * profile of three or five. */
+    svm_test_packages(4, 1, 0);
+    REQUIRE(svm_profile.topology.address_leaf_ecx == 0);
+    REQUIRE(svm_gate_passes(4, &capability) == 0);
+    REQUIRE(svm_gate_fails(3, audit, mismatch, none) == 0);
+    svm_profile.topology.logical_processor_count = 3;
+    REQUIRE(svm_gate_fails(4, audit, mismatch, none) == 0);
+    svm_profile.topology.logical_processor_count = 5;
+    REQUIRE(svm_gate_fails(4, audit, mismatch, none) == 0);
     /* LAPISID_LP_MAX_COUNT LPs in 128-thread packages. */
     svm_test_captures(LAPISID_LP_MAX_COUNT);
     REQUIRE(svm_gate_passes(LAPISID_LP_MAX_COUNT, &capability) == 0);
@@ -3114,14 +3127,18 @@ static int test_svm_firmware_lp_match(void)
     fw_test_lists(16);
     REQUIRE(fw_match_ok(16) == 0);
     /* One LP per package with ProcessorNumber 1 disabled: the captures, of
-     * ProcessorNumbers 0, 2 and 3, pass the gate with a profile made on
-     * that platform, which runs three LPs, and the disabled entry is
-     * refused before any entry is compared with a capture. */
+     * ProcessorNumbers 0, 2 and 3, fail against the platform's profile of
+     * four LPs by the LP count, the gate's only check against an omitted LP
+     * when every LP is a package of its own. They pass the gate with a
+     * profile made on that platform, which runs three LPs, and the disabled
+     * entry is refused before any entry is compared with a capture. */
     svm_test_packages(4, 1, 0);
     fw_test_lists(4);
     fw_processors[1].status_flag = 0;
     svm_test_move_lp(1, 2);
     svm_test_move_lp(2, 3);
+    REQUIRE(svm_gate_fails(3, audit, LAPISID_SVM_GATE_TOPOLOGY_MISMATCH,
+                           none) == 0);
     svm_profile.topology.logical_processor_count = 3;
     REQUIRE(svm_gate_passes(3, &capability) == 0);
     REQUIRE(fw_match_expect(3, 4, unsupported,

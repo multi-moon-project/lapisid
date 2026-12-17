@@ -73,6 +73,30 @@ class SharedJsonReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid JSON .*line 1"):
             self.read(b'{"a": }')
 
+    def test_overlong_number_refused_in_the_callers_error_class(self):
+        # int() converts at most sys.get_int_max_str_digits() digits; the
+        # default 4300 is set here so that an environment value of 0 (no
+        # limit) cannot hide the case.
+        class Refused(ValueError):
+            pass
+
+        limit = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(4300)
+        try:
+            with self.assertRaisesRegex(ValueError, "JSON number too long; refusing input"):
+                self.read(b'{"a": ' + b"9" * 5000 + b"}")
+            self.assertEqual(self.read(b"[-1" + b"0" * 4299 + b"]"), [-(10 ** 4299)])
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "input.json"
+                for data, reason in ((b"[1, -" + b"1" * 4301 + b"]", "JSON number too long"),
+                                     (b'{"a": {"b": 1, "b": 2}}', "duplicate JSON object key"),
+                                     (b'{"a": }', "invalid JSON")):
+                    path.write_bytes(data)
+                    with self.assertRaisesRegex(Refused, reason):
+                        read_utf8_json(path, Refused)
+        finally:
+            sys.set_int_max_str_digits(limit)
+
     def test_writer_uses_lf_and_creates_directories(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "a" / "b" / "out.json"

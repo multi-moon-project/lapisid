@@ -5,10 +5,14 @@
 #include "../../firmware/acpi/madt.h"
 
 /* GATE4-01 (a): the LP captures the SVM gate accepted, matched against the
- * firmware's own lists of the platform's LPs. The gate sees only what each
- * captured LP reports, so it cannot tell that a whole package was left out,
- * or that ApicIdSize is larger than the hardware's and merges packages that
- * each miss LPs (svm_capability.h). The firmware lists can: the UEFI MP
+ * firmware's own lists of the platform's LPs. The gate's LP-set rules see
+ * only what each captured LP reports, so on their own they cannot tell that
+ * a whole package was left out, or that ApicIdSize is larger than the
+ * hardware's and merges packages that each miss LPs. Profile v2 (step 4 in
+ * svm_capability.h) refuses both whenever the profile carries the
+ * reference platform's topology; it cannot when the profile itself was
+ * made from such a capture (docs/18 §10.1, §12.4). The firmware lists catch
+ * them in both cases, as long as they name the missing LPs: the UEFI MP
  * services list the LPs the firmware found, and the MADT lists the
  * processors the OS will be told about.
  *

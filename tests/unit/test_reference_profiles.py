@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from lapisid_reference_profiles import (
     ReferenceProfileError, build_signed_bundle, load_reference_key,
-    make_lab_payload, verify_reference_bundle, verify_reference_file,
-    _canonical_payload, _payload_mac,
+    make_lab_payload, migrate_v1_bundle, verify_reference_bundle,
+    verify_reference_file, _canonical_payload, _payload_mac,
 )
 
 TEST_KEY = bytes(range(32))
@@ -26,13 +26,21 @@ V1_AUTH_DOMAIN = b"LAPISID-CPU-REFERENCE-V1\x00"
 V1_REFUSED = "schema_version 1 bundle refused"
 
 
-def v1_bundle(key):
-    """A bundle as format v1 signed it: no topology, the v1 domain."""
-    payload = make_lab_payload()
-    del payload["topology"]
+def v1_bundle(key, payload=None):
+    """A bundle as format v1 signed it: no topology, the v1 domain. The
+    payload defaults to the lab payload without its topology."""
+    if payload is None:
+        payload = make_lab_payload()
+        del payload["topology"]
     mac = hmac.new(key, V1_AUTH_DOMAIN + _canonical_payload(payload), hashlib.sha256).hexdigest()
     return {"schema_version": 1, "payload": payload,
             "authentication": {"algorithm": "HMAC-SHA256", "key_id": TEST_KEY_ID, "mac": mac}}
+
+
+def run_tool(*arguments):
+    """The CLI in isolated mode: no environment setting reaches the interpreter."""
+    return subprocess.run([sys.executable, "-I", str(TOOL_PATH), *arguments],
+                          text=True, encoding="utf-8", capture_output=True, check=False)
 
 
 def make_svm_payload(count=16, threads=16, apic_id_size=4, other_ecx_bits=0):
@@ -130,6 +138,94 @@ class ReferenceProfileTests(unittest.TestCase):
             self.assertNotIn(V1_REFUSED, str(caught.exception))
             self.assertIn("schema_version", str(caught.exception))
 
+    def test_migrate_v1_verifies_the_v1_mac_then_signs_v2(self):
+        topology = {"logical_processor_count": 4, "address_leaf_ecx": 0}
+        document = v1_bundle(TEST_KEY)
+        before = copy.deepcopy(document)
+        migrated = migrate_v1_bundle(document, TEST_KEY, TEST_KEY_ID, topology)
+        self.assertEqual(document, before)
+        expected = copy.deepcopy(before["payload"])
+        expected["topology"] = dict(topology)
+        self.assertEqual(verify_reference_bundle(migrated, TEST_KEY, TEST_KEY_ID), expected)
+        # The lab payload migrates to exactly the committed v2 fixture.
+        self.assertEqual(migrated, json.loads(BUNDLE_PATH.read_text(encoding="utf-8")))
+        # The result holds copies: changing the inputs afterwards changes nothing.
+        topology["logical_processor_count"] = 8
+        document["payload"]["model"]["microcode_revision"] = 0x23
+        self.assertEqual(verify_reference_bundle(migrated, TEST_KEY, TEST_KEY_ID), expected)
+        # An SVM reference migrates under the SVM topology rules.
+        payload = make_svm_payload()
+        svm_topology = payload.pop("topology")
+        migrated = migrate_v1_bundle(v1_bundle(TEST_KEY, payload), TEST_KEY, TEST_KEY_ID, svm_topology)
+        self.assertEqual(verify_reference_bundle(migrated, TEST_KEY, TEST_KEY_ID)["topology"], svm_topology)
+        with self.assertRaisesRegex(ReferenceProfileError, "whole packages"):
+            migrate_v1_bundle(v1_bundle(TEST_KEY, payload), TEST_KEY, TEST_KEY_ID,
+                              dict(svm_topology, logical_processor_count=24))
+        with self.assertRaisesRegex(ReferenceProfileError, "NC \\+ 1 must equal"):
+            migrate_v1_bundle(v1_bundle(TEST_KEY, payload), TEST_KEY, TEST_KEY_ID,
+                              dict(svm_topology, address_leaf_ecx=0x400E))
+
+    def test_migrate_v1_refuses_what_it_cannot_authenticate(self):
+        topology = {"logical_processor_count": 4, "address_leaf_ecx": 0}
+
+        def refused(document, reason, key=TEST_KEY, key_id=TEST_KEY_ID, given=topology):
+            with self.assertRaisesRegex(ReferenceProfileError, reason):
+                migrate_v1_bundle(document, key, key_id, given)
+
+        def changed(change):
+            document = v1_bundle(TEST_KEY)
+            change(document)
+            return document
+
+        not_v1 = "migrate-v1 needs a schema_version 1 bundle"
+        malformed = "v1 bundle authentication block is malformed"
+        failed = "v1 bundle authentication failed"
+        # Changed payload or MAC, the wrong key, a MAC over the v2 domain.
+        refused(changed(lambda d: d["payload"]["interface_responses"][0]["result"].update(eax=1)), failed)
+        refused(changed(lambda d: d["payload"]["model"].update(microcode_revision=0x23)), failed)
+        refused(changed(lambda d: d["authentication"].update(mac="00" * 32)), failed)
+        refused(v1_bundle(TEST_KEY), failed, key=bytes(reversed(TEST_KEY)))
+        refused(changed(lambda d: d["authentication"].update(mac=_payload_mac(d["payload"], TEST_KEY))), failed)
+        # Another signer, named by the bundle or by the caller.
+        refused(v1_bundle(TEST_KEY), "provisioned signer", key_id="another-signer")
+        refused(changed(lambda d: d["authentication"].update(key_id="another-signer")), "provisioned signer")
+        # Only an integer 1, with exactly the v1 envelope.
+        refused(build_signed_bundle(make_lab_payload(), TEST_KEY, TEST_KEY_ID), not_v1)
+        for version in (True, 1.0, "1", 0, 2, None):
+            refused(changed(lambda d, version=version: d.update(schema_version=version)), not_v1)
+        refused(changed(lambda d: d.update(extra=1)), not_v1)
+        refused(changed(lambda d: d.pop("authentication")), not_v1)
+        for document in ([], "v1", None):
+            refused(document, not_v1)
+        # The authentication block: fixed fields, algorithm and MAC form.
+        refused(changed(lambda d: d["authentication"].update(algorithm="none")), malformed)
+        refused(changed(lambda d: d["authentication"].update(extra=1)), malformed)
+        refused(changed(lambda d: d["authentication"].pop("algorithm")), malformed)
+        refused(changed(lambda d: d["authentication"].update(key_id=1)), malformed)
+        refused(changed(lambda d: d.update(authentication=[])), malformed)
+        for mac in (None, "0" * 63, "0" * 65, "g" * 64, "é" * 64):
+            refused(changed(lambda d, mac=mac: d["authentication"].update(mac=mac)), malformed)
+        refused(changed(lambda d: d["authentication"].update(mac=d["authentication"]["mac"].upper())), malformed)
+        # A payload that already has a topology, with a valid v1 MAC, or none.
+        refused(v1_bundle(TEST_KEY, make_lab_payload()), "object without topology")
+        refused(changed(lambda d: d.update(payload=[])), "object without topology")
+        # Nesting the encoder cannot follow is refused before any MAC check.
+        deep = []
+        for _ in range(200000):
+            deep = [deep]
+        refused(changed(lambda d: d["payload"].update(model=deep)), "cannot be canonicalized")
+        # Authenticated, then refused by the v2 rules: the topology, and a v1
+        # payload that the v2 validation does not accept either.
+        for given, reason in (({"logical_processor_count": 0, "address_leaf_ecx": 0}, "expected 1..4096"),
+                              ({"logical_processor_count": 4}, "'address_leaf_ecx' missing"),
+                              (dict(topology, apic_id_size=4), "unknown property 'apic_id_size'"),
+                              ([4, 0], "\\$.topology: wrong JSON type")):
+            refused(v1_bundle(TEST_KEY), reason, given=given)
+        payload = make_lab_payload()
+        del payload["topology"]
+        payload["capture"]["leaf1"]["ecx"] = 0x80000000
+        refused(v1_bundle(TEST_KEY, payload), "hypervisor-present")
+
     def test_topology_count_is_1_to_4096(self):
         for count in (0, -1, 4097, 2**32):
             self.assert_payload_invalid(
@@ -218,6 +314,20 @@ class ReferenceProfileTests(unittest.TestCase):
         payload = make_svm_payload(count=24)
         payload["model"]["backend"] = "vmx"
         self.assertEqual(build_signed_bundle(payload, TEST_KEY, TEST_KEY_ID)["payload"], payload)
+
+    def test_svm_topology_reads_only_its_bit_fields(self):
+        # ApicIdSize is Fn8000_0008_ECX[15:12] and nothing above it: bits from
+        # 16 up do not make an ApicIdSize of 3 hold sixteen threads.
+        self.assert_svm_invalid(make_svm_payload(apic_id_size=3, other_ecx_bits=0x00010000),
+                                "ApicIdSize too small")
+        self.assert_svm_invalid(make_svm_payload(apic_id_size=3, other_ecx_bits=0xFFFF0000),
+                                "ApicIdSize too small")
+        # LogicalProcessorCount is Fn0000_0001_EBX[23:16]; the initial APIC ID
+        # in bits 31:24 is not part of it.
+        for apic_id in (0x05000000, 0xFF000000):
+            payload = make_svm_payload()
+            payload["capture"]["leaf1"]["ebx"] |= apic_id
+            self.assert_svm_valid(payload)
 
     def test_mutated_payload_and_wrong_key_fail_authentication(self):
         document = build_signed_bundle(make_lab_payload(), TEST_KEY, TEST_KEY_ID)
@@ -409,6 +519,81 @@ class ReferenceProfileTests(unittest.TestCase):
             self.assertIn("required property 'topology' missing", result.stderr)
             self.assertFalse(output_path.exists())
             self.assertNotIn("Traceback", result.stderr)
+
+    def assert_cli_refused(self, result, reason):
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn(reason, result.stderr)
+        self.assertNotIn("[PASS]", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_cli_migrate_v1_writes_a_new_verified_v2_bundle(self):
+        with tempfile.TemporaryDirectory() as folder:
+            v1_path = Path(folder) / "v1-bundle.json"
+            v2_path = Path(folder) / "v2-bundle.json"
+            v1_text = json.dumps(v1_bundle(TEST_KEY), indent=2)
+            v1_path.write_text(v1_text, encoding="utf-8")
+            migrate = ["migrate-v1", str(v1_path), "--key-file", str(KEY_PATH), "--key-id", TEST_KEY_ID,
+                       "--logical-processor-count", "4", "--address-leaf-ecx", "0x0"]
+            result = run_tool(*migrate, "--output", str(v2_path))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("[PASS] migrated CPU reference v1 to v2", result.stdout)
+            self.assertEqual(v1_path.read_text(encoding="utf-8"), v1_text)
+            v2_text = v2_path.read_text(encoding="utf-8")
+            self.assertEqual(v2_text, BUNDLE_PATH.read_text(encoding="utf-8"))
+            result = run_tool("verify", str(v2_path), "--key-file", str(KEY_PATH), "--key-id", TEST_KEY_ID)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("[PASS] authenticated CPU reference v2", result.stdout)
+            # Never replaced: neither the v2 bundle, nor the v1 bundle as output.
+            for output in (v2_path, v1_path):
+                result = run_tool(*migrate, "--output", str(output))
+                self.assert_cli_refused(result, "[FAIL]")
+            self.assertEqual(v2_path.read_text(encoding="utf-8"), v2_text)
+            self.assertEqual(v1_path.read_text(encoding="utf-8"), v1_text)
+
+    def test_cli_migrate_v1_refusals_write_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output_path = Path(folder) / "v2-bundle.json"
+            tampered = v1_bundle(TEST_KEY)
+            tampered["payload"]["model"]["microcode_revision"] = 0x23
+            cases = (
+                (tampered, "4", "0", TEST_KEY_ID, "v1 bundle authentication failed"),
+                (v1_bundle(TEST_KEY), "4", "0", "another-signer", "provisioned signer"),
+                (build_signed_bundle(make_lab_payload(), TEST_KEY, TEST_KEY_ID), "4", "0", TEST_KEY_ID,
+                 "migrate-v1 needs a schema_version 1 bundle"),
+                (v1_bundle(TEST_KEY), "0", "0", TEST_KEY_ID, "expected 1..4096"),
+                (v1_bundle(TEST_KEY), "4", "-1", TEST_KEY_ID, "expected one uint32 value"),
+                (v1_bundle(TEST_KEY), "4", "0x100000000", TEST_KEY_ID, "expected one uint32 value"),
+                (v1_bundle(TEST_KEY), "4", "zz", TEST_KEY_ID, "invalid"),
+                (v1_bundle(TEST_KEY), "four", "0", TEST_KEY_ID, "invalid int value"),
+            )
+            for index, (document, count, ecx, key_id, reason) in enumerate(cases):
+                input_path = Path(folder) / f"input-{index}.json"
+                input_path.write_text(json.dumps(document), encoding="utf-8")
+                result = run_tool("migrate-v1", str(input_path), "--key-file", str(KEY_PATH), "--key-id", key_id,
+                                  "--logical-processor-count", count, f"--address-leaf-ecx={ecx}",
+                                  "--output", str(output_path))
+                with self.subTest(case=index):
+                    self.assert_cli_refused(result, reason)
+                    self.assertFalse(output_path.exists())
+
+    def test_cli_overlong_number_is_refused_without_traceback(self):
+        # More digits than int() converts by default (4300); -I keeps any
+        # environment setting of the limit away from the tool.
+        text = json.dumps(make_lab_payload()).replace(
+            '"logical_processor_count": 4', '"logical_processor_count": ' + "9" * 5000, 1)
+        self.assertIn("9" * 5000, text)
+        with tempfile.TemporaryDirectory() as folder:
+            input_path = Path(folder) / "input.json"
+            output_path = Path(folder) / "output.json"
+            input_path.write_text(text, encoding="utf-8")
+            key = ("--key-file", str(KEY_PATH), "--key-id", TEST_KEY_ID)
+            for command in (("sign", str(input_path), *key, "--output", str(output_path)),
+                            ("verify", str(input_path), *key),
+                            ("migrate-v1", str(input_path), *key, "--logical-processor-count", "4",
+                             "--address-leaf-ecx", "0", "--output", str(output_path))):
+                with self.subTest(command=command[0]):
+                    self.assert_cli_refused(run_tool(*command), "JSON number too long")
+                    self.assertFalse(output_path.exists())
 
 
 if __name__ == "__main__":

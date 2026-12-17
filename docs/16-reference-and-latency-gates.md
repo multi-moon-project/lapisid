@@ -23,7 +23,7 @@ Dokumen ini melengkapi `docs/02-architecture.md` dan `docs/15-analisis-deteksi-r
 
 Bit ECX lain tidak ditafsirkan tool, tetapi ikut dibandingkan gate. Untuk `vmx`, ECX tidak ditafsirkan. Tool tidak mengikat backend ke vendor; gate SVM menolak vendor selain AMD.
 
-**Tanpa downgrade.** Bundle v1 ditolak dengan pesan yang meminta penandatanganan ulang sebagai v2, karena v1 tidak menandatangani topologi. Payload tanpa `topology` tidak dapat ditandatangani. Domain HMAC ikut berganti (di bawah), sehingga MAC v1 tidak pernah berlaku untuk bundle v2.
+**Tanpa downgrade.** Bundle v1 ditolak karena v1 tidak menandatangani topologi. Pesan penolakannya menunjuk ke `migrate-v1` (§2). Payload tanpa `topology` tidak dapat ditandatangani. Domain HMAC ikut berganti (di bawah), sehingga MAC v1 tidak pernah berlaku untuk bundle v2.
 
 Model menyimpan vendor bytes dalam urutan literal yang sama dengan ekspansi register CPUID `EBX, EDX, ECX`. Signature model harus sama dengan `leaf1.eax`. `leaf1.ecx[31]` harus nol sebagai indikasi capture referensi tanpa hypervisor. Flag tersebut bukan pembuktian independen mengenai rantai boot atau provenance; pengambilan data tetap memerlukan prosedur lab yang terkontrol.
 
@@ -61,13 +61,24 @@ python tools/lapisid_reference_profiles.py sign ./lab-output/ref-payload.json \
   --output ./lab-output/ref-profile.json
 ```
 
-- **Bundle v1 yang sudah ada.** Pemilik menambahkan `topology` ke payload unsigned (`ref-payload.json` pada contoh di atas). Nilainya adalah jumlah LP yang dijalankan platform referensi dan Fn8000_0008_ECX dari capture referensi, yang harus sama di setiap LP. Payload itu lalu ditandatangani ulang dengan `sign`, ke file output baru atau dengan `--force`. Bundle v1 lama tidak lagi lolos `verify`. Agen tidak membaca payload, bundle maupun key.
+- **Bundle v1 yang sudah ada.** Pemilik memigrasikannya dengan `migrate-v1`, bukan dengan menandatangani ulang payload unsigned:
+
+  ```sh
+  python tools/lapisid_reference_profiles.py migrate-v1 ./lab-output/ref-profile.json \
+    --key-file ./lab-output/ref-signing.hex --key-id lab-ref-signer-v1 \
+    --logical-processor-count <jumlah LP> --address-leaf-ecx <Fn8000_0008_ECX, mis. 0x...> \
+    --output ./lab-output/ref-profile-v2.json
+  ```
+
+  Tool memverifikasi MAC v1 (domain v1, key dan key-id yang sama) sebelum memakai payload. Setelah itu ia menambahkan `topology`, menjalankan seluruh validasi v2 (termasuk aturan topologi `svm` di §1), menandatangani dengan domain v2, memverifikasi hasilnya, lalu menulis ke file baru. Output yang sudah ada tidak pernah ditimpa (`migrate-v1` tidak punya `--force`), dan bundle v1 tidak diubah. Simpan bundle v1 sampai bundle v2 lolos `verify`. Nilai topologi adalah jumlah LP yang dijalankan platform referensi dan Fn8000_0008_ECX dari capture referensi, yang harus sama di setiap LP.
+
+  Alasan tidak memakai `sign`: `sign` menandatangani payload apa pun yang lolos validasi. Payload unsigned (`ref-payload.json` pada contoh di atas) yang berubah sejak ditandatangani sebagai v1 akan ikut ditandatangani tanpa terdeteksi. `migrate-v1` hanya memindahkan data yang MAC v1-nya terverifikasi. `migrate-v1` bukan jalur downgrade: `verify` tetap menolak setiap bundle v1. Agen tidak membaca payload, bundle maupun key.
 - Key file harus tepat 32 byte yang direpresentasikan dalam 64 hex bytes. Nilai key tidak pernah dicetak tool.
 - Simpan key aktual di protected provisioning store atau file `lab-output/` yang tidak dibaca ke konteks agen. Pemilik menjalankan penandatanganan secara lokal. Jangan pernah menaruh secret aktual di `tests/fixtures/` atau commit Git.
 - Output baru tidak ditimpa tanpa `--force`. Tool menandai hasil dengan `[PASS]` atau `[FAIL]` secara eksplisit; kegagalan tidak pernah menghasilkan PASS.
 - `sign` memvalidasi payload dan self-verification sebelum menulis bundle. Verifikasi runtime selanjutnya wajib dilakukan dengan key dan key-id yang ditentukan provisioning.
 - `host-private` harus memiliki firmware digest nonzero. Evidence dan bundle aktual disimpan di `lab-output/`. Agen hanya boleh membaca `baseline*.json` untuk field hardware tugas sesuai `CLAUDE.md`; bundle, payload, dan key tidak dibaca. Nilai asli tidak disalin sebagai fixture atau dokumen.
-- Negative fixtures juga menguji wrong key, changed MAC, wrong signer-id, missing/duplicate/ordered leaf, wrong model/microcode, bad capture, out-of-range registers, malformed metadata, dan output overwrite refusal. Untuk v2 ada test tambahan: bundle v1 (asli dan yang dilabel ulang), MAC dengan domain v1, payload tanpa topologi, batas dan tipe field topologi, topologi yang diubah setelah penandatanganan, dan setiap aturan topologi `svm` di atas.
+- Negative fixtures juga menguji wrong key, changed MAC, wrong signer-id, missing/duplicate/ordered leaf, wrong model/microcode, bad capture, out-of-range registers, malformed metadata, dan output overwrite refusal. Untuk v2 ada test tambahan: bundle v1 (asli dan yang dilabel ulang), MAC dengan domain v1, payload tanpa topologi, batas dan tipe field topologi, topologi yang diubah setelah penandatanganan, setiap aturan topologi `svm` di atas, dan bit ECX/EBX di luar field yang dibaca aturan itu. Untuk `migrate-v1`: payload atau MAC yang diubah, key atau key-id lain, MAC dengan domain v2, envelope dan blok autentikasi yang tidak tepat bentuk v1, payload yang sudah memiliki topologi, topologi yang ditolak aturan v2, output yang sudah ada (termasuk bundle v1 itu sendiri), dan tidak ada file output setelah penolakan. Angka JSON dengan digit lebih banyak dari batas `int()` interpreter ditolak sebagai `[FAIL]` oleh `sign`, `verify` dan `migrate-v1`, bukan traceback.
 
 HMAC hanya menyatakan integritas dan penguasaan key sesuai trust path; bukan pengukuran bahwa nilai register tersebut berasal dari hardware. Bundel signed tidak boleh menggantikan model binding dan capture-state gate.
 

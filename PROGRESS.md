@@ -1111,3 +1111,73 @@ Hasil gate di live:
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
 | `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## GATE4-01 (b) — tindak lanjut review komit `caf497a` (2026-12-17)
+
+Review adversarial atas dua komit GATE4-01 (b) (`a9abd44` dan `caf497a`) memakai tiga lensa: gate C, format bundle Python, dan klaim dokumen. Hasilnya 10 temuan terkonfirmasi, tanpa yang kritis atau tinggi. Rincian per temuan di `docs/18` §12.8.
+
+### Pemeriksaan sebelum perubahan
+
+- **Kode yang dibaca:** `tools/lapisid_reference_profiles.py`, `tools/lapisid_profiles.py` (`read_utf8_json` dan pemakainya: `lapisid_diff.py`, profil, bundle, schema), `tests/unit/test_reference_profiles.py`, `tests/unit/test_profiles.py`, langkah 4 gate di `svm_capability.c`, test gate dan pencocokan firmware di `test_native.c`, `firmware_lp_match.h`, `docs/16` §1–§3, `docs/18` §12 dan `CHECKPOINT.md`.
+- **Repro sebelum perbaikan:**
+  - F1 dan F2 direproduksi verifier review di salinan scratch (tool v1 dari histori dan key test publik; literal 5000 digit).
+  - TOPO-T1: mutan T01 dan T02 bertahan terhadap test live di Clang dan GCC (`run12-topo2-live-repro*.txt`).
+  - F4: mutan Z01–Z04 bertahan terhadap test live (`run13-refprof2-live-repro.txt`).
+
+### Yang diimplementasikan
+
+- **F1, `migrate-v1`** (`migrate_v1_bundle` dan subcommand CLI). Tool memverifikasi envelope dan blok autentikasi v1, key-id, dan MAC v1 (domain v1, `compare_digest`) sebelum payload dipakai. Setelah itu ia menambahkan topologi, memvalidasi penuh sebagai v2, menandatangani dan memverifikasi hasilnya. CLI menulis ke file baru dengan mode `x`, dan bundle v1 tidak diubah. Payload yang tidak dapat dikanonikalisasi ditolak sebagai error. Pesan penolakan v1 di `verify` kini menunjuk ke `migrate-v1`.
+- **F2, pembaca JSON.** `read_utf8_json` mengubah `ValueError` dari batas digit `int()` menjadi error kelas pemanggil ("JSON number too long"). Hook kunci duplikat melempar sentinel privat `_DuplicateJsonKey`, sehingga pesannya tidak tertukar untuk pemanggil yang memakai kelas `ValueError`.
+- **TOPO-T1 dan F4: test saja**, tanpa perubahan kode gate atau aturan tool.
+- **Dokumen:**
+  - `firmware_lp_match.h`, paragraf pertama (TOPO-D1/DOC-02);
+  - `CHECKPOINT.md`: butir sisi C GATE4-01 (b) (TOPO-D2/F3/DOC-01), butir pemilik, dan butir baru untuk tindak lanjut ini;
+  - `docs/18` §12.3 (DOC-03), §12.6, §12.7 dan §12.8 baru;
+  - `docs/16` §1 dan §2: prosedur `migrate-v1` dan daftar negative test.
+- **Koreksi catatan.** Klaim di bagian format bundle v2 di atas, bahwa mutasi mencakup setiap aturan `svm` "dan field yang dibacanya", terlalu luas: masker field tidak dipaku test sampai tindak lanjut ini (F4).
+
+### Bukti
+
+- **Test.**
+  - Native: jumlah `REQUIRE` naik dari 2307 ke 2313, dan fungsi test tetap 51.
+  - Python: jumlah test naik dari 105 ke 112, dengan tujuh test baru. Satu di `test_profiles.py` dan enam di `test_reference_profiles.py`. Cakupannya di `docs/18` §12.8.
+- **Mutasi C.** `run_mutants_topo2.py`: 16 mutan (14 lama, T01, T02), semuanya mati di Clang 16.0.6 dan GCC 13.2.0 dengan verdict identik (`run12-topo2.txt`, `run12-topo2-gcc.txt`).
+- **Mutasi Python.** `run_mutants_refprof2.py` menjalankan `test_profiles.py` dan `test_reference_profiles.py` untuk 55 mutan: 31 lama, Z01–Z04, M01–M15, R01–R03, serta E02 dan E03. Hasilnya 52 dari 52 mutan non-ekuivalen mati. E01, E02 dan E03 bertahan sesuai prediksi sebelum run (`run13-refprof2.txt`).
+- **Privasi.** Semua payload dan bundle di test sintetis. Key test publik hanya dipakai lewat tool dan tidak dicetak. Payload, bundle dan key pemilik tidak dibaca.
+
+### Risiko dan belum diimplementasikan
+
+- **Bundle lab pemilik.** Bundle v1 tetap tidak lolos `verify` sampai pemilik menjalankan `migrate-v1` (`docs/16` §2).
+- **Decoder runtime** yang mengautentikasi bundle v2 dan mengisi struct profil belum ada.
+- **Potongan MTRR/region (langkah 4, sisi platform)** sedang dikerjakan di salinan kerja dan tidak termasuk perubahan ini.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, sebelum penyalinan ke live. Pohon itu juga memuat potongan MTRR/region yang belum selesai. Dari potongan itu, hanya helper `lapisid_npt_space_address_bits` di `npt_space.{h,c}` yang ikut dikompilasi script. `mtrr_map.c` dan `npt_regions.c` belum masuk daftar source script.
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Kesepuluh file live lama dicadangkan ke `lapisid-work/live_backup_26` beserta SHA-256-nya, dan pemeriksaan checksum cadangan OK untuk 10 file.
+- Hanya file tindak lanjut ini yang disalin. `diff -rq` (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) hanya menunjukkan potongan MTRR/region yang belum selesai: `mtrr_map.{h,c}` dan `npt_regions.{h,c}` hanya ada di staging, dan `npt_space.{h,c}` berbeda.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`, tanpa potongan itu.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |

@@ -6,7 +6,9 @@ provisioned files outside Git. A valid MAC does not prove that the source data
 is a native capture; model and capture-state checks remain mandatory.
 
 Bundle format v2 also signs the reference platform's LP topology; v1 bundles
-are refused, with no downgrade path (docs/16 section 1).
+are refused, with no downgrade path (docs/16 section 1). The one use of a v1
+bundle is migrate-v1: its MAC is verified under the v1 domain before its
+payload is used, and the result is a new v2 bundle with the topology added.
 """
 
 from __future__ import annotations
@@ -38,6 +40,10 @@ INTERFACE_LEAF_COUNT = 256
 # domain names the version, so no v1 MAC verifies as v2.
 BUNDLE_SCHEMA_VERSION = 2
 AUTH_DOMAIN = b"LAPISID-CPU-REFERENCE-V2\x00"
+# Format v1, read only by migrate_v1_bundle to authenticate a payload before
+# it is signed again as v2; nothing accepts a v1 bundle as a reference.
+V1_BUNDLE_SCHEMA_VERSION = 1
+V1_AUTH_DOMAIN = b"LAPISID-CPU-REFERENCE-V1\x00"
 # LAPISID_LP_MAX_COUNT in src/vmm/core/lp_state.h.
 LP_MAX_COUNT = 4096
 # CPUID Fn0000_0001_EDX[28], HTT.
@@ -162,7 +168,8 @@ def _refuse_v1(bundle):
     if type(version) is int and version == 1:
         raise ReferenceProfileError(
             "schema_version 1 bundle refused: v1 does not sign the LP topology; "
-            "add payload.topology and sign the payload again as v2")
+            "migrate it with migrate-v1, which verifies the v1 MAC before it signs "
+            "the payload and its topology as v2")
 
 
 def build_signed_bundle(payload, key, key_id):
@@ -194,6 +201,51 @@ def verify_reference_bundle(bundle, key, expected_key_id=None):
     payload = copy.deepcopy(bundle["payload"])
     validate_reference_payload(payload)
     return payload
+
+
+def migrate_v1_bundle(bundle, key, key_id, topology):
+    """Authenticate a format v1 bundle, then sign its payload as v2 with topology.
+
+    The v1 MAC (v1 domain, same canonical form) is checked before anything of
+    the payload is used, so the migrated data is exactly what the key holder
+    signed as v1. The v2 bundle is validated in full, the topology rules
+    included, and verified before it is returned. This is not a downgrade
+    path: verify_reference_bundle still refuses every v1 bundle.
+    """
+    if (not isinstance(bundle, dict)
+            or set(bundle) != {"schema_version", "payload", "authentication"}
+            or type(bundle["schema_version"]) is not int
+            or bundle["schema_version"] != V1_BUNDLE_SCHEMA_VERSION):
+        raise ReferenceProfileError("migrate-v1 needs a schema_version 1 bundle")
+    authentication = bundle["authentication"]
+    if (not isinstance(authentication, dict)
+            or set(authentication) != {"algorithm", "key_id", "mac"}
+            or authentication["algorithm"] != "HMAC-SHA256"
+            or type(authentication["key_id"]) is not str
+            or type(authentication["mac"]) is not str
+            or len(authentication["mac"]) != 64
+            or any(char not in "0123456789abcdef" for char in authentication["mac"])):
+        raise ReferenceProfileError("v1 bundle authentication block is malformed")
+    if authentication["key_id"] != key_id:
+        raise ReferenceProfileError("reference key identifier does not match the provisioned signer")
+    payload = bundle["payload"]
+    if not isinstance(payload, dict) or "topology" in payload:
+        raise ReferenceProfileError("v1 bundle payload must be an object without topology")
+    try:
+        canonical = _canonical_payload(payload)
+    except (RecursionError, ValueError, TypeError):
+        # Not yet authenticated: nesting the encoder cannot follow, or a value no JSON
+        # document holds. Refused, not a traceback.
+        raise ReferenceProfileError("v1 bundle payload cannot be canonicalized") from None
+    expected = hmac.new(key, V1_AUTH_DOMAIN + canonical, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(authentication["mac"], expected):
+        raise ReferenceProfileError("v1 bundle authentication failed")
+    migrated = copy.deepcopy(payload)
+    migrated["topology"] = copy.deepcopy(topology)
+    result = build_signed_bundle(migrated, key, key_id)
+    if verify_reference_bundle(result, key, key_id) != migrated:
+        raise ReferenceProfileError("signed bundle verification mismatch")
+    return result
 
 
 def load_reference_key(path):
@@ -270,11 +322,30 @@ def main(argv=None):
     sign_parser = commands.choices["sign"]
     sign_parser.add_argument("--output", required=True)
     sign_parser.add_argument("--force", action="store_true", help="explicitly replace the output bundle")
+    migrate_parser = commands.add_parser(
+        "migrate-v1", help="verify a v1 bundle's MAC, add the LP topology, sign as v2 to a new file")
+    migrate_parser.add_argument("json_path", help="authenticated format v1 bundle")
+    migrate_parser.add_argument("--key-file", required=True, help="provisioned 32-byte hex key, outside Git")
+    migrate_parser.add_argument("--key-id", required=True, help="the v1 bundle's signer identifier")
+    migrate_parser.add_argument("--logical-processor-count", required=True, type=int,
+                                help="LPs of the reference platform, 1..4096")
+    migrate_parser.add_argument("--address-leaf-ecx", required=True, type=lambda text: int(text, 0),
+                                help="the reference platform's CPUID Fn8000_0008_ECX, e.g. 0x400f")
+    migrate_parser.add_argument("--output", required=True, help="new v2 bundle; never replaced")
     args = parser.parse_args(argv)
     try:
         key = load_reference_key(args.key_file)
         if args.command == "verify":
             payload = verify_reference_file(args.json_path, key, args.key_id)
+        elif args.command == "migrate-v1":
+            bundle = read_utf8_json(args.json_path, error=ReferenceProfileError)
+            topology = {"logical_processor_count": args.logical_processor_count,
+                        "address_leaf_ecx": args.address_leaf_ecx}
+            migrated = migrate_v1_bundle(bundle, key, args.key_id, topology)
+            _write_new_json(args.output, migrated, False)
+            print("[PASS] migrated CPU reference v1 to v2: v1 MAC verified, LP topology added, "
+                  "v2 signed and verified; the v1 bundle is unchanged")
+            return 0
         else:
             payload = read_utf8_json(args.json_path, error=ReferenceProfileError)
             if not args.key_id:

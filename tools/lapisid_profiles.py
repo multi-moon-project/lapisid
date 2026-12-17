@@ -25,6 +25,10 @@ _WIDE_UNICODE_BOMS = (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE,
                       codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
 
 
+class _DuplicateJsonKey(Exception):
+    """Raised by the reader's object hook only, so that no other error takes its message."""
+
+
 def read_utf8_json(path, error=ValueError):
     """Shared strict JSON reader for profiles and evidence.
 
@@ -46,16 +50,22 @@ def read_utf8_json(path, error=ValueError):
     def unique_keys(pairs):
         keys = [key for key, _ in pairs]
         if len(keys) != len(set(keys)):
-            raise error(f"{path}: duplicate JSON object key; refusing ambiguous input")
+            raise _DuplicateJsonKey
         return dict(pairs)
 
     try:
         return json.loads(text, object_pairs_hook=unique_keys)
+    except _DuplicateJsonKey:
+        raise error(f"{path}: duplicate JSON object key; refusing ambiguous input") from None
     except json.JSONDecodeError as exc:
         raise error(f"{path}: invalid JSON ({exc.msg}, line {exc.lineno} column {exc.colno})") from None
     except RecursionError:
         # json's decoder recurses per nesting level; pathological depth is refused, not a traceback.
         raise error(f"{path}: JSON nesting too deep; refusing input") from None
+    except ValueError:
+        # The decoder's one other ValueError: int() refuses a JSON number with more digits than
+        # sys.get_int_max_str_digits() allows (4300 by default). Refused, not a traceback.
+        raise error(f"{path}: JSON number too long; refusing input") from None
 
 
 def json_text(payload):

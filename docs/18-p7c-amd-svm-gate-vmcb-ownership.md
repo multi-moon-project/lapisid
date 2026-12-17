@@ -913,7 +913,7 @@ Bila gagal, hasilnya `TOPOLOGY_MISMATCH` (23) dengan status `AUDIT_REQUIRED` dan
 Alasan:
 
 - **Setelah aturan himpunan LP.** Himpunan yang tidak utuh tetap dilaporkan `LP_SET_INVALID`, apa pun profilnya. `TOPOLOGY_MISMATCH` berarti capture konsisten, tetapi tidak sama dengan platform referensi.
-- **NC sudah terikat lebih awal.** LogicalProcessorCount (Fn0000_0001_EBX[23:16]) dibandingkan dengan profil di langkah 2, dan aturan himpunan LP menuntut NC+1 sama dengannya. Capture dengan NC lain karena itu gagal sebelum langkah 4. Langkah 4 menambahkan ApicIdSize, bit lain ECX, dan jumlah LP. Karena setiap package berisi tepat NC+1 LP, jumlah package juga terikat. Bila NC profil bertentangan dengan Fn0000_0001 profil sendiri, atau jumlah LP profil bukan kelipatan NC+1, setiap capture gagal, paling lambat di langkah 4. Profil seperti itu ditolak secara tertutup, sebagai `AUDIT_REQUIRED`, bukan `PROFILE_INVALID`.
+- **NC sudah terikat lebih awal.** LogicalProcessorCount (Fn0000_0001_EBX[23:16]) dan HTT (Fn0000_0001_EDX[28]) dibandingkan dengan profil di langkah 2. Aturan himpunan LP menuntut NC+1 sama dengan LogicalProcessorCount bila HTT set, atau NC 0 bila HTT clear (LogicalProcessorCount tidak dibaca). Capture dengan NC lain karena itu gagal sebelum langkah 4. Dengan HTT clear setiap LP adalah package sendiri, sehingga aturan himpunan LP menerima subset mana pun, dan jumlah LP di langkah 4 satu-satunya pemeriksaan gate terhadap LP yang hilang (dipaku test sejak tindak lanjut review §12.8). Langkah 4 menambahkan ApicIdSize, bit lain ECX, dan jumlah LP. Karena setiap package berisi tepat NC+1 LP, jumlah package juga terikat. Bila NC profil bertentangan dengan Fn0000_0001 profil sendiri, atau jumlah LP profil bukan kelipatan NC+1, setiap capture gagal, paling lambat di langkah 4. Profil seperti itu ditolak secara tertutup, sebagai `AUDIT_REQUIRED`, bukan `PROFILE_INVALID`.
 - **`AUDIT_REQUIRED`, bukan `UNSUPPORTED`.** Hardware tidak terbukti tidak dapat dipakai. Capture atau profilnya tidak cocok dan perlu diaudit. Platform yang sengaja dikonfigurasi lain memerlukan profil sendiri yang ditandatangani. Perubahan yang juga mengubah Fn0000_0001, misalnya LogicalProcessorCount, sudah gagal di langkah 2 (`MODEL_MISMATCH`).
 - **32 bit penuh.** PerfTscSize dan bit reserved ikut dibandingkan. Nilai referensi adalah capture dari model yang sama, jadi perbedaan bit mana pun berarti konfigurasi lain atau capture yang salah. Akibatnya, microcode atau firmware yang mengubah bit itu memerlukan profil baru. Ini pilihan fail-closed.
 
@@ -948,7 +948,7 @@ Format dan aturannya dijelaskan di `docs/16` §1. Ringkasnya:
 
 - Envelope `schema_version` 2, dengan payload `topology` (`logical_processor_count`, `address_leaf_ecx`) yang wajib.
 - Domain HMAC baru `LAPISID-CPU-REFERENCE-V2\x00`, sehingga MAC v1 tidak pernah berlaku untuk bundle v2.
-- Bundle v1 ditolak sebelum pemeriksaan schema, dengan pesan yang meminta penandatanganan ulang. Tidak ada jalur downgrade atau migrasi otomatis. Payload tanpa topologi tidak dapat ditandatangani.
+- Bundle v1 ditolak sebelum pemeriksaan schema. Tidak ada jalur downgrade atau migrasi otomatis. Payload tanpa topologi tidak dapat ditandatangani. Sejak tindak lanjut review (§12.8), satu-satunya jalan dari v1 adalah `migrate-v1`, yang memverifikasi MAC v1 sebelum menandatangani ulang, dan pesan penolakan menunjuk ke sana.
 - Jumlah LP 1..4096 dan ECX `uint32` diperiksa eksplisit, karena validator schema repo tidak menegakkan `minimum` dan `maximum`.
 - Untuk `svm`, tool menolak topologi yang tidak akan pernah diterima gate bersama `capture.leaf1` payload yang sama. Aturannya: HTT dan NC, NC+1 = LogicalProcessorCount, 2^ApicIdSize ≥ NC+1, dan package utuh. Profil seperti itu sekarang ditolak saat penandatanganan, bukan baru di gate sebagai `TOPOLOGY_MISMATCH` (§12.3).
 
@@ -972,6 +972,72 @@ Fixture publik `tests/fixtures/cpu-reference.lab.json` dibuat ulang lewat `sign`
 
 ### 12.7 Langkah berikutnya
 
-- **Pemilik** menambahkan `topology` ke payload profil lab dan menandatanganinya ulang sebagai v2 (`docs/16` §2). Bundle v1 yang ada tidak lagi lolos `verify`. Agen tidak membaca key, payload maupun bundle.
+- **Pemilik** memigrasikan bundle profil lab ke v2 dengan `migrate-v1`, yang memverifikasi MAC v1 sebelum menambahkan `topology` (`docs/16` §2, §12.8). Bundle v1 yang ada tidak lagi lolos `verify`. Agen tidak membaca key, payload maupun bundle.
 - **Decoder runtime** yang mengautentikasi bundle v2 dan mengisi struct profil belum ada (`docs/16` §3).
 - **Sisi VMX** belum menafsirkan topologi.
+
+### 12.8 Tindak lanjut review komit `caf497a` (2026-12-17)
+
+Review memakai tiga lensa: gate C, format bundle Python, dan klaim dokumen. Hasilnya 10 temuan, dan verifier mengonfirmasi semuanya. Beberapa temuan menyebut hal yang sama: TOPO-D2, F3 dan DOC-01, juga TOPO-D1 dan DOC-02. Severity yang dipakai adalah severity verifier:
+
+- low: TOPO-T1, TOPO-D1, F1, F2, DOC-01, DOC-02;
+- info: TOPO-D2, F3, F4, DOC-03.
+
+Tidak ada temuan yang membuat gate atau tool menerima input yang salah. Dua temuan mengubah kode tool (F1, F2), dua hanya menambah test (TOPO-T1, F4), dan sisanya dokumen.
+
+**F1, migrasi v1 tanpa autentikasi (kode baru).** Prosedur lama di `docs/16` §2 meminta pemilik menambahkan topologi ke payload unsigned lalu menandatanganinya ulang dengan `sign`. Tidak ada langkah yang memeriksa bahwa payload itu masih sama dengan yang ditandatangani v1, karena tool v2 menolak setiap bundle v1, juga dengan key yang benar. Contoh `sign` menulis ke path bundle v1 itu sendiri dan menyebut `--force`, sehingga satu-satunya salinan yang terautentikasi bisa tertimpa. Perbaikannya adalah subcommand `migrate-v1` (`migrate_v1_bundle`), dengan urutan berikut:
+
+1. Envelope harus tepat bentuk v1: `schema_version` integer 1 dan tepat tiga field.
+2. Blok autentikasi harus tepat: `HMAC-SHA256`, `key_id` string, dan MAC 64 karakter hex lowercase. `key_id` harus sama dengan yang diberikan.
+3. Payload harus object tanpa `topology`.
+4. MAC v1 diverifikasi dengan domain v1 dan `compare_digest` sebelum payload dipakai. Payload yang tidak dapat dikanonikalisasi ditolak sebagai error.
+5. Baru setelah itu topologi ditambahkan. Payload divalidasi penuh sebagai v2, termasuk aturan `svm`, ditandatangani dengan domain v2, dan hasilnya diverifikasi.
+6. CLI menulis ke file baru dengan mode `x`, tanpa `--force`. Bundle v1 tidak diubah.
+
+Ini bukan jalur downgrade: `verify` tetap menolak v1, dan pesan penolakannya kini menunjuk ke `migrate-v1`. Prosedurnya di `docs/16` §2.
+
+- Repro: simulasi verifier memakai tool v1 dari histori dan key test publik. Payload unsigned yang diubah satu bit lolos `sign --force` lalu `verify`, dan bundle v1 tertimpa. Dengan `migrate-v1`, bundle v1 yang diubah ditolak (`v1 bundle authentication failed`) tanpa file output.
+
+**F2, traceback pada angka terlalu panjang (pre-existing, kode).** `int()` menolak angka JSON dengan lebih dari 4300 digit (batas default interpreter) dengan `ValueError` biasa. Pembaca JSON bersama hanya menangkap `JSONDecodeError` dan `RecursionError`. Akibatnya `sign` keluar dengan traceback (rc 1), meskipun tetap gagal tertutup tanpa output. Kini `read_utf8_json` mengubah `ValueError` itu menjadi error kelas pemanggil ("JSON number too long"). Hook kunci duplikat kini melempar sentinel privat. Tanpa sentinel itu, error kunci duplikat dari pemanggil dengan kelas `ValueError` akan tertangkap sebagai angka terlalu panjang. Perbaikan ini berlaku untuk setiap pemakai pembaca: profil, evidence (`lapisid_diff.py`) dan bundle.
+
+- Repro: verifier menjalankan `sign` dengan literal 5000 digit, dan hasilnya rc 1 dengan traceback. Test baru menjalankan `sign`, `verify` dan `migrate-v1` dengan input yang sama: rc 2, `[FAIL]`, tanpa traceback dan tanpa file output.
+
+**TOPO-T1, celah test (tanpa perubahan kode).** Langkah 4 hanya diuji negatif dengan profil HTT set dan ECX nonzero. Pada topologi satu LP per package (HTT clear, NC 0, ApicIdSize 0, ECX 0), setiap LP adalah package sendiri, sehingga aturan himpunan LP menerima subset mana pun. Jumlah LP di langkah 4 adalah satu-satunya pemeriksaan gate terhadap LP yang hilang. Dua mutan melewati langkah 4 untuk topologi itu: T01 bila ECX profil 0, dan T02 bila HTT clear. Keduanya lolos seluruh test lama di Clang dan GCC. Test baru:
+
+- `test_svm_capability_gate_profile_topology`: empat package satu-LP; 3 capture terhadap profil 4 LP, serta profil 3 dan 5 LP terhadap 4 capture. Semuanya `TOPOLOGY_MISMATCH`.
+- `test_svm_firmware_lp_match`: 3 capture terhadap profil 4 LP, sebelum kasus profil yang dibuat dari capture itu.
+
+**F4, celah test (tanpa perubahan kode).** Masker field di `_validate_svm_topology` tidak dipaku test: ApicIdSize `& 0xF` dan LogicalProcessorCount `& 0xFF`. Kedua masker bisa dihapus atau dilebarkan tanpa test gagal. Klaim `PROGRESS.md` sebelumnya, bahwa mutasi mencakup setiap aturan `svm` "dan field yang dibacanya", karena itu terlalu luas. Test baru:
+
+- ApicIdSize 3 dengan bit ECX 16 ke atas set tetap ditolak;
+- leaf1.EBX[31:24] (initial APIC ID) yang nonzero tetap diterima.
+
+**Perubahan dokumen:**
+
+- TOPO-D1 dan DOC-02: paragraf pertama `firmware_lp_match.h`. Aturan himpunan LP gate hanya melihat capture. Langkah 4 menolak kedua kasus bila profil membawa topologi referensi, tetapi tidak bila profil dibuat dari capture seperti itu. Daftar firmware menangkap keduanya dalam kedua keadaan, selama daftar itu menyebut LP yang hilang.
+- TOPO-D2, F3 dan DOC-01: butir sisi C GATE4-01 (b) di `CHECKPOINT.md` kini ditandai sebagai keadaan pada tahap itu.
+- DOC-03: §12.3 kini menjelaskan bahwa NC terikat lewat LogicalProcessorCount bila HTT set, dan lewat HTT bila HTT clear.
+- F1: `docs/16` §1 dan §2, §12.6, §12.7, dan butir pemilik di `CHECKPOINT.md`.
+
+**Test.** Jumlah `REQUIRE` naik dari 2307 ke 2313, dan fungsi test tetap 51. Jumlah test Python naik dari 105 ke 112:
+
+- `test_profiles.py`: angka 5000 digit ditolak dalam kelas error pemanggil, angka 4300 digit masih dibaca, dan kunci duplikat serta JSON rusak tetap memakai pesan masing-masing dengan kelas pemanggil.
+- `test_reference_profiles.py`:
+  - masker field `svm` (F4);
+  - `migrate_v1_bundle` yang berhasil: hasilnya sama dengan fixture v2 publik, input tidak berubah, hasil terlepas dari input, dan bentuk `svm` mengikuti aturannya;
+  - penolakan `migrate_v1_bundle`: payload atau MAC yang diubah, key atau key-id lain, MAC dengan domain v2, `schema_version` selain integer 1, envelope dan blok autentikasi yang tidak tepat bentuk v1, payload yang sudah memiliki topologi atau bukan object, nesting yang tidak dapat diikuti encoder, topologi yang ditolak aturan v2, dan payload v1 yang ditolak validasi v2;
+  - CLI `migrate-v1`: hasil byte-identik dengan fixture v2, lolos `verify`, dan output yang sudah ada tidak ditimpa, termasuk bundle v1 itu sendiri;
+  - penolakan CLI tanpa file output, termasuk argumen topologi yang salah;
+  - angka terlalu panjang di `sign`, `verify` dan `migrate-v1`.
+
+**Mutasi.** Kedua alat berada di `lapisid-work/round17/mutation/`, di luar repo.
+
+- C: `run_mutants_topo2.py` menjalankan 14 mutan topologi lama ditambah T01 dan T02. Terhadap test sebelum tindak lanjut (repo live), T01 dan T02 bertahan di Clang 16.0.6 dan GCC 13.2.0. Itu repro celahnya. Dengan test baru, ke-16 mutan mati di kedua compiler dengan verdict identik.
+- Python: `run_mutants_refprof2.py` menjalankan `test_profiles.py` dan `test_reference_profiles.py` untuk 55 mutan:
+  - 31 mutan lama;
+  - 4 mutan masker (Z01–Z04);
+  - 15 mutan migrasi (M01–M15);
+  - 3 mutan pembaca (R01–R03);
+  - 2 mutan baru yang diprediksi ekuivalen sebelum run (E02, E03).
+
+  Terhadap test sebelum tindak lanjut, keempat mutan Z bertahan. Itu repro celah F4. Dengan test baru, 52 dari 52 mutan non-ekuivalen mati. Ketiga mutan ekuivalen bertahan sesuai prediksi. Untuk E01, schema sudah menolak jumlah LP yang bukan integer. Untuk E02 dan E03, `build_signed_bundle` sudah memvalidasi payload dan menyimpan salinannya, sehingga verifikasi ulang hasil migrasi dan salinan topologi tidak dapat diamati.
