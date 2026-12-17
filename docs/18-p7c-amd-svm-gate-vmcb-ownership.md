@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, serta keputusan D1–D3
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, serta zona DRAM/MMIO dan lantai baca MTRR
 
-Status 2026-12-16, ditambah §9 sampai §16 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §17 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -267,10 +267,10 @@ Kolom akses berisi W, R atau R+W. Bila tertulis R+W, kolom B:b dibaca R/W.
 | 10h | TSC | W | 0004:1 | Mengubah TSC fisik yang juga dipakai host; jalur emulasinya ditentukan model timer (docs/15 §4.3) |
 | 1Bh | APIC_BASE | R+W | 0006:6/7 | AE, EXTD dan base menentukan APIC yang dipakai jalur INIT dan NMI; P3 `AUDIT_REQUIRED` |
 | 1D9h | DebugCtl | W | 0076:3 | Tidak ditukar selama virtualisasi LBR mati (0B8h bit 0 dipaku 0) |
-| 200h–20Fh | MTRRphysBase/Mask 0–7 | W | 0080–0083, bit 1/3/5/7 | MTRR tidak direplikasi dan berlaku pada alamat fisik sistem, termasuk halaman LapisID |
-| 250h, 258h, 259h | MTRRfix64K/16K | W | 0094:1, 0096:1, 0096:3 | Sama |
-| 268h–26Fh | MTRRfix4K | W | 009A–009B, bit 1/3/5/7 | Sama |
-| 2FFh | MTRRdefType | W | 00BF:7 | Sama |
+| 200h–20Fh | MTRRphysBase/Mask 0–7 | R+W | 0080–0083, bit 0–7 | Tulis: MTRR tidak direplikasi dan berlaku pada alamat fisik sistem, termasuk halaman LapisID. Baca: tulisan guest hanya memperbarui bayangan, jadi baca harus mengembalikan bayangan itu (§16.4, R5) |
+| 250h, 258h, 259h | MTRRfix64K/16K | R+W | 0094:0/1, 0096:0/1, 0096:2/3 | Sama |
+| 268h–26Fh | MTRRfix4K | R+W | 009A–009B, bit 0–7 | Sama |
+| 2FFh | MTRRdefType | R+W | 00BF:6/7 | Sama |
 | 38Dh, 38Fh | (PMU Intel) | R+W | 00E3:2/3, 00E3:6/7 | P3 `AUDIT_REQUIRED` |
 | 830h | ICR x2APIC | R+W | 020C:0/1 | Tulis: kewajiban INIT/SIPI. Baca: jalur self-NMI host menulis ICR |
 | C000_0080h | EFER | R+W | 0820:0/1 | Tulis: §3.1.7, dan VMRUN menolak SVME 0. Baca: SVME selalu 1 di guest |
@@ -290,7 +290,7 @@ Kolom akses berisi W, R atau R+W. Bila tertulis R+W, kolom B:b dibaca R/W.
 
 Batas range (0000:0, 07FF:7, 0800:0, 0FFF:7, 1000:0, 17FF:7) ikut dipaku, dan vektor reserved diperiksa oleh test image.
 
-Setiap byte di ketiga vektor MSR (000h–17FFh) memuat bit baca dan tulis empat MSR berurutan, dan tidak ada dari 25 byte lantai yang seluruh bitnya lantai. Karena itu pembersihan bit kelak selalu per bit, tidak per byte. Contoh byte lantai yang juga memuat bit di luar lantai:
+Setiap byte di ketiga vektor MSR (000h–17FFh) memuat bit baca dan tulis empat MSR berurutan. Sejak baca MTRR masuk lantai (§16.4, R5), enam dari 25 byte lantai seluruh bitnya lantai: 0080h–0083h dan 009Ah–009Bh, yaitu baca dan tulis pasangan MTRR variabel dan MTRRfix4K. Sembilan belas byte lainnya juga memuat bit di luar lantai. Karena itu pembersihan bit kelak tetap per bit, tidak per byte. Contoh byte lantai yang juga memuat bit di luar lantai:
 
 - 0006h: 18h–1Bh
 - 0076h: DebugCtl dan record LBR 1DBh (kelompok C)
@@ -1148,7 +1148,7 @@ Semua pemeriksaan terjadi sebelum tulisan pertama. Bila build gagal, region dan 
 
 Yang tidak dibuktikan:
 
-- **Routing.** Fungsi ini tidak memodelkan apakah sebuah alamat menuju DRAM atau MMIO (TOP_MEM, TOP_MEM2, IORR, RdMem/WrMem, §7.9), juga kombinasi routing dan tipe yang reserved di Table 7-13. Bit RdMem/WrMem fixed range tidak ditafsirkan dan tidak dibandingkan. Bit itu hanya terbaca selama MtrrFixDramModEn diset, dan gate membolehkan nilai itu berbeda antar LP.
+- **Routing.** Fungsi ini tidak memodelkan apakah sebuah alamat menuju DRAM atau MMIO (TOP_MEM, TOP_MEM2, IORR, RdMem/WrMem, §7.9), juga kombinasi routing dan tipe yang reserved di Table 7-13. Zona DRAM/MMIO dari TOP_MEM, TOP_MEM2 dan IORR kini ditetapkan terpisah (§17). Bit RdMem/WrMem fixed range tidak ditafsirkan dan tidak dibandingkan. Bit itu hanya terbaca selama MtrrFixDramModEn diset, dan gate membolehkan nilai itu berbeda antar LP.
 - **Range sumber.** Fungsi hanya membentuk region dari range yang diberikan. Apa yang boleh dicapai guest adalah keputusan pemilik (§13.7).
 - **WC+.** WC guest di memori bertipe MTRR WP, WT atau WB menjadi WC+ (§13.3), sehingga berbeda dari native.
 - **Penggabungan.** `regions_check` tidak membuktikan bahwa region bersebelahan sudah digabung. Daftar yang lebih terpecah dari hasil build tetap lolos.
@@ -1156,7 +1156,7 @@ Yang tidak dibuktikan:
 
 ### 13.6 Kewajiban platform layer dan runtime
 
-- Di setiap LP, sebelum LapisID mengubah register mana pun, baca MTRRcap, MTRRdefType, kesebelas register fixed range, pasangan variabel 0..VCNT−1, TOP_MEM2 dan APIC_BASE. Register yang tidak ada dicatat 0, yaitu fixed range tanpa MTRRcap.FIX dan pasangan mulai VCNT. SYSCFG diambil dari capture gate SVM.
+- Di setiap LP, sebelum LapisID mengubah register mana pun, baca MTRRcap, MTRRdefType, kesebelas register fixed range, pasangan variabel 0..VCNT−1, TOP_MEM2 dan APIC_BASE, serta TOP_MEM dan IORR untuk zona (§17.9). Register yang tidak ada dicatat 0, yaitu fixed range tanpa MTRRcap.FIX dan pasangan mulai VCNT. SYSCFG diambil dari capture gate SVM.
 - Bangun peta setelah gate `OK`, dari capture LP yang sama yang diterima gate. Sejak §15 `check_launch` membangunnya sendiri dari bukti platform, sehingga pemanggil cukup menyerahkan capture itu.
 - Muat PAT host yang diberikan ke build region di setiap LP sebelum VMRUN pertama, dengan PA0 = WB (§9.5). PAT itu tidak diubah selama LP mana pun dapat menjalankan guest.
 - Tulisan guest ke MTRR, SYSCFG, TOP_MEM2, IORR dan APIC_BASE tetap di-intercept (lantai §8.4). Perubahan tipe atau halaman APIC setelah build membatalkan peta dan daftar region, sedangkan NPT desain B tidak berubah setelah launch (§9.4 langkah 5). Handler tulisan itu belum ada (§13.7).
@@ -1482,7 +1482,7 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
 - **R3 Zona.**
   - SYSCFG.MtrrVarDramEn harus 1, atau hasilnya `AUDIT_REQUIRED`.
   - Zona DRAM adalah [0, TOP_MEM), ditambah [4 GiB, TOP_MEM2) bila MtrrTom2En = 1. Zona MMIO adalah sisa [0, 2^lebar).
-  - Bit 20–21 SYSCFG, TOP_MEM, TOP_MEM2, IORR dan C001_0058h harus sama di setiap LP, atau hasilnya `AUDIT_REQUIRED`.
+  - Bit 20–21 SYSCFG, TOP_MEM, TOP_MEM2, IORR dan C001_0058h harus sama di setiap LP, atau hasilnya `AUDIT_REQUIRED`. Implementasinya (§17.5) membandingkan batas zona hasil turunan, bukan nilai mentah.
   - Pasangan IORR dengan V = 1 memberi `AUDIT_REQUIRED`, karena routing itu tidak dimodelkan.
   - Deskriptor yang melintasi batas zona dipecah di batas itu.
 - **R4 Kelas RAM.**
@@ -1829,8 +1829,8 @@ Tidak ada yang dijalankan sekarang. Setiap butir memerlukan persetujuan khusus s
 
 Langkah 1 sampai 3 tidak menunggu pemilik.
 
-1. **Capture register zona.** Tambahkan TOP_MEM dan IORR, lalu periksa MtrrVarDramEn, keseragaman dan IORR V = 0, dan tetapkan batas zona DRAM/MMIO (R2 per LP, R3). C001_0058h menunggu PPR 56214.
-2. **Lantai MSRPM untuk baca MTRR** (D3 R5).
+1. **Capture register zona.** Tambahkan TOP_MEM dan IORR, lalu periksa MtrrVarDramEn, keseragaman dan IORR V = 0, dan tetapkan batas zona DRAM/MMIO (R2 per LP, R3). C001_0058h menunggu PPR 56214. Selesai host-side di §17.
+2. **Lantai MSRPM untuk baca MTRR** (D3 R5). Selesai di §17.7.
 3. **Pengklasifikasi memory map.** Memory map dipetakan menjadi range sumber untuk RAM, FIRMWARE_DATA, LEGACY dan LOW_MMIO, ditambah potongan yang tidak bergantung pada catatan platform. Penolakan memory map R13 termasuk di sini.
 4. **Format catatan platform dan pencocokannya.** Data nyatanya butuh tindakan pemilik 2–4, tetapi formatnya dapat diuji dengan data sintetis.
 5. **CONFIG dan PORT_ALIAS**, setelah §8.8 diputuskan dan PPR 56214 diperiksa.
@@ -1857,3 +1857,123 @@ Langkah 1 sampai 3 tidak menunggu pemilik.
 - **Lain-lain:**
   - angka TLB Zen 3 untuk leaf 2 MiB;
   - apakah firmware mengunci register peta alamat Data Fabric di extended config space.
+
+## 17. Langkah 4 (desain B) — zona DRAM/MMIO dan lantai baca MTRR (`src/vmm/svm/memory_zones.{h,c}`, `src/vmm/svm/permission_maps.h`)
+
+Bagian ini mengerjakan langkah 1 dan 2 dari §16.7. Semuanya host-side. Tidak ada RDMSR atau WRMSR, tidak ada NPT yang dipublikasikan, dan zona belum diikat ke `check_launch`. Pengikatan itu menunggu pengklasifikasi memory map (langkah 3), karena zona sendiri tidak menghasilkan region NPT.
+
+### 17.1 Celah yang ditutup
+
+- **Routing DRAM/MMIO (D1, R2 dan R3).** Pengklasifikasi memory map membutuhkan zona DRAM dan MMIO sebelum dapat menilai deskriptor mana pun. Capture belum memuat TOP_MEM dan IORR, dan belum ada yang memeriksa MtrrVarDramEn, bit V IORR, atau keseragaman register zona antar LP. Peta MTRR (§13.5) memang tidak memodelkan routing.
+- **Baca MTRR (D3, R5).** Tulisan guest ke MTRR hanya memperbarui bayangan, jadi baca guest harus mengembalikan bayangan itu. Sebelumnya lantai hanya memuat tulisan MTRR.
+
+### 17.2 Sumber
+
+| Fakta | APM Vol. 2 (24593) rev. 3.46 |
+|---|---|
+| SYSCFG (C001_0010h): MtrrVarDramEn (bit 20) menyalakan TOP_MEM dan IORR variabel, MtrrTom2En (bit 21) menyalakan TOP_MEM2. Selama bitnya 0, registernya mati | §3.2.1, Gambar 3-11 |
+| Memori sistem menerima akses dari 0 sampai TOP_MEM − 1 dan dari 1_0000_0000h sampai TOP_MEM2 − 1. Sisanya MMIO. Bila register top-of-memory mati, akses default ke MMIO | §7.9.4 |
+| TOP_MEM (C001_001Ah) dan TOP_MEM2 (C001_001Dh) memuat alamat selaras 8 MiB di bit 51:23. Bit lain reserved dan diabaikan | Gambar 7-18 |
+| IORRBase n (C001_0016h + 2n) dan IORRMask n (C001_0017h + 2n), n = 0 dan 1: PhysBase/PhysMask bit 51:12, RdMem bit 4, WrMem bit 3, V bit 11 di mask. Bit lain diabaikan | §7.9.2, Gambar 7-15 dan 7-16 |
+| IORR yang tumpang tindih bergantung implementasi | §7.9.3 |
+
+### 17.3 Capture
+
+`lapisid_mtrr_lp_capture` mendapat tiga field setelah `apic_base`: `top_mem`, `iorr_base[2]` dan `iorr_mask[2]`. Ukurannya naik dari 248 ke 288 byte. Peta MTRR tidak membaca field baru itu. Konstanta baru di `mtrr_map.h`: `LAPISID_MSR_IORR_BASE0`, `LAPISID_MSR_TOP_MEM`, `LAPISID_IORR_COUNT`, `LAPISID_IORR_MASK_VALID` dan `LAPISID_SYSCFG_MTRR_VAR_DRAM_EN`.
+
+### 17.4 API dan urutan
+
+| Fungsi | Isi |
+|---|---|
+| `lapisid_memory_zones_build` | Menetapkan zona dari capture setiap LP. Hasilnya `dram_low_end` (TOP_MEM[51:23]) dan `dram_high_end` (TOP_MEM2[51:23] dengan MtrrTom2En, selain itu 4 GiB), ditambah lebar fisik dan jumlah LP capability. 32 byte tanpa padding |
+| `lapisid_memory_zones_check` | Memeriksa ulang bahwa zona dapat ditulis build: built 1, reserved 0, lebar 1..52, jumlah LP 1..4096, `dram_low_end` selaras 8 MiB dan paling tinggi min(4 GiB, 2^lebar), `dram_high_end` selaras 8 MiB, paling rendah 4 GiB dan paling tinggi max(4 GiB, 2^lebar) |
+| `lapisid_memory_zone_at` | Zona satu alamat dan akhir segmennya, yaitu alamat pertama sesudahnya yang berada di zona lain, atau 2^lebar. Segmen kosong menggabungkan tetangganya |
+
+Build memeriksa dalam urutan ini, dan kegagalan pertama menentukan status dan laporan:
+
+1. Pointer NULL: `INVALID_ARGUMENT`.
+2. Capability yang tidak lolos `lapisid_svm_capability_check`: `UNSUPPORTED`.
+3. Jumlah capture tidak sama dengan jumlah LP capability, atau `*zones` tumpang tindih dengan input: `INVALID_ARGUMENT`.
+4. Per LP menurut urutan indeks, semuanya `AUDIT_REQUIRED` dengan LP itu:
+   - a. MtrrVarDramEn 0 (`TOP_MEM_DISABLED`);
+   - b. TOP_MEM[51:23] di atas 4 GiB atau di atas 2^lebar (`TOP_MEM_INVALID`);
+   - c. dengan MtrrTom2En: TOP_MEM2[51:23] di bawah 4 GiB atau di atas 2^lebar (`TOP_MEM2_INVALID`);
+   - d. bit V pasangan IORR 0, lalu pasangan 1 (`IORR_ENABLED`);
+   - e. mulai LP 1: `dram_low_end` atau `dram_high_end` berbeda dari LP 0 (`NOT_UNIFORM`).
+
+`*zones` hanya ditulis pada `OK`. `report` boleh NULL. Bila tidak NULL, `report` ditulis pada setiap return, kecuali bila tumpang tindih dengan input atau `*zones`. Pemeriksaan itu mendahului langkah 1, jadi `report` yang tumpang tindih tidak ditulis walaupun ada input NULL, dan hasilnya `INVALID_ARGUMENT`. Field yang tidak menentukan zona tidak dibaca: TOP_MEM2 selama MtrrTom2En 0, field pasangan IORR dengan V 0, dan bit TOP_MEM/TOP_MEM2 di luar 51:23.
+
+### 17.5 Keseragaman: batas zona, bukan nilai mentah
+
+R3 (§16.2) menulis bahwa bit 20–21 SYSCFG, TOP_MEM, TOP_MEM2 dan IORR harus sama di setiap LP. Implementasinya membandingkan batas zona hasil turunan, seperti peta MTRR membandingkan tipe (§13.4). Alasannya:
+
+- NPT dibangun sekali dari zona, jadi yang harus seragam adalah routing-nya.
+- Di jalur launch, gate SVM berjalan atas capture yang sama (§15) dan sudah mewajibkan SYSCFG sama di setiap LP, kecuali bit 19. Bit 20–21 karena itu tetap sama.
+- Bit di luar 51:23 dan field pasangan IORR dengan V 0 tidak mengubah routing.
+
+Nilai yang dilihat guest lewat RDMSR register ini ditentukan handler. Selama MSRPM berisi FFh di setiap byte, bacanya selalu exit. Lantai §8.4 hanya memuat tulisan untuk register ini, jadi pelewatan baca kelak memerlukan audit sendiri, termasuk keseragaman nilai mentah.
+
+C001_0058h (MmioCfgBaseAddr), yang juga disebut R2 dan R3, belum di-capture. Layout-nya menunggu PPR 56214.
+
+### 17.6 Lebar alamat
+
+- Zona mencakup [0, 2^lebar fisik), sama dengan peta MTRR (§13.8), juga ketika SME mengurangi lebar efektif. NPT space menolak setiap region yang berakhir di atas min(lebar efektif, lebar guest, 48) (`npt_space.h`). Karena itu bagian zona di atas lebar itu tidak memetakan apa pun.
+- Dengan lebar 32 atau kurang tidak ada DRAM di atas 4 GiB. MtrrTom2En hanya diterima bila TOP_MEM2 tepat 4 GiB pada lebar 32, dan selalu ditolak pada lebar di bawah 32.
+- `lapisid_memory_zone_at` tidak menguji limit terhadap 4 GiB. Alamat selalu di bawah limit, dan selama limit paling tinggi 4 GiB, check hanya mengizinkan `dram_high_end` = 4 GiB. `dram_low_end` mencapai 4 GiB hanya bila limit juga mencapainya.
+
+### 17.7 Lantai baca MTRR (D3, R5)
+
+Lantai mendapat 28 bit baca, yaitu baca 200h–20Fh, 250h, 258h, 259h, 268h–26Fh dan 2FFh. Tabel dan paragraf byte bersama di §8.4 sudah diperbarui. Enam byte kini seluruhnya lantai: 0080h–0083h dan 009Ah–009Bh. `lapisid_svm_msrpm_check` tetap mewajibkan FFh di setiap byte, jadi lantai adalah kontrak untuk peta kelak. Test memaku posisi setiap bit menurut rumus APM dan memastikan pembersihan bit itu ditolak.
+
+### 17.8 Yang dibuktikan dan yang tidak
+
+`OK` dari build berarti:
+
+- MtrrVarDramEn menyala di setiap LP, dan tidak ada IORR yang aktif;
+- TOP_MEM dan TOP_MEM2 setiap LP berada dalam batasnya;
+- batas zona sama di setiap LP.
+
+Yang tidak dibuktikan:
+
+- **Capture sama dengan hardware.** Tidak ada RDMSR, dan platform layer belum ada.
+- **Routing IORR.** Routing itu tidak dimodelkan, jadi IORR yang aktif ditolak.
+- **Routing fixed range di bawah 1 MiB** (RdMem/WrMem) tidak dimodelkan. R6 memetakan seluruh 1 MiB pertama sebagai satu kelas, apa pun routing-nya.
+- **TOP_MEM 0 diterima.** Seluruh [0, 4 GiB) menjadi MMIO. Pengklasifikasi (langkah 3) wajib menolak deskriptor RAM di zona MMIO (R13).
+- **Cakupan instance MSR.** Belum diketahui apakah TOP_MEM, TOP_MEM2 dan IORR per core atau per thread di Model 21h (§16.8). Capture tetap diambil per LP.
+- **Launch.** Zona belum diperiksa `check_launch`.
+
+### 17.9 Kewajiban platform layer dan runtime
+
+- Di setiap LP (ProcessorNumber i, §10.5), baca TOP_MEM (C001_001Ah) dan IORRBase/Mask 0–1 (C001_0016h–0019h) bersama register MTRR lain (§13.6), sebelum LapisID mengubah register mana pun. SYSCFG diambil dari capture gate SVM.
+- Tulisan guest ke SYSCFG, TOP_MEM, TOP_MEM2 dan IORR tetap di-intercept (lantai §8.4). Handler-nya harus menolak setiap perubahan routing, karena NPT desain B tidak berubah setelah launch. Handler itu belum ada.
+- Baca guest ke MTRR tetap di-intercept dan dijawab dari bayangan (§16.4). Handler bayangan adalah langkah 6 §16.7.
+
+### 17.10 Bukti
+
+- **Test.** Fungsi baru `test_memory_zones`. Jumlah `REQUIRE` naik dari 2691 ke 2850, dan fungsi test dari 56 ke 57. Yang diuji:
+  - fixture (TOP_MEM 3,25 GiB, TOP_MEM2 17 GiB, kedua IORR 0) dengan input yang tidak berubah, dan setiap tepi keempat segmennya dari kedua sisi;
+  - nilai mentah yang berbeda antar LP tanpa mengubah zona: bit di luar 51:23, field IORR dengan V 0, dan MtrrFixDramModEn;
+  - MtrrTom2En 0 (TOP_MEM2 tidak dibaca), dan LP dengan MtrrTom2En serta TOP_MEM2 4 GiB yang routing-nya sama;
+  - batas TOP_MEM 0 dan 4 GiB, serta TOP_MEM2 4 GiB dan 2^48;
+  - setiap alasan pada LP yang memilikinya, urutan 4a–4e, dan urutan antar LP;
+  - lebar 52 (TOP_MEM2 000F_FFFF_FF80_0000h, setiap bit 51:23 adalah bit alamat), 40, 32 dan 31;
+  - SME dengan lebar efektif 43: zona tetap 48 bit, dan TOP_MEM2 di 2^44 diterima;
+  - argumen: setiap NULL, NULL dengan jumlah terbesar, capability, jumlah 1 dan 3;
+  - penempatan: output di atas setiap input, report di atas input atau output, output 8 byte di bawah capture yang ditimpanya, report 4 byte di bawah output, report yang menimpa capability bersama input NULL, serta penempatan bersebelahan yang tetap lolos;
+  - check di setiap batas, termasuk lebar 0 dengan zona (0, 4 GiB) yang hanya ditolak batas lebar, dan lebar 1;
+  - `zone_at`: penggabungan segmen kosong dan setiap penolakan tanpa tulisan.
+
+  `test_svm_msrpm_floor` mendapat 28 entri baca MTRR.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_zones.py`, di luar repo. Ada 91 mutan atas `memory_zones.c`: 23 untuk aturan per LP, 25 untuk build, 16 untuk check, 18 untuk `zone_at`, 6 untuk helper overlap dan report, serta 3 untuk urutan. Di Clang 16.0.6 dan GCC 13.2.0 verdict-nya identik: 90 mati (`run19-zones.txt`, `run19-zones-gcc.txt`).
+  - Yang bertahan hanya Z87, yang menghapus pemeriksaan ukuran nol di helper overlap. Mutan ini diprediksi ekuivalen sebelum run (`run19-zones-predictions.txt`). Tanpa pemeriksaan itu, range kosong dianggap overlap hanya bila dimulai di dalam range lain, dan tidak ada test yang memberi jumlah 0.
+  - Lima mutan mati karena crash, sesuai prediksi: tiga input NULL di build dan dua output NULL di `zone_at`.
+  - Z25 menganggap input NULL sebagai range di 0. Mutan ini mati sesuai prediksi, tetapi bergantung pada lingkungan, seperti MT64 di §13.8.
+  - **Celah test direproduksi.** Sembilan mutan diprediksi hanya mati oleh test yang ditambahkan di potongan ini. Kesembilannya dijalankan pada salinan yang keempat blok test barunya dibuang (`run19-zones-oldtests.txt`, `run19-zones-oldtests-gcc.txt`). Di GCC kesembilannya bertahan. Di Clang delapan bertahan, dan Z86 mati. Z86 menganggap range yang bersebelahan dari bawah sebagai overlap, dan Clang menaruh variabel lokal `got` tepat 4 byte di bawah `got_end` di `zone_is`. Jadi kematian itu bergantung pada tata letak stack, dan prediksi untuk Z86 meleset. Test baru dengan struct statis mematikannya di kedua compiler (`run19-zones-analysis.txt`).
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 17.11 Risiko terbuka
+
+- **Platform layer belum ada.** Belum ada yang membaca TOP_MEM, TOP_MEM2, IORR dan SYSCFG di setiap LP.
+- **PPR 56214** belum diperiksa: C001_0058h dan cakupan instance MSR.
+- **Test memakai dua LP**, seperti di §13.9.
+- **Zona belum di launch.** Pengikatannya menunggu pengklasifikasi memory map.

@@ -51,11 +51,13 @@
  * Section 15.25.9: under nested paging the MTRRs apply to system physical
  * addresses only, and there are no guest MTRRs.
  *
- * Not modelled, and not checked: where an address is routed (system memory
- * or memory-mapped I/O through TOP_MEM, TOP_MEM2, the IORRs and RdMem/WrMem;
- * sections 7.9.1 to 7.9.4), the reserved routing and type combinations of
- * Table 7-13, and PAT (npt_regions.h chooses the host PAT index). The
- * fixed-range RdMem/WrMem bits are read only on an LP whose
+ * Not modelled here, and not checked: where an address is routed (system
+ * memory or memory-mapped I/O through TOP_MEM, TOP_MEM2, the IORRs and
+ * RdMem/WrMem; sections 7.9.1 to 7.9.4), the reserved routing and type
+ * combinations of Table 7-13, and PAT (npt_regions.h chooses the host PAT
+ * index). memory_zones.h decides the routing from TOP_MEM, TOP_MEM2 and the
+ * IORRs of the same captures; this module reads none of TOP_MEM and the
+ * IORRs. The fixed-range RdMem/WrMem bits are read only on an LP whose
  * MtrrFixDramModEn is set, which the SVM gate allows to differ between LPs,
  * so they are neither interpreted nor compared.
  *
@@ -75,6 +77,8 @@
 #define LAPISID_MSR_MTRR_FIX4K_C0000 0x00000268u /* to F8000: 26Fh */
 #define LAPISID_MSR_PAT 0x00000277u
 #define LAPISID_MSR_MTRR_DEF_TYPE 0x000002FFu
+#define LAPISID_MSR_IORR_BASE0 0xC0010016u /* base n: C001_0016h + 2n, mask n: C001_0017h + 2n */
+#define LAPISID_MSR_TOP_MEM 0xC001001Au
 #define LAPISID_MSR_TOP_MEM2 0xC001001Du
 
 #define LAPISID_MEMORY_TYPE_UC 0x00u
@@ -87,6 +91,7 @@
 #define LAPISID_MTRR_FIXED_COUNT 11u
 #define LAPISID_MTRR_FIXED_RANGES 88u
 #define LAPISID_MTRR_VARIABLE_MAX 8u
+#define LAPISID_IORR_COUNT 2u             /* section 7.9.2: pairs 0 and 1 */
 /* 88 fixed ranges, two ends per variable range, 4 GBytes and TOP_MEM2
  * bound the number of runs to 107. */
 #define LAPISID_MTRR_MAX_RUNS 128u
@@ -97,6 +102,8 @@
 #define LAPISID_MTRR_DEF_TYPE_FE (UINT64_C(1) << 10)
 #define LAPISID_MTRR_DEF_TYPE_E (UINT64_C(1) << 11)
 #define LAPISID_MTRR_MASK_VALID (UINT64_C(1) << 11)
+#define LAPISID_IORR_MASK_VALID (UINT64_C(1) << 11)
+#define LAPISID_SYSCFG_MTRR_VAR_DRAM_EN (UINT64_C(1) << 20)
 #define LAPISID_SYSCFG_MTRR_TOM2_EN (UINT64_C(1) << 21)
 #define LAPISID_SYSCFG_TOM2_FORCE_MEM_TYPE_WB (UINT64_C(1) << 22)
 #define LAPISID_APIC_BASE_BSC (UINT64_C(1) << 8)
@@ -104,7 +111,8 @@
 #define LAPISID_APIC_BASE_AE (UINT64_C(1) << 11)
 
 /* Values one LP returned, index i of the array being LP i, as for the SVM
- * gate's captures (svm_capability.h); SYSCFG is taken from those. */
+ * gate's captures (svm_capability.h); SYSCFG is taken from those. TOP_MEM
+ * and the IORRs are read by memory_zones.h only. 288 bytes, no padding. */
 typedef struct {
     uint64_t mtrr_cap;                               /* 0FEh */
     uint64_t mtrr_def_type;                          /* 2FFh */
@@ -113,6 +121,9 @@ typedef struct {
     uint64_t variable_mask[LAPISID_MTRR_VARIABLE_MAX]; /* 201h + 2n */
     uint64_t top_mem2;                               /* C001_001Dh */
     uint64_t apic_base;                              /* 01Bh */
+    uint64_t top_mem;                                /* C001_001Ah */
+    uint64_t iorr_base[LAPISID_IORR_COUNT];          /* C001_0016h + 2n */
+    uint64_t iorr_mask[LAPISID_IORR_COUNT];          /* C001_0017h + 2n */
 } lapisid_mtrr_lp_capture;
 
 /* One run of equal memory type: [start, the next run's start), the last run

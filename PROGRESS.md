@@ -1488,3 +1488,84 @@ Urutan host-side ada di `docs/18` §16.7:
 7. tahap IOMMU.
 
 Hal yang belum diverifikasi ada di §16.8.
+
+## Langkah 4 (desain B) — zona DRAM/MMIO dan lantai baca MTRR (2026-12-17)
+
+Potongan ini mengerjakan langkah 1 dan 2 urutan host-side `docs/18` §16.7, yaitu capture register zona dan lantai MSRPM untuk baca MTRR. Keduanya tidak menunggu pemilik. Rincian di `docs/18` §17.
+
+### Pemeriksaan sebelum perubahan
+
+- **Kode yang dibaca:** `mtrr_map.{h,c}` (struct capture, pola report dan overlap, keseragaman tipe), `svm_capability.{h,c}` (aturan keseragaman SYSCFG, lebar fisik dan efektif, `lapisid_svm_capability_check` untuk NULL), `npt_space.{h,c}` (`address_bits`, penolakan alamat di atas lebar efektif, binding ledger), `permission_maps.{h,c}` (MSRPM FFh di setiap byte, komentar lantai), serta fixture MTRR, gate dan lantai di `test_native.c`.
+- **Sumber:** APM Vol. 2 rev. 3.46 §3.2.1, §7.9.2–§7.9.4, Gambar 7-15, 7-16 dan 7-18, dari ekstrak lokal yang sama dengan potongan sebelumnya.
+- **Selisih dengan R3 (§16.2).** R3 menulis bahwa nilai mentah register zona harus sama di setiap LP. Peta MTRR (§13.4) membandingkan hasil turunan, dan gate SVM sudah mewajibkan SYSCFG seragam kecuali bit 19. Implementasi mengikuti peta MTRR, dan R3 diberi penunjuk ke §17.5.
+
+### Yang diimplementasikan
+
+- **`src/vmm/svm/mtrr_map.h`.** Field capture `top_mem`, `iorr_base[2]` dan `iorr_mask[2]` (248 → 288 byte), serta konstanta MSR dan bit baru. Peta MTRR tidak membacanya.
+- **`src/vmm/svm/memory_zones.{h,c}` (baru).** `lapisid_memory_zones_build`, `lapisid_memory_zones_check` dan `lapisid_memory_zone_at`. Urutan dan alasan ada di `docs/18` §17.4.
+- **`src/vmm/svm/permission_maps.h`.** Komentar lantai memindahkan MTRR dari "writes" ke "both", dengan alasan D3 R5.
+- **`tools/test-native.sh`, `tools/test-native-msvc-target.sh`, `tools/compile-check.sh`.** `memory_zones.c` ditambahkan.
+- **`tests/unit/test_native.c`.** Fungsi baru `test_memory_zones` dan 28 entri baca MTRR di `test_svm_msrpm_floor`. Fixture MTRR kini memuat TOP_MEM 3,25 GiB.
+- **Dokumen.** `docs/18`: judul, status, tabel dan paragraf byte bersama §8.4, penunjuk di §13.5, §13.6, §16.2 R3 dan §16.7, serta §17 baru. `CHECKPOINT.md`: butir selesai dan butir berikutnya.
+
+### Celah dan penyederhanaan yang ditemukan sebelum mutasi
+
+Analisis mutan sebelum run menemukan enam celah test. Semuanya ditutup sebelum prediksi ditulis:
+
+- **Lebar 0.** Kasus lama memakai low 3,25 GiB, yang sudah ditolak `low > limit`. Zona (0, 4 GiB) pada lebar 0 lolos setiap aturan lain, jadi kini hanya batas lebar yang menolaknya. Lebar 1 ditambahkan sebagai batas yang diterima.
+- **Bit 51.** Tidak ada TOP_MEM2 yang memakai bit 51, sehingga mask tanpa bit 51 akan lolos. Test lebar 52 memakai TOP_MEM2 000F_FFFF_FF80_0000h.
+- **Lebar efektif.** Tidak ada test SME. Test baru memakai lebar efektif 43 dan memaku bahwa zona memakai lebar fisik.
+- **Cabang `y - x` helper overlap.** Semua kasus alias dimulai di alamat yang sama, jadi cabang itu tidak pernah benar. Test baru menaruh output 8 byte di bawah capture dan report 4 byte di bawah output, mengikuti pola "overlap dari bawah" test gate SVM.
+- **Penempatan bersebelahan.** Report dan output tepat di belakang capture, serta report tepat di bawah output, kini harus lolos.
+- **Report sebelum NULL.** Report yang menimpa capability bersama input NULL kini harus ditolak tanpa tulisan.
+
+Dua syarat `limit > 4 GiB` dan variabel `low_mmio_end` di `lapisid_memory_zone_at` ternyata tidak mengubah hasil, karena check hanya mengizinkan `dram_high_end` = 4 GiB bila limit paling tinggi 4 GiB dan alamat selalu di bawah limit. Ketiganya dibuang, dan komentar fungsi menjelaskan alasannya. Test lama dan baru lulus sebelum dan sesudah penyederhanaan.
+
+### Bukti
+
+- **Test.** Jumlah `REQUIRE` naik dari 2691 ke 2850, dan fungsi test dari 56 ke 57. Test Python tetap 112. Kasus ada di `docs/18` §17.10.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_zones.py`, di luar repo. Prediksi ditulis sebelum run (`run19-zones-predictions.txt`). Ada 91 mutan atas `memory_zones.c`. Di Clang 16.0.6 dan GCC 13.2.0 verdict-nya identik: 90 mati (`run19-zones.txt`, `run19-zones-gcc.txt`).
+  - Satu-satunya yang bertahan, Z87, menghapus pemeriksaan ukuran nol di helper overlap. Mutan ini diprediksi ekuivalen.
+  - Lima mutan mati karena crash, sesuai prediksi: Z26, Z27, Z28, Z70 dan Z71.
+  - Z25 mati sesuai prediksi, tetapi bergantung pada lingkungan, seperti MT64.
+  - **Reproduksi celah.** Sembilan mutan yang diprediksi hanya mati oleh test baru dijalankan pada salinan tanpa keempat blok test baru, dengan kode yang sama. Di GCC kesembilannya bertahan. Di Clang delapan bertahan, dan Z86 mati karena tata letak stack di `zone_is`. Prediksi untuk Z86 meleset (`run19-zones-analysis.txt`). Salinan itu dihapus setelah run.
+- **Privasi.** Semua nilai di test sintetis. Tidak ada evidence lab yang dibaca untuk potongan ini.
+
+### Risiko dan belum diimplementasikan
+
+- Platform layer yang membaca TOP_MEM, TOP_MEM2, IORR dan SYSCFG di setiap LP belum ada.
+- C001_0058h dan cakupan instance MSR menunggu PPR 56214.
+- Zona belum diperiksa `check_launch`. Pengikatannya menunggu pengklasifikasi memory map (langkah 3 §16.7), karena zona sendiri tidak menghasilkan region.
+- Handler tulisan SYSCFG/TOP_MEM/TOP_MEM2/IORR dan handler bayangan MTRR belum ada.
+- IOIO_PROT (§8.8), `migrate-v1` untuk bundle lab dan tindakan pemilik §16.6 masih menunggu pemilik.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Kesembilan file live lama yang berubah dicadangkan ke `lapisid-work/live_backup_31` beserta SHA-256-nya. Checksum itu diperiksa terhadap cadangan dan terhadap live sebelum penyalinan, dan hasilnya OK untuk 9 file.
+- Kesebelas file potongan ini disalin: sembilan berubah dan dua baru (`src/vmm/svm/memory_zones.{h,c}`). `diff -rq` (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 112 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |

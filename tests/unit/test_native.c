@@ -13,6 +13,7 @@
 #include "../../src/vmm/svm/vmcb.h"
 #include "../../src/vmm/svm/npt_space.h"
 #include "../../src/vmm/svm/npt_regions.h"
+#include "../../src/vmm/svm/memory_zones.h"
 #include "../../src/vmm/svm/permission_maps.h"
 #include "../../src/vmm/vmexit/dispatch_policy.h"
 #include "../../src/vmm/vmexit/latency_policy.h"
@@ -4908,6 +4909,22 @@ static int test_svm_msrpm_floor(void)
         {0xc0010117u, 0, 0x1045, 6}, /* VM_HSAVE_PA */
         {0xc0000104u, 0, 0x0841, 0}, /* TSC Ratio */
         {0x00000830u, 0, 0x020c, 0}, /* x2APIC ICR */
+        /* MTRRs: guest reads return the shadow (docs/18 section 16.4, R5) */
+        {0x00000200u, 0, 0x0080, 0}, {0x00000201u, 0, 0x0080, 2},
+        {0x00000202u, 0, 0x0080, 4}, {0x00000203u, 0, 0x0080, 6},
+        {0x00000204u, 0, 0x0081, 0}, {0x00000205u, 0, 0x0081, 2},
+        {0x00000206u, 0, 0x0081, 4}, {0x00000207u, 0, 0x0081, 6},
+        {0x00000208u, 0, 0x0082, 0}, {0x00000209u, 0, 0x0082, 2},
+        {0x0000020au, 0, 0x0082, 4}, {0x0000020bu, 0, 0x0082, 6},
+        {0x0000020cu, 0, 0x0083, 0}, {0x0000020du, 0, 0x0083, 2},
+        {0x0000020eu, 0, 0x0083, 4}, {0x0000020fu, 0, 0x0083, 6},
+        {0x00000250u, 0, 0x0094, 0}, /* MTRRfix64K_00000 */
+        {0x00000258u, 0, 0x0096, 0}, {0x00000259u, 0, 0x0096, 2},
+        {0x00000268u, 0, 0x009a, 0}, {0x00000269u, 0, 0x009a, 2},
+        {0x0000026au, 0, 0x009a, 4}, {0x0000026bu, 0, 0x009a, 6},
+        {0x0000026cu, 0, 0x009b, 0}, {0x0000026du, 0, 0x009b, 2},
+        {0x0000026eu, 0, 0x009b, 4}, {0x0000026fu, 0, 0x009b, 6},
+        {0x000002ffu, 0, 0x00bf, 6}, /* MTRRdefType */
         /* msr_policy AUDIT_REQUIRED, both accesses */
         {0x0000001bu, 0, 0x0006, 6},
         {0x0000038du, 0, 0x00e3, 2}, {0x0000038du, 1, 0x00e3, 3},
@@ -9810,6 +9827,7 @@ static void mtrr_test_lp(lapisid_mtrr_lp_capture *capture, uint64_t apic_base)
     capture->variable_mask[3] = UINT64_C(0x0000fffff8000800); /* 128 MBytes WC */
     capture->top_mem2 = UINT64_C(0x0000000440000000);         /* 17 GBytes */
     capture->apic_base = apic_base;
+    capture->top_mem = UINT64_C(0x00000000d0000000);          /* 3.25 GBytes */
 }
 
 /* LP 0 the BSP (APIC_BASE.BSC set), LP 1 an AP, both in xAPIC mode. */
@@ -10077,7 +10095,7 @@ static int test_mtrr_map_build(void)
     uint64_t end = 0;
     uint32_t i;
     REQUIRE(sizeof(lapisid_mtrr_run) == 16 && sizeof(lapisid_mtrr_map) == 2080 &&
-            sizeof(lapisid_mtrr_lp_capture) == 248 &&
+            sizeof(lapisid_mtrr_lp_capture) == 288 &&
             sizeof(lapisid_mtrr_map_report) == 8 &&
             sizeof(lapisid_npt_source_range) == 24);
     REQUIRE(mtrr_fixture(MTRR_TEST_SYSCFG, &capability) == 0);
@@ -11375,6 +11393,679 @@ static int test_npt_regions_check(void)
     return 0;
 }
 
+/* The MTRR fixture's zones: DRAM below 3.25 GBytes and from 4 to 17
+ * GBytes, memory-mapped I/O elsewhere. */
+#define ZONES_TEST_TOP_MEM UINT64_C(0x0d0000000)
+#define ZONES_TEST_TOP_MEM2 UINT64_C(0x440000000)
+#define ZONES_4G UINT64_C(0x100000000)
+#define ZONES_8M UINT64_C(0x800000)
+#define ZONES_SYSCFG_NO_TOM2 (MTRR_TEST_SYSCFG & \
+    ~(LAPISID_SYSCFG_MTRR_TOM2_EN | LAPISID_SYSCFG_TOM2_FORCE_MEM_TYPE_WB))
+
+static lapisid_memory_zones zones_test;
+
+/* One storage, so that an output can be placed over an input, or 8 bytes
+ * below one (shifted). */
+static union {
+    lapisid_svm_capability capability;
+    lapisid_svm_lp_capture svm[2];
+    lapisid_mtrr_lp_capture mtrr[2];
+    lapisid_memory_zones zones;
+    lapisid_memory_zones_report report;
+    uint64_t words[8];
+    struct {
+        uint64_t below;
+        lapisid_mtrr_lp_capture mtrr[2];
+    } shifted;
+} zones_alias;
+static unsigned char zones_alias_before[sizeof(zones_alias)];
+
+/* The MTRR fixture on both LPs, SYSCFG MTRR_TEST_SYSCFG on both. */
+static void zones_reset(void)
+{
+    mtrr_reset();
+    svm_captures[0].syscfg = MTRR_TEST_SYSCFG;
+    svm_captures[1].syscfg = MTRR_TEST_SYSCFG;
+}
+
+/* Both LPs' TOP_MEM and TOP_MEM2. */
+static void zones_tops(uint64_t top_mem, uint64_t top_mem2)
+{
+    mtrr_captures[0].top_mem = top_mem;
+    mtrr_captures[1].top_mem = top_mem;
+    mtrr_captures[0].top_mem2 = top_mem2;
+    mtrr_captures[1].top_mem2 = top_mem2;
+}
+
+/* Build succeeds with the OK report and writes exactly these zones, which
+ * pass lapisid_memory_zones_check. */
+static int zones_build_is(const lapisid_svm_capability *capability,
+                          uint64_t low_end, uint64_t high_end, uint32_t width)
+{
+    lapisid_memory_zones expected;
+    lapisid_memory_zones_report report;
+    memset(&expected, 0, sizeof(expected));
+    expected.dram_low_end = low_end;
+    expected.dram_high_end = high_end;
+    expected.physical_address_bits = width;
+    expected.logical_processor_count = 2;
+    expected.built = 1;
+    memset(&zones_test, 0xa5, sizeof(zones_test));
+    report.reason = (lapisid_memory_zones_reason)99;
+    report.logical_processor_index = 0;
+    REQUIRE(lapisid_memory_zones_build(capability, svm_captures, mtrr_captures,
+            2, &zones_test, &report) == LAPISID_STATUS_OK);
+    REQUIRE(report.reason == LAPISID_MEMORY_ZONES_OK &&
+            report.logical_processor_index == LAPISID_LP_INDEX_UNKNOWN);
+    REQUIRE(memcmp(&zones_test, &expected, sizeof(expected)) == 0);
+    REQUIRE(lapisid_memory_zones_check(&zones_test) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+/* Build fails with status, reason and LP, with and without a report, and
+ * writes nothing to the zones. */
+static int zones_build_fails(const lapisid_svm_capability *capability,
+                             uint32_t count, lapisid_status status,
+                             lapisid_memory_zones_reason reason, uint32_t lp)
+{
+    lapisid_memory_zones before;
+    lapisid_memory_zones_report report;
+    memset(&zones_test, 0x5a, sizeof(zones_test));
+    memcpy(&before, &zones_test, sizeof(before));
+    report.reason = (lapisid_memory_zones_reason)99;
+    report.logical_processor_index = UINT32_C(0x1234);
+    REQUIRE(lapisid_memory_zones_build(capability, svm_captures, mtrr_captures,
+            count, &zones_test, &report) == status);
+    REQUIRE(report.reason == reason && report.logical_processor_index == lp);
+    REQUIRE(memcmp(&zones_test, &before, sizeof(before)) == 0);
+    REQUIRE(lapisid_memory_zones_build(capability, svm_captures, mtrr_captures,
+            count, &zones_test, (lapisid_memory_zones_report *)0) == status);
+    REQUIRE(memcmp(&zones_test, &before, sizeof(before)) == 0);
+    return 0;
+}
+
+/* The fixture with one change fails as AUDIT_REQUIRED with reason at lp. */
+#define ZONES_FAILS(capability, change, reason, lp) do { \
+    zones_reset(); \
+    change; \
+    REQUIRE(zones_build_fails(capability, 2, LAPISID_STATUS_AUDIT_REQUIRED, \
+            reason, lp) == 0); \
+} while (0)
+
+/* lapisid_memory_zone_at gives zone and segment end at address. */
+static int zone_is(const lapisid_memory_zones *zones, uint64_t address,
+                   uint32_t zone, uint64_t end)
+{
+    uint32_t got = 99;
+    uint64_t got_end = 1;
+    REQUIRE(lapisid_memory_zone_at(zones, address, &got, &got_end) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(got == zone && got_end == end);
+    return 0;
+}
+
+/* lapisid_memory_zone_at refuses and writes neither output. */
+static int zone_refused(const lapisid_memory_zones *zones, uint64_t address,
+                        uint32_t *zone, uint64_t *end)
+{
+    uint32_t zone_before = 0;
+    uint64_t end_before = 0;
+    if (zone != (uint32_t *)0)
+        zone_before = *zone;
+    if (end != (uint64_t *)0)
+        end_before = *end;
+    REQUIRE(lapisid_memory_zone_at(zones, address, zone, end) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(zone == (uint32_t *)0 || *zone == zone_before);
+    REQUIRE(end == (uint64_t *)0 || *end == end_before);
+    return 0;
+}
+
+/* Zones as build would write them for two LPs. */
+static void zones_set(lapisid_memory_zones *zones, uint64_t low_end,
+                      uint64_t high_end, uint32_t width)
+{
+    memset(zones, 0, sizeof(*zones));
+    zones->dram_low_end = low_end;
+    zones->dram_high_end = high_end;
+    zones->physical_address_bits = width;
+    zones->logical_processor_count = 2;
+    zones->built = 1;
+}
+
+static int test_memory_zones(void)
+{
+    static const lapisid_memory_zones_reason absent =
+        LAPISID_MEMORY_ZONES_INVALID_ARGUMENT;
+    static struct {
+        lapisid_memory_zones_report report;
+        lapisid_memory_zones zones;
+    } report_below;
+    static struct {
+        lapisid_mtrr_lp_capture captures[2];
+        lapisid_memory_zones_report report;
+    } report_after;
+    static struct {
+        lapisid_mtrr_lp_capture captures[2];
+        lapisid_memory_zones zones;
+    } zones_after;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const uint64_t top52 = UINT64_C(1) << 52;
+    const uint64_t top48 = UINT64_C(1) << 48;
+    const uint64_t top44 = UINT64_C(1) << 44;
+    const uint64_t top40 = UINT64_C(1) << 40;
+    const uint64_t top33 = UINT64_C(1) << 33;
+    const uint64_t top31 = UINT64_C(1) << 31;
+    const uint64_t top_mem2_max = UINT64_C(0x000fffffff800000);
+    lapisid_svm_capability capability;
+    lapisid_svm_capability before;
+    lapisid_svm_capability bad;
+    lapisid_svm_capability w52;
+    lapisid_svm_capability w40;
+    lapisid_svm_capability w32;
+    lapisid_svm_capability w31;
+    lapisid_svm_capability sme;
+    lapisid_svm_lp_capture svm_before[2];
+    lapisid_memory_zones zones;
+    lapisid_memory_zones_report report;
+    union {
+        uint64_t wide;
+        uint32_t narrow[2];
+    } shared;
+    uint32_t zone = 7;
+    uint64_t end = 9;
+    uint32_t i;
+
+    REQUIRE(sizeof(lapisid_memory_zones) == 32 &&
+            sizeof(lapisid_memory_zones_report) == 8);
+    REQUIRE(LAPISID_MSR_TOP_MEM == 0xC001001Au &&
+            LAPISID_MSR_IORR_BASE0 == 0xC0010016u && LAPISID_IORR_COUNT == 2u &&
+            LAPISID_IORR_MASK_VALID == (UINT64_C(1) << 11) &&
+            LAPISID_SYSCFG_MTRR_VAR_DRAM_EN == (UINT64_C(1) << 20));
+
+    /* The fixture: MtrrVarDramEn and MtrrTom2En on both LPs, TOP_MEM 3.25
+     * GBytes, TOP_MEM2 17 GBytes, both IORR pairs 0. Inputs only read. */
+    REQUIRE(mtrr_fixture(MTRR_TEST_SYSCFG, &capability) == 0);
+    memcpy(&before, &capability, sizeof(before));
+    memcpy(svm_before, svm_captures, sizeof(svm_before));
+    memcpy(mtrr_captures_before, mtrr_captures, sizeof(mtrr_captures_before));
+    REQUIRE(zones_build_is(&capability, ZONES_TEST_TOP_MEM,
+            ZONES_TEST_TOP_MEM2, 48) == 0);
+    REQUIRE(memcmp(&capability, &before, sizeof(before)) == 0);
+    REQUIRE(memcmp(svm_captures, svm_before, sizeof(svm_before)) == 0);
+    REQUIRE(memcmp(mtrr_captures, mtrr_captures_before,
+            sizeof(mtrr_captures)) == 0);
+
+    /* Its four segments, each edge from both sides. */
+    REQUIRE(zone_is(&zones_test, 0, LAPISID_MEMORY_ZONE_DRAM,
+            ZONES_TEST_TOP_MEM) == 0);
+    REQUIRE(zone_is(&zones_test, ZONES_TEST_TOP_MEM - 1u,
+            LAPISID_MEMORY_ZONE_DRAM, ZONES_TEST_TOP_MEM) == 0);
+    REQUIRE(zone_is(&zones_test, ZONES_TEST_TOP_MEM, LAPISID_MEMORY_ZONE_MMIO,
+            ZONES_4G) == 0);
+    REQUIRE(zone_is(&zones_test, ZONES_4G - 1u, LAPISID_MEMORY_ZONE_MMIO,
+            ZONES_4G) == 0);
+    REQUIRE(zone_is(&zones_test, ZONES_4G, LAPISID_MEMORY_ZONE_DRAM,
+            ZONES_TEST_TOP_MEM2) == 0);
+    REQUIRE(zone_is(&zones_test, ZONES_TEST_TOP_MEM2 - 1u,
+            LAPISID_MEMORY_ZONE_DRAM, ZONES_TEST_TOP_MEM2) == 0);
+    REQUIRE(zone_is(&zones_test, ZONES_TEST_TOP_MEM2, LAPISID_MEMORY_ZONE_MMIO,
+            top48) == 0);
+    REQUIRE(zone_is(&zones_test, top48 - 1u, LAPISID_MEMORY_ZONE_MMIO,
+            top48) == 0);
+    REQUIRE(zone_refused(&zones_test, top48, &zone, &end) == 0);
+
+    /* Raw values that change no zone may differ between LPs: the ignored
+     * bits of TOP_MEM and TOP_MEM2, IORR fields while V is clear, and
+     * MtrrFixDramModEn. */
+    zones_reset();
+    mtrr_captures[1].top_mem |= UINT64_C(0xfff00000007fffff);
+    mtrr_captures[1].top_mem2 |= UINT64_C(0xfff00000007fffff);
+    mtrr_captures[1].iorr_base[0] = UINT64_C(0xffffffffffffffff);
+    mtrr_captures[1].iorr_mask[0] = ~LAPISID_IORR_MASK_VALID;
+    mtrr_captures[0].iorr_base[1] = UINT64_C(0x00000000c0000018);
+    mtrr_captures[0].iorr_mask[1] = UINT64_C(0x0000ffffc0000000);
+    svm_captures[1].syscfg |= LAPISID_SYSCFG_MTRR_FIX_DRAM_MOD_EN;
+    REQUIRE(zones_build_is(&capability, ZONES_TEST_TOP_MEM,
+            ZONES_TEST_TOP_MEM2, 48) == 0);
+
+    /* MtrrTom2En clear: TOP_MEM2 is not read, and everything from 4
+     * GBytes up is MMIO, one segment with the MMIO below 4 GBytes. An LP
+     * with MtrrTom2En and TOP_MEM2 at 4 GBytes routes the same. */
+    zones_reset();
+    svm_captures[0].syscfg = ZONES_SYSCFG_NO_TOM2;
+    svm_captures[1].syscfg = ZONES_SYSCFG_NO_TOM2;
+    mtrr_captures[0].top_mem2 = UINT64_C(0xffffffffffffffff);
+    mtrr_captures[1].top_mem2 = 0;
+    REQUIRE(zones_build_is(&capability, ZONES_TEST_TOP_MEM, ZONES_4G, 48) == 0);
+    REQUIRE(zone_is(&zones_test, ZONES_TEST_TOP_MEM, LAPISID_MEMORY_ZONE_MMIO,
+            top48) == 0);
+    REQUIRE(zone_is(&zones_test, ZONES_4G, LAPISID_MEMORY_ZONE_MMIO,
+            top48) == 0);
+    zones_reset();
+    svm_captures[1].syscfg = ZONES_SYSCFG_NO_TOM2;
+    mtrr_captures[0].top_mem2 = ZONES_4G;
+    REQUIRE(zones_build_is(&capability, ZONES_TEST_TOP_MEM, ZONES_4G, 48) == 0);
+
+    /* Bounds: TOP_MEM 0 and 4 GBytes, TOP_MEM2 4 GBytes and 2^48. */
+    zones_reset();
+    zones_tops(ZONES_4G, ZONES_TEST_TOP_MEM2);
+    REQUIRE(zones_build_is(&capability, ZONES_4G, ZONES_TEST_TOP_MEM2,
+            48) == 0);
+    REQUIRE(zone_is(&zones_test, 0, LAPISID_MEMORY_ZONE_DRAM,
+            ZONES_TEST_TOP_MEM2) == 0);
+    REQUIRE(zone_is(&zones_test, ZONES_4G - 1u, LAPISID_MEMORY_ZONE_DRAM,
+            ZONES_TEST_TOP_MEM2) == 0);
+    zones_tops(0, ZONES_TEST_TOP_MEM2);
+    REQUIRE(zones_build_is(&capability, 0, ZONES_TEST_TOP_MEM2, 48) == 0);
+    REQUIRE(zone_is(&zones_test, 0, LAPISID_MEMORY_ZONE_MMIO, ZONES_4G) == 0);
+    zones_tops(ZONES_TEST_TOP_MEM, ZONES_4G);
+    REQUIRE(zones_build_is(&capability, ZONES_TEST_TOP_MEM, ZONES_4G, 48) == 0);
+    REQUIRE(zone_is(&zones_test, ZONES_TEST_TOP_MEM, LAPISID_MEMORY_ZONE_MMIO,
+            top48) == 0);
+    zones_tops(ZONES_TEST_TOP_MEM, top48);
+    REQUIRE(zones_build_is(&capability, ZONES_TEST_TOP_MEM, top48, 48) == 0);
+    REQUIRE(zone_is(&zones_test, ZONES_4G, LAPISID_MEMORY_ZONE_DRAM,
+            top48) == 0);
+    REQUIRE(zone_is(&zones_test, top48 - 1u, LAPISID_MEMORY_ZONE_DRAM,
+            top48) == 0);
+    zones_tops(ZONES_4G, top48);
+    REQUIRE(zones_build_is(&capability, ZONES_4G, top48, 48) == 0);
+    REQUIRE(zone_is(&zones_test, 0, LAPISID_MEMORY_ZONE_DRAM, top48) == 0);
+
+    /* Each reason, at the LP that has it. */
+    ZONES_FAILS(&capability,
+        svm_captures[0].syscfg &= ~LAPISID_SYSCFG_MTRR_VAR_DRAM_EN,
+        LAPISID_MEMORY_ZONES_TOP_MEM_DISABLED, 0);
+    ZONES_FAILS(&capability,
+        svm_captures[1].syscfg &= ~LAPISID_SYSCFG_MTRR_VAR_DRAM_EN,
+        LAPISID_MEMORY_ZONES_TOP_MEM_DISABLED, 1);
+    ZONES_FAILS(&capability, mtrr_captures[1].top_mem = ZONES_4G + ZONES_8M,
+        LAPISID_MEMORY_ZONES_TOP_MEM_INVALID, 1);
+    ZONES_FAILS(&capability,
+        mtrr_captures[0].top_mem = UINT64_C(0x000fffffff800000),
+        LAPISID_MEMORY_ZONES_TOP_MEM_INVALID, 0);
+    ZONES_FAILS(&capability, mtrr_captures[1].top_mem2 = ZONES_4G - ZONES_8M,
+        LAPISID_MEMORY_ZONES_TOP_MEM2_INVALID, 1);
+    ZONES_FAILS(&capability, mtrr_captures[1].top_mem2 = 0,
+        LAPISID_MEMORY_ZONES_TOP_MEM2_INVALID, 1);
+    ZONES_FAILS(&capability, mtrr_captures[0].top_mem2 = top48 + ZONES_8M,
+        LAPISID_MEMORY_ZONES_TOP_MEM2_INVALID, 0);
+    ZONES_FAILS(&capability,
+        mtrr_captures[0].iorr_mask[0] = LAPISID_IORR_MASK_VALID,
+        LAPISID_MEMORY_ZONES_IORR_ENABLED, 0);
+    ZONES_FAILS(&capability,
+        mtrr_captures[1].iorr_mask[1] = UINT64_C(0x0000ffffc0000800),
+        LAPISID_MEMORY_ZONES_IORR_ENABLED, 1);
+    ZONES_FAILS(&capability, mtrr_captures[1].top_mem = UINT64_C(0xc0000000),
+        LAPISID_MEMORY_ZONES_NOT_UNIFORM, 1);
+    ZONES_FAILS(&capability,
+        mtrr_captures[1].top_mem2 = UINT64_C(0x400000000),
+        LAPISID_MEMORY_ZONES_NOT_UNIFORM, 1);
+    ZONES_FAILS(&capability, svm_captures[1].syscfg = ZONES_SYSCFG_NO_TOM2,
+        LAPISID_MEMORY_ZONES_NOT_UNIFORM, 1);
+    ZONES_FAILS(&capability, (svm_captures[0].syscfg = ZONES_SYSCFG_NO_TOM2,
+        mtrr_captures[0].top_mem2 = ZONES_4G),
+        LAPISID_MEMORY_ZONES_NOT_UNIFORM, 1);
+
+    /* Order: within an LP 4a to 4e, and every rule of an LP before the next
+     * LP. */
+    ZONES_FAILS(&capability,
+        (svm_captures[1].syscfg &= ~LAPISID_SYSCFG_MTRR_VAR_DRAM_EN,
+         mtrr_captures[1].top_mem = UINT64_C(0xffffffffffffffff),
+         mtrr_captures[1].top_mem2 = 0,
+         mtrr_captures[1].iorr_mask[0] = LAPISID_IORR_MASK_VALID),
+        LAPISID_MEMORY_ZONES_TOP_MEM_DISABLED, 1);
+    ZONES_FAILS(&capability,
+        (mtrr_captures[1].top_mem = UINT64_C(0xffffffffffffffff),
+         mtrr_captures[1].top_mem2 = 0,
+         mtrr_captures[1].iorr_mask[0] = LAPISID_IORR_MASK_VALID),
+        LAPISID_MEMORY_ZONES_TOP_MEM_INVALID, 1);
+    ZONES_FAILS(&capability,
+        (mtrr_captures[1].top_mem2 = 0,
+         mtrr_captures[1].iorr_mask[0] = LAPISID_IORR_MASK_VALID),
+        LAPISID_MEMORY_ZONES_TOP_MEM2_INVALID, 1);
+    ZONES_FAILS(&capability,
+        (mtrr_captures[1].iorr_mask[1] = LAPISID_IORR_MASK_VALID,
+         mtrr_captures[1].top_mem = UINT64_C(0xc0000000)),
+        LAPISID_MEMORY_ZONES_IORR_ENABLED, 1);
+    ZONES_FAILS(&capability,
+        (mtrr_captures[0].iorr_mask[1] = LAPISID_IORR_MASK_VALID,
+         svm_captures[1].syscfg &= ~LAPISID_SYSCFG_MTRR_VAR_DRAM_EN),
+        LAPISID_MEMORY_ZONES_IORR_ENABLED, 0);
+
+    /* Width 40: TOP_MEM2 up to 2^40. */
+    REQUIRE(npt_gate_capability(2, UINT32_C(0x00003028), MTRR_TEST_SYSCFG,
+            &w40) == 0);
+    REQUIRE(w40.physical_address_bits == 40);
+    zones_reset();
+    zones_tops(ZONES_TEST_TOP_MEM, top40);
+    REQUIRE(zones_build_is(&w40, ZONES_TEST_TOP_MEM, top40, 40) == 0);
+    REQUIRE(zone_is(&zones_test, top40 - 1u, LAPISID_MEMORY_ZONE_DRAM,
+            top40) == 0);
+    REQUIRE(zone_refused(&zones_test, top40, &zone, &end) == 0);
+    ZONES_FAILS(&w40, mtrr_captures[1].top_mem2 = top40 + ZONES_8M,
+        LAPISID_MEMORY_ZONES_TOP_MEM2_INVALID, 1);
+
+    /* Width 32: no DRAM above 4 GBytes, so TOP_MEM2 only at 4 GBytes. */
+    REQUIRE(npt_gate_capability(2, UINT32_C(0x00003020), MTRR_TEST_SYSCFG,
+            &w32) == 0);
+    REQUIRE(w32.physical_address_bits == 32);
+    zones_reset();
+    zones_tops(ZONES_TEST_TOP_MEM, ZONES_4G);
+    REQUIRE(zones_build_is(&w32, ZONES_TEST_TOP_MEM, ZONES_4G, 32) == 0);
+    REQUIRE(zone_is(&zones_test, ZONES_TEST_TOP_MEM, LAPISID_MEMORY_ZONE_MMIO,
+            ZONES_4G) == 0);
+    REQUIRE(zone_refused(&zones_test, ZONES_4G, &zone, &end) == 0);
+    zones_tops(ZONES_4G, ZONES_4G);
+    REQUIRE(zones_build_is(&w32, ZONES_4G, ZONES_4G, 32) == 0);
+    REQUIRE(zone_is(&zones_test, 0, LAPISID_MEMORY_ZONE_DRAM, ZONES_4G) == 0);
+    ZONES_FAILS(&w32, (zones_tops(ZONES_TEST_TOP_MEM, ZONES_4G),
+        mtrr_captures[1].top_mem2 = ZONES_4G + ZONES_8M),
+        LAPISID_MEMORY_ZONES_TOP_MEM2_INVALID, 1);
+
+    /* Width 31: TOP_MEM up to 2^31, and MtrrTom2En refused. */
+    REQUIRE(npt_gate_capability(2, UINT32_C(0x0000301f), MTRR_TEST_SYSCFG,
+            &w31) == 0);
+    REQUIRE(w31.physical_address_bits == 31);
+    zones_reset();
+    svm_captures[0].syscfg = ZONES_SYSCFG_NO_TOM2;
+    svm_captures[1].syscfg = ZONES_SYSCFG_NO_TOM2;
+    zones_tops(top31, ZONES_4G);
+    REQUIRE(zones_build_is(&w31, top31, ZONES_4G, 31) == 0);
+    REQUIRE(zone_is(&zones_test, top31 - 1u, LAPISID_MEMORY_ZONE_DRAM,
+            top31) == 0);
+    REQUIRE(zone_refused(&zones_test, top31, &zone, &end) == 0);
+    zones_tops(UINT64_C(0x40000000), ZONES_4G);
+    REQUIRE(zones_build_is(&w31, UINT64_C(0x40000000), ZONES_4G, 31) == 0);
+    REQUIRE(zone_is(&zones_test, UINT64_C(0x40000000),
+            LAPISID_MEMORY_ZONE_MMIO, top31) == 0);
+    mtrr_captures[1].top_mem = top31 + ZONES_8M;
+    mtrr_captures[0].top_mem = top31 + ZONES_8M;
+    REQUIRE(zones_build_fails(&w31, 2, LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_MEMORY_ZONES_TOP_MEM_INVALID, 0) == 0);
+    ZONES_FAILS(&w31, zones_tops(top31, ZONES_4G),
+        LAPISID_MEMORY_ZONES_TOP_MEM2_INVALID, 0);
+
+    /* Width 52: every bit of TOP_MEM2[51:23] is an address bit. */
+    REQUIRE(npt_gate_capability(2, UINT32_C(0x00003034), MTRR_TEST_SYSCFG,
+            &w52) == 0);
+    REQUIRE(w52.physical_address_bits == 52);
+    zones_reset();
+    zones_tops(ZONES_TEST_TOP_MEM, top_mem2_max);
+    REQUIRE(zones_build_is(&w52, ZONES_TEST_TOP_MEM, top_mem2_max, 52) == 0);
+    REQUIRE(zone_is(&zones_test, top_mem2_max - 1u, LAPISID_MEMORY_ZONE_DRAM,
+            top_mem2_max) == 0);
+    REQUIRE(zone_is(&zones_test, top_mem2_max, LAPISID_MEMORY_ZONE_MMIO,
+            top52) == 0);
+    REQUIRE(zone_refused(&zones_test, top52, &zone, &end) == 0);
+
+    /* Memory encryption, effective width 43: the zones keep the physical
+     * width 48, so TOP_MEM2 may lie above 2^43; the NPT space maps nothing
+     * there (memory_zones.h). */
+    REQUIRE(npt_gate_capability(2, 0, MTRR_TEST_SYSCFG |
+            LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN, &sme) == 0);
+    REQUIRE(sme.physical_address_bits == 48 &&
+            sme.effective_physical_address_bits == 43);
+    zones_reset();
+    zones_tops(ZONES_TEST_TOP_MEM, top44);
+    REQUIRE(zones_build_is(&sme, ZONES_TEST_TOP_MEM, top44, 48) == 0);
+    REQUIRE(zone_is(&zones_test, top44, LAPISID_MEMORY_ZONE_MMIO,
+            top48) == 0);
+
+    /* Arguments: NULLs before the capability, the capability before the
+     * LP count and the output's overlap. */
+    zones_reset();
+    for (i = 0; i < 5u; ++i) {
+        const lapisid_svm_capability *c = i == 0 ?
+            (const lapisid_svm_capability *)0 : &capability;
+        const lapisid_svm_lp_capture *s = i == 1 ?
+            (const lapisid_svm_lp_capture *)0 : svm_captures;
+        const lapisid_mtrr_lp_capture *m = i == 2 ?
+            (const lapisid_mtrr_lp_capture *)0 : mtrr_captures;
+        lapisid_memory_zones *z = i == 3 ? (lapisid_memory_zones *)0 :
+            &zones_test;
+        memcpy(&bad, &capability, sizeof(bad));
+        bad.asid_count = 1;
+        if (i == 4)
+            c = &bad;
+        report.reason = (lapisid_memory_zones_reason)99;
+        report.logical_processor_index = 0;
+        memset(&zones_test, 0x5a, sizeof(zones_test));
+        memcpy(&zones, &zones_test, sizeof(zones));
+        REQUIRE(lapisid_memory_zones_build(c, s, m, 2, z, &report) ==
+                (i == 4 ? LAPISID_STATUS_UNSUPPORTED : invalid));
+        REQUIRE(report.reason == (i == 4 ?
+                LAPISID_MEMORY_ZONES_CAPABILITY_INVALID : absent) &&
+                report.logical_processor_index == LAPISID_LP_INDEX_UNKNOWN);
+        REQUIRE(memcmp(&zones_test, &zones, sizeof(zones)) == 0);
+        REQUIRE(lapisid_memory_zones_build(c, s, m, 2, z,
+                (lapisid_memory_zones_report *)0) ==
+                (i == 4 ? LAPISID_STATUS_UNSUPPORTED : invalid));
+        REQUIRE(memcmp(&zones_test, &zones, sizeof(zones)) == 0);
+    }
+    REQUIRE(lapisid_memory_zones_build(&bad, (const lapisid_svm_lp_capture *)0,
+            mtrr_captures, 2, &zones_test, &report) == invalid);
+    REQUIRE(report.reason == absent);
+    /* A NULL array is not a range at 0, even with the largest count. */
+    report.reason = (lapisid_memory_zones_reason)99;
+    report.logical_processor_index = 0;
+    memset(&zones_test, 0x5a, sizeof(zones_test));
+    memcpy(&zones, &zones_test, sizeof(zones));
+    REQUIRE(lapisid_memory_zones_build(&capability,
+            (const lapisid_svm_lp_capture *)0,
+            (const lapisid_mtrr_lp_capture *)0, UINT32_C(0xffffffff),
+            &zones_test, &report) == invalid);
+    REQUIRE(report.reason == absent &&
+            report.logical_processor_index == LAPISID_LP_INDEX_UNKNOWN);
+    REQUIRE(memcmp(&zones_test, &zones, sizeof(zones)) == 0);
+    REQUIRE(zones_build_fails(&bad, 1, LAPISID_STATUS_UNSUPPORTED,
+            LAPISID_MEMORY_ZONES_CAPABILITY_INVALID,
+            LAPISID_LP_INDEX_UNKNOWN) == 0);
+    REQUIRE(zones_build_fails(&capability, 1, invalid, absent,
+            LAPISID_LP_INDEX_UNKNOWN) == 0);
+    REQUIRE(zones_build_fails(&capability, 3, invalid, absent,
+            LAPISID_LP_INDEX_UNKNOWN) == 0);
+
+    /* The output over an input: refused with a report, the input intact.
+     * The report over an input or the output: refused, nothing written. */
+    for (i = 0; i < 3u; ++i) {
+        const lapisid_svm_capability *c = &capability;
+        const lapisid_svm_lp_capture *s = svm_captures;
+        const lapisid_mtrr_lp_capture *m = mtrr_captures;
+        unsigned char alias_before[sizeof(zones_alias)];
+        memset(&zones_alias, 0, sizeof(zones_alias));
+        if (i == 0) {
+            memcpy(&zones_alias.capability, &capability, sizeof(capability));
+            c = &zones_alias.capability;
+        } else if (i == 1) {
+            memcpy(zones_alias.svm, svm_captures, sizeof(zones_alias.svm));
+            s = zones_alias.svm;
+        } else {
+            memcpy(zones_alias.mtrr, mtrr_captures, sizeof(zones_alias.mtrr));
+            m = zones_alias.mtrr;
+        }
+        memcpy(alias_before, &zones_alias, sizeof(alias_before));
+        report.reason = (lapisid_memory_zones_reason)99;
+        report.logical_processor_index = 0;
+        REQUIRE(lapisid_memory_zones_build(c, s, m, 2, &zones_alias.zones,
+                &report) == invalid);
+        REQUIRE(report.reason == absent &&
+                report.logical_processor_index == LAPISID_LP_INDEX_UNKNOWN);
+        REQUIRE(memcmp(&zones_alias, alias_before, sizeof(alias_before)) == 0);
+        report.reason = (lapisid_memory_zones_reason)99;
+        memset(&zones_test, 0x5a, sizeof(zones_test));
+        memcpy(&zones, &zones_test, sizeof(zones));
+        REQUIRE(lapisid_memory_zones_build(c, s, m, 2, &zones_test,
+                &zones_alias.report) == invalid);
+        REQUIRE(memcmp(&zones_alias, alias_before, sizeof(alias_before)) == 0);
+        REQUIRE(memcmp(&zones_test, &zones, sizeof(zones)) == 0);
+    }
+    memset(&zones_alias, 0x5a, sizeof(zones_alias));
+    REQUIRE(lapisid_memory_zones_build(&capability, svm_captures,
+            mtrr_captures, 2, &zones_alias.zones, &zones_alias.report) ==
+            invalid);
+    for (i = 0; i < sizeof(zones_alias.words) / sizeof(zones_alias.words[0]);
+         ++i)
+        REQUIRE(zones_alias.words[i] == UINT64_C(0x5a5a5a5a5a5a5a5a));
+    REQUIRE(zones_build_is(&capability, ZONES_TEST_TOP_MEM,
+            ZONES_TEST_TOP_MEM2, 48) == 0);
+
+    /* Overlap from below: the output 8 bytes below the MTRR captures it
+     * overlaps is refused with a report, and the report 4 bytes below the
+     * output it overlaps is refused without a write. Placed just below or
+     * just after, not over, each succeeds. */
+    REQUIRE((size_t)((unsigned char *)zones_alias.shifted.mtrr -
+            (unsigned char *)&zones_alias) == 8u &&
+            (size_t)((unsigned char *)&report_below.zones -
+            (unsigned char *)&report_below) == 8u);
+    memset(&zones_alias, 0, sizeof(zones_alias));
+    memcpy(zones_alias.shifted.mtrr, mtrr_captures,
+           sizeof(zones_alias.shifted.mtrr));
+    memcpy(zones_alias_before, &zones_alias, sizeof(zones_alias_before));
+    report.reason = (lapisid_memory_zones_reason)99;
+    report.logical_processor_index = 0;
+    REQUIRE(lapisid_memory_zones_build(&capability, svm_captures,
+            zones_alias.shifted.mtrr, 2, &zones_alias.zones, &report) ==
+            invalid);
+    REQUIRE(report.reason == absent &&
+            report.logical_processor_index == LAPISID_LP_INDEX_UNKNOWN);
+    REQUIRE(memcmp(&zones_alias, zones_alias_before,
+            sizeof(zones_alias_before)) == 0);
+    memset(&report_below, 0x5a, sizeof(report_below));
+    memcpy(zones_alias_before, &report_below, sizeof(report_below));
+    REQUIRE(lapisid_memory_zones_build(&capability, svm_captures,
+            mtrr_captures, 2, &report_below.zones,
+            (lapisid_memory_zones_report *)(void *)
+            ((unsigned char *)&report_below + 4)) == invalid);
+    REQUIRE(memcmp(&report_below, zones_alias_before,
+            sizeof(report_below)) == 0);
+    REQUIRE(lapisid_memory_zones_build(&capability, svm_captures,
+            mtrr_captures, 2, &report_below.zones, &report_below.report) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(report_below.report.reason == LAPISID_MEMORY_ZONES_OK &&
+            memcmp(&report_below.zones, &zones_test, sizeof(zones_test)) == 0);
+    memcpy(report_after.captures, mtrr_captures, sizeof(report_after.captures));
+    REQUIRE(lapisid_memory_zones_build(&capability, svm_captures,
+            report_after.captures, 2, &zones, &report_after.report) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(report_after.report.reason == LAPISID_MEMORY_ZONES_OK);
+    memcpy(zones_after.captures, mtrr_captures, sizeof(zones_after.captures));
+    REQUIRE(lapisid_memory_zones_build(&capability, svm_captures,
+            zones_after.captures, 2, &zones_after.zones,
+            (lapisid_memory_zones_report *)0) == LAPISID_STATUS_OK);
+    REQUIRE(memcmp(&zones_after.zones, &zones_test, sizeof(zones_test)) == 0);
+    /* The report's overlap is checked before the NULLs: a report over the
+     * capability, with a NULL input, is refused without a write. */
+    memset(&zones_alias, 0, sizeof(zones_alias));
+    memcpy(&zones_alias.capability, &capability, sizeof(capability));
+    memcpy(zones_alias_before, &zones_alias, sizeof(zones_alias_before));
+    REQUIRE(lapisid_memory_zones_build(&zones_alias.capability,
+            (const lapisid_svm_lp_capture *)0, mtrr_captures, 2, &zones_test,
+            &zones_alias.report) == invalid);
+    REQUIRE(memcmp(&zones_alias, zones_alias_before,
+            sizeof(zones_alias_before)) == 0);
+
+    /* check: every field build writes, at and past its bounds. */
+    REQUIRE(lapisid_memory_zones_check((const lapisid_memory_zones *)0) ==
+            invalid);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 48);
+    REQUIRE(memcmp(&zones, &zones_test, sizeof(zones)) == 0);
+    REQUIRE(lapisid_memory_zones_check(&zones) == LAPISID_STATUS_OK);
+    zones.built = 0;
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones.built = 2;
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 48);
+    zones.reserved = 1;
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 0);
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    /* (0, 4 GBytes) passes every other rule at width 0, so only the width
+     * bound refuses it; width 1 is the smallest accepted. */
+    zones_set(&zones, 0, ZONES_4G, 0);
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones_set(&zones, 0, ZONES_4G, 1);
+    REQUIRE(lapisid_memory_zones_check(&zones) == LAPISID_STATUS_OK);
+    REQUIRE(zone_is(&zones, 1, LAPISID_MEMORY_ZONE_MMIO, 2) == 0);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 53);
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 52);
+    REQUIRE(lapisid_memory_zones_check(&zones) == LAPISID_STATUS_OK);
+    zones.logical_processor_count = 0;
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones.logical_processor_count = LAPISID_LP_MAX_COUNT + 1u;
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones.logical_processor_count = LAPISID_LP_MAX_COUNT;
+    REQUIRE(lapisid_memory_zones_check(&zones) == LAPISID_STATUS_OK);
+    zones_set(&zones, ZONES_TEST_TOP_MEM + ZONES_8M / 2u, ZONES_TEST_TOP_MEM2,
+              48);
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones_set(&zones, ZONES_4G + ZONES_8M, ZONES_TEST_TOP_MEM2, 48);
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones_set(&zones, ZONES_4G, ZONES_TEST_TOP_MEM2, 48);
+    REQUIRE(lapisid_memory_zones_check(&zones) == LAPISID_STATUS_OK);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, ZONES_4G - ZONES_8M, 48);
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2 + ZONES_8M / 2u,
+              48);
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, top48 + ZONES_8M, 48);
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, top48, 48);
+    REQUIRE(lapisid_memory_zones_check(&zones) == LAPISID_STATUS_OK);
+    zones_set(&zones, top31, ZONES_4G, 31);
+    REQUIRE(lapisid_memory_zones_check(&zones) == LAPISID_STATUS_OK);
+    zones_set(&zones, top31 + ZONES_8M, ZONES_4G, 31);
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones_set(&zones, top31, ZONES_4G + ZONES_8M, 31);
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+    zones_set(&zones, ZONES_4G, ZONES_4G, 32);
+    REQUIRE(lapisid_memory_zones_check(&zones) == LAPISID_STATUS_OK);
+    zones_set(&zones, ZONES_4G, ZONES_4G + ZONES_8M, 32);
+    REQUIRE(lapisid_memory_zones_check(&zones) == invalid);
+
+    /* zone_at joins an empty segment's neighbours. */
+    zones_set(&zones, 0, ZONES_4G, 48);
+    REQUIRE(zone_is(&zones, 0, LAPISID_MEMORY_ZONE_MMIO, top48) == 0);
+    zones_set(&zones, 0, ZONES_TEST_TOP_MEM2, 48);
+    REQUIRE(zone_is(&zones, 0, LAPISID_MEMORY_ZONE_MMIO, ZONES_4G) == 0);
+    REQUIRE(zone_is(&zones, ZONES_4G, LAPISID_MEMORY_ZONE_DRAM,
+            ZONES_TEST_TOP_MEM2) == 0);
+    zones_set(&zones, ZONES_4G, ZONES_4G, 48);
+    REQUIRE(zone_is(&zones, 0, LAPISID_MEMORY_ZONE_DRAM, ZONES_4G) == 0);
+    REQUIRE(zone_is(&zones, ZONES_4G, LAPISID_MEMORY_ZONE_MMIO, top48) == 0);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, ZONES_4G, 33);
+    REQUIRE(zone_is(&zones, ZONES_TEST_TOP_MEM, LAPISID_MEMORY_ZONE_MMIO,
+            top33) == 0);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, top33, 33);
+    REQUIRE(zone_is(&zones, ZONES_TEST_TOP_MEM, LAPISID_MEMORY_ZONE_MMIO,
+            ZONES_4G) == 0);
+    REQUIRE(zone_is(&zones, ZONES_4G, LAPISID_MEMORY_ZONE_DRAM, top33) == 0);
+    zones_set(&zones, 0, ZONES_4G, 31);
+    REQUIRE(zone_is(&zones, 0, LAPISID_MEMORY_ZONE_MMIO, top31) == 0);
+
+    /* zone_at refuses without writing: NULLs, zones check fails, an output
+     * over the zones or over the other output. */
+    zones_set(&zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 48);
+    zone = 7;
+    end = 9;
+    REQUIRE(zone_refused((const lapisid_memory_zones *)0, 0, &zone,
+            &end) == 0);
+    REQUIRE(zone_refused(&zones, 0, (uint32_t *)0, &end) == 0);
+    REQUIRE(zone_refused(&zones, 0, &zone, (uint64_t *)0) == 0);
+    zones.built = 0;
+    REQUIRE(zone_refused(&zones, 0, &zone, &end) == 0);
+    zones.built = 1;
+    REQUIRE(zone_refused(&zones, 0, &zones.reserved, &end) == 0);
+    REQUIRE(zone_refused(&zones, 0, &zone, &zones.dram_high_end) == 0);
+    shared.wide = 0;
+    REQUIRE(zone_refused(&zones, 0, &shared.narrow[0], &shared.wide) == 0);
+    REQUIRE(zone_is(&zones, 0, LAPISID_MEMORY_ZONE_DRAM,
+            ZONES_TEST_TOP_MEM) == 0);
+    return 0;
+}
+
 static int test_latency_policy(void)
 {
     uint64_t samples[LAPISID_LATENCY_SAMPLE_COUNT];
@@ -11513,8 +12204,9 @@ int main(void)
     REQUIRE(test_mtrr_map_check_and_type() == 0);
     REQUIRE(test_npt_regions_build() == 0);
     REQUIRE(test_npt_regions_check() == 0);
+    REQUIRE(test_memory_zones() == 0);
     REQUIRE(test_latency_policy() == 0);
     REQUIRE(test_uefi_exit_status() == 0);
-    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser (synthetic tables) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published), MTRR memory-type map and NPT region list (synthetic MTRR values; no MSR access), latency statistics/budget and UEFI exit status (not hardware activation)");
+    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser (synthetic tables) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published), MTRR memory-type map, NPT region list and DRAM/MMIO zones (synthetic MTRR, TOP_MEM and IORR values; no MSR access), latency statistics/budget and UEFI exit status (not hardware activation)");
     return 0;
 }

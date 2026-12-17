@@ -44,8 +44,7 @@
  * the native tests pin by byte and bit and docs/18 explains entry by
  * entry:
  * - writes: TSC (10h), APIC_BASE (1Bh), DebugCtl (1D9h) while LBR
- *   virtualization is off, the MTRRs (200h..20Fh, 250h, 258h, 259h,
- *   268h..26Fh, 2FFh), the x2APIC ICR (830h), EFER (C000_0080h), TSC
+ *   virtualization is off, the x2APIC ICR (830h), EFER (C000_0080h), TSC
  *   Ratio (C000_0104h), SYSCFG (C001_0010h), HWCR (C001_0015h), IORRBase0
  *   to IORRMask1 (C001_0016h..0019h), TOP_MEM (C001_001Ah), TOP_MEM2
  *   (C001_001Dh), the microcode patch loader (C001_0020h), the MMIO
@@ -55,7 +54,10 @@
  *   (C001_011Bh);
  * - reads: EFER, VM_CR, VM_HSAVE_PA, TSC Ratio and the x2APIC ICR;
  * - both: APIC_BASE, 38Dh and 38Fh, which msr_policy.h marks
- *   AUDIT_REQUIRED.
+ *   AUDIT_REQUIRED, and the MTRRs (200h..20Fh, 250h, 258h, 259h,
+ *   268h..26Fh, 2FFh): guest MTRR writes update a shadow and are never
+ *   written to hardware, so guest reads must return that shadow (docs/18
+ *   section 16.4, rule R5).
  * The floor is a minimum, not a list of what may be passed through: any
  * MSR or port a later map passes through needs its own audit for the
  * processor model and microcode or firmware revision (docs/18).
