@@ -1802,3 +1802,31 @@ Hasil gate di live:
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
 | `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## GATE4-01 (b) — run pemilik alat referensi lab: `[PASS]` (2026-12-17)
+
+Pemilik menjalankan `python tools/lapisid_lab_reference.py` dari root repo live pada commit `74189e1`, lalu menempelkan seluruh output-nya. Output itu tidak memuat nilai register, revisi, string BIOS, digest atau key.
+
+- **Langkah 1/5:** 16 LP di-capture. Tidak ada LP yang melaporkan hypervisor, karena tool menolak capture seperti itu.
+- **Langkah 2/5:** "the firmware's microcode revision is the running one", yaitu catatan `unchanged`. Setiap `Previous Update Revision` yang tercatat sama dengan revisi yang berjalan, jadi Windows tidak memuat microcode yang lebih baru.
+- **Langkah 3/5:** payload lolos validasi v2, termasuk aturan topologi `svm`.
+- **Langkah 4/5:** key baru ditulis ke `ref-signing.hex`.
+- **Langkah 5/5:** `[PASS] lab CPU reference v2 created and verified: ref-profile.json (signed with key-id lab-ref-signer-v1; key in ref-signing.hex)`.
+
+Ini run pertama fungsi Win32 build sebenarnya (affinity per LP, nomor LP dan jenis handle pipe) serta pembaca registry dan SMBIOS sebenarnya. E2 (`docs/18` §18) selesai.
+
+Agen tidak menjalankan tool itu dan tidak membaca bundle, payload atau key. Sebelum run, agen hanya memeriksa nama:
+
+- `ref-profile.json` dan `ref-signing.hex` belum ada, dan tidak ada file sementara yang tersisa;
+- kedua nama diabaikan Git;
+- `clang` dan `python` ada di PATH.
+
+### Perubahan
+
+Dokumentasi saja: `docs/16` §3, `docs/18` §18.1, §18.5, §18.6 dan §18.7 yang baru, `CHECKPOINT.md`, dan bagian ini. Source dan test tidak berubah, dan tidak ada test yang membaca dokumen, jadi bagian ini tidak mengklaim hasil gate baru. Hasil gate terakhir tetap yang tercatat untuk commit `74189e1` di atas.
+
+### Yang tersisa
+
+- Decoder runtime yang mengisi struct profil dari bundle v2 (`docs/18` §12.7), dan pembanding `firmware_sha256` di sisi UEFI. Sampai keduanya ada, gate SVM C belum pernah dijalankan dengan profil ini.
+- Kesamaan revisi microcode di registry dengan PATCH_LEVEL pada waktu UEFI belum terbukti di hardware (`docs/16` §3 langkah 2). Gate launch akan membandingkan keduanya.
+- Langkah berikutnya mengikuti `docs/18` §16.7: pengklasifikasi memory map UEFI dan pengikatan zona ke `check_launch`.

@@ -1991,7 +1991,7 @@ Status 2026-12-17: **host-side saja.** Pemilik memilih dari empat pilihan yang d
 | # | Keputusan | Akibat |
 |---|---|---|
 | E1 | IOIO_PROT: pilihan A (§8.8), mencakup jendela ECAM dan halaman alias port FCH | Baseline vector 3 `9C440008h`, dan `check_control` menolak V3 lain, termasuk `94440008h`. ECAM dan halaman ACPI MMIO FCH hanya READ (§16.2 R9, R10). Handler IOIO belum ada, jadi setiap exit IOIO menghentikan aktivasi. Port yang kelak dilewatkan memerlukan audit per kelas, perangkat dan revisi firmware setelah biaya handler diukur |
-| E2 | Profil v2 lab sekarang, dijalankan pemilik (semula `migrate-v1`) | Dikoreksi pada hari yang sama: bundle v1 lab tidak pernah ada, jadi `migrate-v1` tidak berlaku (§18.6). Pemilik menjalankan `python tools/lapisid_lab_reference.py` secara lokal dan melaporkan `[PASS]` atau `[FAIL]`. Agen tidak membaca bundle, payload atau key, dan tidak menjalankan tool itu di host |
+| E2 | Profil v2 lab sekarang, dijalankan pemilik (semula `migrate-v1`) | Dikoreksi pada hari yang sama: bundle v1 lab tidak pernah ada, jadi `migrate-v1` tidak berlaku (§18.6). Pemilik menjalankan `python tools/lapisid_lab_reference.py` secara lokal dan melaporkan `[PASS]` atau `[FAIL]`. Agen tidak membaca bundle, payload atau key, dan tidak menjalankan tool itu di host. Run pemilik 2026-12-17: `[PASS]` (§18.7) |
 | E3 | IOMMU lalu x2APIC disetujui secara prinsip, dijalankan bertahap saat pekerjaan host-side siap (§16.6 butir 5) | Tidak ada yang diubah sekarang, termasuk inventaris butir 1. Fallback xAPIC (§16.3) tidak dibangun. Tahap IOMMU tetap di jalur kritis (§16.5) |
 | E4 | TPM: tunggu handler TPM; fTPM tetap menyala (§16.6 butir 7) | Launch tetap ditolak selama TPM2 ada tanpa handler TPM (§16.5). Handler TPM masuk jalur kritis menuju boot lab pertama (docs/02 §6) |
 
@@ -2026,11 +2026,11 @@ Status 2026-12-17: **host-side saja.** Pemilik memilih dari empat pilihan yang d
 
 - **Handler IOIO**, bersama dispatcher exit dan EVENTINJ: dekode EXITINFO1, RIP berikutnya dari EXITINFO2, exception sesudah intercept, serta emulasi atau `#GP(0)` menurut kebijakan port.
 - **Kebijakan port** per kelas, perangkat dan revisi firmware, setelah biaya handler diukur.
-- **E2** menunggu pemilik menjalankan `python tools/lapisid_lab_reference.py` (§18.6). **E3 dan E4** menunggu pekerjaan host-side.
+- **E2** selesai: run pemilik 2026-12-17 menghasilkan `[PASS]` (§18.7). **E3 dan E4** menunggu pekerjaan host-side.
 
 ### 18.6 E2 dikoreksi: alat pembuat bundle referensi lab v2 (`tools/lapisid_lab_reference.py`)
 
-Status 2026-12-17: **host-side saja.** Tool ini belum pernah dijalankan di host. Run pemilik adalah uji pertamanya.
+Status 2026-12-17: **dijalankan pemilik, `[PASS]` (§18.7).** Sebelum run itu, tool hanya diuji host-side dengan data sintetis. Agen tetap tidak menjalankannya.
 
 **Koreksi.** Perintah E2 semula (`migrate-v1`, §18.1) mengasumsikan bundle v1 lab, key dan key-id lab sudah ada. Pemilik tidak menemukan ketiganya. Pencarian berdasarkan nama file saja, tanpa membuka isi, di folder pengguna, `lab-output` dan drive D juga tidak menemukan apa pun, dan riwayat Git serta dokumen tidak mencatat penandatanganan. Asumsi itu salah, jadi `migrate-v1` tidak berlaku untuk PC lab. `migrate-v1` tetap tersedia untuk bundle v1 di tempat lain (`docs/16` §2).
 
@@ -2102,5 +2102,29 @@ Mutan yang masih dapat menjangkau host bila satu pengaman gagal tidak dijalankan
 
 **Yang tersisa.**
 
-- Fungsi Win32 build sebenarnya (affinity, nomor LP dan jenis handle) serta pembaca registry dan SMBIOS yang sebenarnya hanya di-link atau diuji dengan tiruan. Run pemilik adalah uji pertamanya, dan run itu gagal tertutup bila salah satunya tidak terpenuhi.
 - Decoder runtime yang mengisi struct profil dari bundle v2 (§12.7), dan pembanding `firmware_sha256` di sisi UEFI.
+
+### 18.7 Run pemilik (2026-12-17)
+
+Pemilik menjalankan `python tools/lapisid_lab_reference.py` dari root repo live pada commit `74189e1`, lalu menempelkan seluruh output-nya. Sesuai §18.6, output itu tidak memuat nilai register, revisi, string BIOS, digest atau key.
+
+| Langkah | Output | Artinya |
+|---|---|---|
+| 1/5 capture CPUID | 16 LP di-capture | Sama dengan jumlah LP di baseline. Tidak ada LP yang melaporkan hypervisor, karena tool menolak capture seperti itu. Ini sesuai catatan baseline bahwa VBS mati (`PROGRESS.md`) |
+| 2/5 microcode dan BIOS | "the firmware's microcode revision is the running one" | Catatan `unchanged`: setidaknya satu LP mencatat `Previous Update Revision`, dan setiap nilai yang tercatat sama dengan revisi yang berjalan. Jadi Windows tidak memuat microcode yang lebih baru, dan bundle memuat revisi yang berjalan |
+| 3/5 payload | tanpa catatan | Payload lolos validasi v2, termasuk aturan topologi `svm` |
+| 4/5 key | key baru ditulis ke `ref-signing.hex` | Key belum ada, jadi dibuat baru |
+| 5/5 tanda tangan | `[PASS] lab CPU reference v2 created and verified: ref-profile.json (signed with key-id lab-ref-signer-v1; key in ref-signing.hex)` | Bundle ditandatangani, diverifikasi di memori dan dari file sementara, lalu diberi nama akhir |
+
+**Yang dibuktikan.**
+
+- Fungsi Win32 build sebenarnya (affinity per LP, nomor LP dan jenis handle pipe) serta pembaca registry dan SMBIOS sebenarnya bekerja di PC lab. Sebelumnya semuanya hanya di-link atau diuji dengan tiruan.
+- PC lab kini memiliki bundle referensi v2 bertanda tangan di `lab-output/`, yang diabaikan Git. E2 selesai.
+
+**Yang tidak dibuktikan.**
+
+- Agen tidak membaca bundle, payload atau key. Isi bundle hanya diperiksa oleh verifikasi tool itu sendiri, dan tidak ada nilai yang dicatat di repo.
+- Belum ada kode C yang memuat bundle ini. Decoder runtime (§12.7) dan pembanding `firmware_sha256` di sisi UEFI belum ada, jadi gate SVM C belum pernah dijalankan dengan profil ini.
+- Kesamaan revisi microcode di registry dengan PATCH_LEVEL pada waktu UEFI tetap belum terbukti di hardware (`docs/16` §3 langkah 2). Gate launch akan membandingkan keduanya dan gagal tertutup bila berbeda.
+
+**Pemeliharaan.** Bundle dibuat ulang setelah update BIOS atau microcode firmware dan setelah perubahan jumlah LP aktif. Bundle lama dipindahkan lebih dulu, karena tool tidak menimpanya; key yang ada dipakai ulang (`docs/16` §3).

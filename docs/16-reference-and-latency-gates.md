@@ -141,7 +141,7 @@ Test host-side (`tests/unit/test_lab_reference.py`) menjalankan collector hanya 
 - `main()` diuji di dalam sandbox: PATH kosong, `subprocess` ditolak, dan `winreg` serta kedua cara memuat kernel32 diganti stand-in yang gagal keras. Dengan begitu, salah sambung provider tidak pernah mencapai host.
 - Build sebenarnya di-link dengan flag dan folder yang sama seperti run pemilik, tetapi tidak pernah dijalankan.
 
-Fungsi Win32 build sebenarnya (affinity, nomor LP dan jenis handle) belum pernah dijalankan, jadi run pemilik adalah uji pertamanya. Run itu gagal tertutup bila salah satunya tidak terpenuhi.
+Fungsi Win32 build sebenarnya (affinity, nomor LP dan jenis handle) serta pembaca registry dan SMBIOS sebenarnya pertama kali dijalankan pada run pemilik 2026-12-17, dan run itu lolos (`[PASS]`, `docs/18` §18.7). Setiap run tetap gagal tertutup bila salah satu syarat itu tidak terpenuhi.
 
 Capture diambil dengan Hyper-V dan VBS mati; tool menolak capture yang melaporkan hypervisor. Bundle dibuat ulang setelah update BIOS atau microcode firmware dan setelah perubahan jumlah LP aktif. Bundle lama dipindahkan lebih dulu, karena tool tidak menimpanya. Tidak ada scanner atau filler otomatis: setiap entri berasal dari leaf yang benar-benar dieksekusi, dan kegagalan diperbaiki sebagai input yang hilang, bukan diisi nol. Jangan menempelkan hasil mentah atau identifier capture ke komunikasi atau repo. Agen hanya boleh membaca `baseline*.json` sesuai `CLAUDE.md`, sedangkan bundle, payload dan key tidak dibuka. Perbandingan di gate deployment memakai `lapisid_reference_capture_matches()` dan feature mask native antar LP.
 
