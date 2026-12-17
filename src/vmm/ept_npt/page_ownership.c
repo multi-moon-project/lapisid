@@ -549,3 +549,43 @@ lapisid_status lapisid_page_ledger_check_translation(
     return table_pages == LAPISID_TRANSLATION_TABLE_COUNT ?
         LAPISID_STATUS_OK : LAPISID_STATUS_AUDIT_REQUIRED;
 }
+
+lapisid_status lapisid_page_ledger_check_table_pool(
+    const lapisid_page_ledger *ledger, const lapisid_table_location *pool,
+    uint32_t count)
+{
+    size_t table_pages = 0;
+    uint32_t i;
+    size_t j;
+    if (!ledger_is_usable(ledger) ||
+        pool == (const lapisid_table_location *)0 || count == 0)
+        return LAPISID_STATUS_INVALID_ARGUMENT;
+    for (i = 0; i < count; ++i) {
+        if (pool[i].physical_address % LAPISID_PAGE_SIZE != 0 ||
+            (i != 0 &&
+             pool[i].physical_address <= pool[i - 1u].physical_address))
+            return LAPISID_STATUS_INVALID_ARGUMENT;
+    }
+    /* One decode of every range; afterwards a record with a page count is
+     * exactly a claim start (range_is_intact). */
+    if (!records_are_intact(ledger))
+        return LAPISID_STATUS_AUDIT_REQUIRED;
+    for (i = 0; i < count; ++i) {
+        const uint32_t range = find_range(ledger, pool[i].physical_address);
+        const lapisid_page_record *record;
+        if (range == ledger->range_count)
+            return LAPISID_STATUS_AUDIT_REQUIRED;
+        record = &ledger->records[record_index(ledger, range,
+                                               pool[i].physical_address)];
+        if (record->owner != LAPISID_PAGE_TRANSLATION_TABLE ||
+            record->claim_pages != 1u ||
+            record->logical_processor_index != LAPISID_LP_INDEX_UNKNOWN)
+            return LAPISID_STATUS_AUDIT_REQUIRED;
+    }
+    for (j = 0; j < ledger->record_count; ++j) {
+        if (ledger->records[j].owner == LAPISID_PAGE_TRANSLATION_TABLE)
+            ++table_pages;
+    }
+    return table_pages == (size_t)count ? LAPISID_STATUS_OK :
+        LAPISID_STATUS_AUDIT_REQUIRED;
+}

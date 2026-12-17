@@ -8,6 +8,7 @@
 #include "../../src/vmm/ept_npt/page_ownership.h"
 #include "../../src/vmm/svm/svm_capability.h"
 #include "../../src/vmm/svm/vmcb.h"
+#include "../../src/vmm/svm/npt_space.h"
 #include "../../src/vmm/svm/permission_maps.h"
 #include "../../src/vmm/vmexit/dispatch_policy.h"
 #include "../../src/vmm/vmexit/latency_policy.h"
@@ -2507,6 +2508,7 @@ static int vmcb_capability_rejected(const lapisid_svm_capability *capability,
 {
     REQUIRE(vmcb_initialize_fails(capability, layout, LAPISID_STATUS_UNSUPPORTED) == 0);
     REQUIRE(lapisid_vmcb_check_control(capability, layout, &vmcb_page) == LAPISID_STATUS_UNSUPPORTED);
+    REQUIRE(lapisid_svm_capability_check(capability) == LAPISID_STATUS_UNSUPPORTED);
     return 0;
 }
 
@@ -2526,6 +2528,10 @@ static int vmcb_test_capabilities(lapisid_svm_capability *capability,
         svm_captures[i].svm_leaf.edx &= ~LAPISID_SVM_EDX_FLUSH_BY_ASID;
     REQUIRE(svm_gate_passes(16, legacy) == 0);
     REQUIRE(legacy->npt_change_tlb_control == 0x01);
+    REQUIRE(lapisid_svm_capability_check(capability) == LAPISID_STATUS_OK &&
+            lapisid_svm_capability_check(legacy) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_svm_capability_check((const lapisid_svm_capability *)0) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
     return 0;
 }
 
@@ -4896,6 +4902,1738 @@ static int test_page_ledger_translation_and_vmcb(void)
     return 0;
 }
 
+/* Design B nested address space (npt_space.h). A synthetic platform, no
+ * host data. Protected range A, 256 pages at 128 MiB inside guest RAM,
+ * holds the pool (table i at 08000000h + i * 1000h), the VMCBs of LP 0 and
+ * LP 1 (08020000h, 08021000h), the MSRPM (08030000h) and the IOPM
+ * (08032000h); range B, 16 pages at 64 GiB, lies outside every region.
+ * The regions need exactly 16 tables and contain every leaf form:
+ * 4-KByte and 2-MByte leaves, all eight PAT indexes, read-only,
+ * read-execute, read-write and audited read-write-execute memory, a
+ * 2-MByte block split by a protected range, by two regions with equal
+ * attributes (an MTRR boundary) and by two PAT indexes, 2 GBytes of 2-MByte
+ * leaves at 512 GiB, and the last 2 MBytes below 2^48. */
+#define NPT_TEST_TABLES 24u
+#define NPT_TEST_REGIONS 15u
+#define NPT_TEST_RECORDS 272u
+#define NPT_TEST_NEEDED 16u
+#define NPT_TEST_POOL_PA UINT64_C(0x08000000)
+#define NPT_TEST_NX UINT64_C(0x8000000000000000)
+#define NPT_TEST_SENTINEL UINT64_C(0x5a5a5a5a5a5a5a5a)
+
+static const lapisid_npt_region npt_region_list[NPT_TEST_REGIONS] = {
+    {UINT64_C(0x000000000000), UINT64_C(0x0009f000), 7, 0, 1, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000000100000), UINT64_C(0x0ff00000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000020000000), UINT64_C(0x00100000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000020100000), UINT64_C(0x00100000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000030000000), UINT64_C(0x00100000), 3, 0, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000030100000), UINT64_C(0x00100000), 3, 1, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000040000000), UINT64_C(0x00200000), 1, 5, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000040200000), UINT64_C(0x00200000), 5, 7, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000040400000), UINT64_C(0x00001000), 3, 4, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000040401000), UINT64_C(0x00001000), 3, 6, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000040402000), UINT64_C(0x00001000), 3, 2, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x000040600000), UINT64_C(0x00200000), 7, 0, 1, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x0000fec00000), UINT64_C(0x00001000), 3, 3, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0x008000000000), UINT64_C(0x80000000), 3, 3, 0, {0, 0, 0, 0, 0}},
+    {UINT64_C(0xffffffe00000), UINT64_C(0x00200000), 3, 0, 0, {0, 0, 0, 0, 0}}
+};
+
+static lapisid_translation_table npt_tables[NPT_TEST_TABLES];
+static lapisid_translation_table npt_tables_before[NPT_TEST_TABLES];
+static lapisid_table_location npt_pool[NPT_TEST_TABLES];
+static lapisid_npt_region npt_regions[LAPISID_NPT_MAX_REGIONS + 1u];
+static lapisid_page_record npt_records[NPT_TEST_RECORDS];
+static lapisid_page_record npt_other_records[NPT_TEST_RECORDS];
+static lapisid_page_ledger npt_ledger;
+static lapisid_page_ledger npt_other_ledger;
+static lapisid_npt_space npt_test_space;
+static unsigned char npt_space_before[sizeof(lapisid_npt_space)];
+
+/* Ranges A and B at the given width with table_claims one-page table
+ * claims from 08000000h on and, for SVM, the VMCBs, MSRPM and IOPM. */
+static lapisid_status npt_ledger_setup(lapisid_page_ledger *ledger,
+    lapisid_page_record *records, lapisid_backend backend, uint32_t bits,
+    uint32_t table_claims)
+{
+    const uint32_t shared = LAPISID_LP_INDEX_UNKNOWN;
+    lapisid_protected_range ranges[2];
+    lapisid_status status;
+    uint32_t i;
+    ranges[0].base = NPT_TEST_POOL_PA;
+    ranges[0].size = UINT64_C(0x00100000);
+    ranges[1].base = UINT64_C(0x1000000000);
+    ranges[1].size = UINT64_C(0x00010000);
+    memset(ledger, 0, sizeof(*ledger));
+    memset(records, 0x5a, sizeof(*records) * NPT_TEST_RECORDS);
+    status = lapisid_page_ledger_initialize(ranges, 2, backend, bits, 2,
+        records, NPT_TEST_RECORDS, ledger);
+    for (i = 0; status == LAPISID_STATUS_OK && i < table_claims; ++i)
+        status = lapisid_page_ledger_claim(ledger,
+            NPT_TEST_POOL_PA + UINT64_C(0x1000) * i, 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared);
+    if (backend != LAPISID_BACKEND_SVM)
+        return status;
+    if (status == LAPISID_STATUS_OK)
+        status = lapisid_page_ledger_claim(ledger, UINT64_C(0x08020000), 1,
+            LAPISID_PAGE_CONTROL_PAGE, 0);
+    if (status == LAPISID_STATUS_OK)
+        status = lapisid_page_ledger_claim(ledger, UINT64_C(0x08021000), 1,
+            LAPISID_PAGE_CONTROL_PAGE, 1);
+    if (status == LAPISID_STATUS_OK)
+        status = lapisid_page_ledger_claim(ledger, UINT64_C(0x08030000), 2,
+            LAPISID_PAGE_MSR_PERMISSION_MAP, shared);
+    if (status == LAPISID_STATUS_OK)
+        status = lapisid_page_ledger_claim(ledger, UINT64_C(0x08032000), 3,
+            LAPISID_PAGE_IO_PERMISSION_MAP, shared);
+    return status;
+}
+
+/* Pool entry i names table i at 08000000h + i * 1000h; every table holds
+ * stale bytes that build must overwrite. */
+static void npt_pool_setup(void)
+{
+    uint32_t i;
+    for (i = 0; i < NPT_TEST_TABLES; ++i) {
+        npt_pool[i].table = &npt_tables[i];
+        npt_pool[i].physical_address = NPT_TEST_POOL_PA + UINT64_C(0x1000) * i;
+    }
+    memset(npt_tables, 0xa5, sizeof(npt_tables));
+}
+
+static void npt_regions_setup(void)
+{
+    memset(npt_regions, 0, sizeof(npt_regions));
+    memcpy(npt_regions, npt_region_list, sizeof(npt_region_list));
+}
+
+/* The gate's capabilities for the lab model (effective width 48, first
+ * flush 03h; legacy: the same without FlushByAsid), the fixture regions, a
+ * stale pool and an SVM ledger at 48 bits with table_claims table pages. */
+static int npt_fixture(uint32_t table_claims,
+                       lapisid_svm_capability *capability,
+                       lapisid_svm_capability *legacy)
+{
+    REQUIRE(vmcb_test_capabilities(capability, legacy) == 0);
+    REQUIRE(npt_ledger_setup(&npt_ledger, npt_records, LAPISID_BACKEND_SVM,
+            48, table_claims) == LAPISID_STATUS_OK);
+    npt_regions_setup();
+    npt_pool_setup();
+    return 0;
+}
+
+static int npt_build_fixture(uint32_t table_claims,
+                             lapisid_svm_capability *capability,
+                             lapisid_svm_capability *legacy)
+{
+    REQUIRE(npt_fixture(table_claims, capability, legacy) == 0);
+    REQUIRE(lapisid_npt_space_build(capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, table_claims, &npt_test_space) ==
+            LAPISID_STATUS_OK);
+    return 0;
+}
+
+static uint64_t npt_table_entry(uint32_t table)
+{
+    return (NPT_TEST_POOL_PA + UINT64_C(0x1000) * table) | UINT64_C(0x27);
+}
+
+/* Slot i of pool table t in the fixture's space, written out by hand from
+ * the region list, not computed the way the builder computes it. Table
+ * entries: address | 27h (P, R/W, U/S, A). Leaves: address | 25h (P, U/S,
+ * A); R/W and D (42h) when writable; NX (bit 63) unless executable; PS
+ * (80h) at the PD level; PWT 08h, PCD 10h, PAT 80h in a PTE or 1000h in a
+ * 2-MByte PDE (APM Vol. 2 Figures 5-20 to 5-23 and 5-29). Depth-first pool
+ * order: PML4 0; PDPT 1 (0..512 GiB) with PD 2 (GiB 0; PTs 3 to 6), PD 7
+ * (GiB 1; PT 8) and PD 9 (GiB 3; PT 10); PDPT 11 (512 GiB..1 TiB; PDs 12
+ * and 13); PDPT 14 (the last 512 GiB; PD 15). */
+static uint64_t npt_expected_entry(uint32_t t, uint32_t i)
+{
+    const uint64_t page = UINT64_C(0x1000) * i;
+    const uint64_t large = UINT64_C(0x200000) * i;
+    const uint64_t nx = NPT_TEST_NX;
+    switch (t) {
+    case 0:
+        return i == 0 ? npt_table_entry(1) : i == 1 ? npt_table_entry(11) :
+            i == 511 ? npt_table_entry(14) : 0;
+    case 1:
+        return i == 0 ? npt_table_entry(2) : i == 1 ? npt_table_entry(7) :
+            i == 3 ? npt_table_entry(9) : 0;
+    case 2: /* 2-MByte RW leaves of the RAM region, four page tables */
+        if (i == 0)
+            return npt_table_entry(3);
+        if (i == 64)
+            return npt_table_entry(4);
+        if (i == 256)
+            return npt_table_entry(5);
+        if (i == 384)
+            return npt_table_entry(6);
+        return i < 128 ? (large | 0xe7 | nx) : 0;
+    case 3: /* RWX below 9F000h, a hole, then RW from 1 MiB */
+        if (i < 0x9f)
+            return page | 0x67;
+        return i >= 0x100 ? (page | 0x67 | nx) : 0;
+    case 4: /* range A's 256 pages are not present */
+        return i < 0x100 ? 0 : ((UINT64_C(0x08000000) + page) | 0x67 | nx);
+    case 5: /* two regions with equal attributes */
+        return (UINT64_C(0x20000000) + page) | 0x67 | nx;
+    case 6: /* PAT index 0, then PAT index 1 (PWT) */
+        return (UINT64_C(0x30000000) + page) | (i < 256 ? 0x67 : 0x6f) | nx;
+    case 7:
+        if (i == 0) /* read-only, PAT index 5 */
+            return UINT64_C(0x40000000) | 0x10ad | nx;
+        if (i == 1) /* read-execute, PAT index 7 */
+            return UINT64_C(0x40200000) | 0x10bd;
+        if (i == 2)
+            return npt_table_entry(8);
+        return i == 3 ? (UINT64_C(0x40600000) | 0xe7) : 0; /* RWX */
+    case 8: /* PAT indexes 4, 6 and 2 on 4-KByte pages */
+        if (i == 0)
+            return UINT64_C(0x40400000) | 0xe7 | nx;
+        if (i == 1)
+            return UINT64_C(0x40401000) | 0xf7 | nx;
+        return i == 2 ? (UINT64_C(0x40402000) | 0x77 | nx) : 0;
+    case 9:
+        return i == 502 ? npt_table_entry(10) : 0;
+    case 10: /* PAT index 3 */
+        return i == 0 ? (UINT64_C(0xfec00000) | 0x7f | nx) : 0;
+    case 11:
+        return i == 0 ? npt_table_entry(12) :
+            i == 1 ? npt_table_entry(13) : 0;
+    case 12:
+        return (UINT64_C(0x8000000000) + large) | 0xff | nx;
+    case 13:
+        return (UINT64_C(0x8040000000) + large) | 0xff | nx;
+    case 14:
+        return i == 511 ? npt_table_entry(15) : 0;
+    case 15:
+        return i == 511 ? (UINT64_C(0xffffffe00000) | 0xe7 | nx) : 0;
+    default:
+        return 0;
+    }
+}
+
+/* What an access to the page at gpa must do, from the first region_count
+ * fixture regions and the two ranges alone: OK at the same address, or
+ * AUDIT_REQUIRED. */
+static lapisid_status npt_expected_access(uint64_t gpa, uint32_t region_count,
+                                          lapisid_memory_access access)
+{
+    uint32_t r;
+    if ((gpa >= UINT64_C(0x08000000) && gpa < UINT64_C(0x08100000)) ||
+        (gpa >= UINT64_C(0x1000000000) && gpa < UINT64_C(0x1000010000)))
+        return LAPISID_STATUS_AUDIT_REQUIRED;
+    for (r = 0; r < region_count; ++r) {
+        const lapisid_npt_region *region = &npt_region_list[r];
+        if (gpa >= region->base && gpa - region->base < region->size)
+            return (region->permissions & (uint8_t)access) != 0 ?
+                LAPISID_STATUS_OK : LAPISID_STATUS_AUDIT_REQUIRED;
+    }
+    return LAPISID_STATUS_AUDIT_REQUIRED;
+}
+
+static int npt_lookup_is(const lapisid_npt_space *space, uint64_t gpa,
+                         lapisid_memory_access access, lapisid_status status,
+                         uint64_t spa)
+{
+    uint64_t found = NPT_TEST_SENTINEL;
+    REQUIRE(lapisid_npt_space_lookup(space, gpa, access, &found) == status);
+    REQUIRE(found == (status == LAPISID_STATUS_OK ? spa : NPT_TEST_SENTINEL));
+    return 0;
+}
+
+static int npt_probe(const lapisid_npt_space *space, uint64_t gpa,
+                     uint32_t region_count)
+{
+    static const lapisid_memory_access accesses[3] = {
+        LAPISID_MEMORY_READ, LAPISID_MEMORY_WRITE, LAPISID_MEMORY_EXECUTE
+    };
+    uint32_t a;
+    for (a = 0; a < 3u; ++a)
+        REQUIRE(npt_lookup_is(space, gpa, accesses[a],
+                npt_expected_access(gpa, region_count, accesses[a]), gpa) == 0);
+    return 0;
+}
+
+static int npt_probe_range(const lapisid_npt_space *space, uint64_t first,
+                           uint64_t end, uint32_t region_count)
+{
+    uint64_t gpa;
+    for (gpa = first; gpa < end; gpa += UINT64_C(0x1000))
+        REQUIRE(npt_probe(space, gpa, region_count) == 0);
+    return 0;
+}
+
+/* build fails with status and writes nothing: every pool table and every
+ * byte of *space keep their contents. */
+static int npt_build_fails(const lapisid_svm_capability *capability,
+    const lapisid_page_ledger *ledger, const lapisid_npt_region *regions,
+    uint32_t region_count, lapisid_table_location *pool, uint32_t capacity,
+    lapisid_npt_space *space, lapisid_status status)
+{
+    memcpy(npt_space_before, space, sizeof(npt_space_before));
+    memcpy(npt_tables_before, npt_tables, sizeof(npt_tables_before));
+    REQUIRE(lapisid_npt_space_build(capability, ledger, regions, region_count,
+            pool, capacity, space) == status);
+    REQUIRE(memcmp(npt_space_before, space, sizeof(npt_space_before)) == 0);
+    REQUIRE(memcmp(npt_tables_before, npt_tables, sizeof(npt_tables)) == 0);
+    return 0;
+}
+
+static int npt_required_fails(const lapisid_svm_capability *capability,
+    const lapisid_page_ledger *ledger, const lapisid_npt_region *regions,
+    uint32_t region_count, lapisid_status status)
+{
+    uint32_t count = UINT32_C(0x5a5a5a5a);
+    REQUIRE(lapisid_npt_space_required_tables(capability, ledger, regions,
+            region_count, &count) == status);
+    REQUIRE(count == UINT32_C(0x5a5a5a5a));
+    return 0;
+}
+
+/* required_tables and build refuse the common inputs with status. */
+static int npt_inputs_fail(const lapisid_svm_capability *capability,
+    const lapisid_page_ledger *ledger, const lapisid_npt_region *regions,
+    uint32_t region_count, lapisid_status status)
+{
+    REQUIRE(npt_required_fails(capability, ledger, regions, region_count,
+            status) == 0);
+    REQUIRE(npt_build_fails(capability, ledger, regions, region_count,
+            npt_pool, NPT_TEST_NEEDED, &npt_test_space, status) == 0);
+    return 0;
+}
+
+static int npt_required_is(const lapisid_svm_capability *capability,
+    const lapisid_page_ledger *ledger, uint32_t region_count, uint32_t tables)
+{
+    uint32_t count = 0;
+    REQUIRE(lapisid_npt_space_required_tables(capability, ledger, npt_regions,
+            region_count, &count) == LAPISID_STATUS_OK);
+    REQUIRE(count == tables);
+    return 0;
+}
+
+static int npt_tables_are(uint32_t first, uint32_t end)
+{
+    uint32_t t;
+    uint32_t i;
+    for (t = first; t < end; ++t) {
+        for (i = 0; i < LAPISID_PAGE_TABLE_ENTRY_COUNT; ++i)
+            REQUIRE(npt_tables[t].entries[i] == npt_expected_entry(t, i));
+    }
+    return 0;
+}
+
+static int npt_tables_zero(uint32_t first, uint32_t end)
+{
+    uint32_t t;
+    uint32_t i;
+    for (t = first; t < end; ++t) {
+        for (i = 0; i < LAPISID_PAGE_TABLE_ENTRY_COUNT; ++i)
+            REQUIRE(npt_tables[t].entries[i] == 0);
+    }
+    return 0;
+}
+
+static int test_npt_space_build(void)
+{
+    static lapisid_page_record records_before[NPT_TEST_RECORDS];
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_svm_capability capability_before;
+    lapisid_page_ledger ledger_before_build;
+    uint32_t count = 0;
+    uint32_t i;
+    REQUIRE(sizeof(lapisid_npt_region) == 24);
+    REQUIRE(npt_fixture(NPT_TEST_NEEDED, &capability, &legacy) == 0);
+    REQUIRE(lapisid_svm_capability_check(&capability) == LAPISID_STATUS_OK &&
+            lapisid_svm_capability_check(&legacy) == LAPISID_STATUS_OK);
+    memcpy(&capability_before, &capability, sizeof(capability_before));
+    memcpy(&ledger_before_build, &npt_ledger, sizeof(ledger_before_build));
+    memcpy(records_before, npt_records, sizeof(records_before));
+    REQUIRE(lapisid_npt_space_required_tables(&capability, &npt_ledger,
+            npt_regions, NPT_TEST_REGIONS, &count) == LAPISID_STATUS_OK);
+    REQUIRE(count == NPT_TEST_NEEDED);
+    REQUIRE(npt_required_is(&legacy, &npt_ledger, NPT_TEST_REGIONS,
+            NPT_TEST_NEEDED) == 0);
+    memset(&npt_test_space, 0xa5, sizeof(npt_test_space));
+    REQUIRE(lapisid_npt_space_build(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(npt_test_space.pool == npt_pool &&
+            npt_test_space.regions == npt_regions &&
+            npt_test_space.root_pa == NPT_TEST_POOL_PA &&
+            npt_test_space.pool_capacity == NPT_TEST_NEEDED &&
+            npt_test_space.table_count == NPT_TEST_NEEDED &&
+            npt_test_space.region_count == NPT_TEST_REGIONS &&
+            npt_test_space.protected_range_count == 2 &&
+            npt_test_space.effective_physical_address_bits == 48 &&
+            npt_test_space.address_bits == 48 && npt_test_space.built == 1);
+    REQUIRE(npt_test_space.protected_ranges[0].base == NPT_TEST_POOL_PA &&
+            npt_test_space.protected_ranges[0].size == UINT64_C(0x100000) &&
+            npt_test_space.protected_ranges[1].base == UINT64_C(0x1000000000) &&
+            npt_test_space.protected_ranges[1].size == UINT64_C(0x10000));
+    for (i = 2; i < LAPISID_MAX_PROTECTED_RANGES; ++i)
+        REQUIRE(npt_test_space.protected_ranges[i].base == 0 &&
+                npt_test_space.protected_ranges[i].size == 0);
+    /* Every entry of every table, against the hand-written expectation. */
+    REQUIRE(npt_tables_are(0, NPT_TEST_NEEDED) == 0);
+    /* No input changed, and the space passes its audit and binding. */
+    REQUIRE(memcmp(&capability, &capability_before, sizeof(capability)) == 0);
+    REQUIRE(memcmp(&npt_ledger, &ledger_before_build, sizeof(npt_ledger)) == 0);
+    REQUIRE(memcmp(npt_records, records_before, sizeof(npt_records)) == 0);
+    REQUIRE(memcmp(npt_regions, npt_region_list, sizeof(npt_region_list)) == 0);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == LAPISID_STATUS_OK);
+    /* Deterministic: built again into the same pool, or into one of other
+     * stale bytes, the tables are byte for byte the same. */
+    memcpy(npt_tables_before, npt_tables, sizeof(npt_tables_before));
+    REQUIRE(lapisid_npt_space_build(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(memcmp(npt_tables_before, npt_tables, sizeof(npt_tables)) == 0);
+    memset(npt_tables, 0x3c, sizeof(npt_tables));
+    REQUIRE(lapisid_npt_space_build(&legacy, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(memcmp(npt_tables_before, npt_tables,
+            sizeof(npt_tables[0]) * NPT_TEST_NEEDED) == 0);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &legacy,
+            &npt_ledger) == LAPISID_STATUS_OK);
+    /* Eight spare tables: the same tree in the first sixteen, the spare
+     * ones cleared, though they held stale bytes. */
+    REQUIRE(npt_build_fixture(NPT_TEST_TABLES, &capability, &legacy) == 0);
+    REQUIRE(npt_test_space.table_count == NPT_TEST_NEEDED &&
+            npt_test_space.pool_capacity == NPT_TEST_TABLES);
+    REQUIRE(npt_tables_are(0, NPT_TEST_NEEDED) == 0);
+    REQUIRE(npt_tables_zero(NPT_TEST_NEEDED, NPT_TEST_TABLES) == 0);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+static int test_npt_space_lookup(void)
+{
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_npt_space copy;
+    uint64_t found;
+    uint64_t k;
+    uint32_t r;
+    REQUIRE(npt_build_fixture(NPT_TEST_NEEDED, &capability, &legacy) == 0);
+    /* Literal cases first, so the oracle below is checked as well. */
+    REQUIRE(npt_lookup_is(&npt_test_space, 0, LAPISID_MEMORY_EXECUTE,
+            LAPISID_STATUS_OK, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x9e000),
+            LAPISID_MEMORY_WRITE, LAPISID_STATUS_OK, UINT64_C(0x9e000)) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x9f000),
+            LAPISID_MEMORY_READ, LAPISID_STATUS_AUDIT_REQUIRED, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x100000),
+            LAPISID_MEMORY_WRITE, LAPISID_STATUS_OK, UINT64_C(0x100000)) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x100000),
+            LAPISID_MEMORY_EXECUTE, LAPISID_STATUS_AUDIT_REQUIRED, 0) == 0);
+    /* The root table, the VMCB and the IOPM are not present, so a guest
+     * access to them raises NPF; the page after range A is mapped. */
+    REQUIRE(npt_lookup_is(&npt_test_space, NPT_TEST_POOL_PA,
+            LAPISID_MEMORY_READ, LAPISID_STATUS_AUDIT_REQUIRED, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x08020000),
+            LAPISID_MEMORY_READ, LAPISID_STATUS_AUDIT_REQUIRED, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x08034000),
+            LAPISID_MEMORY_WRITE, LAPISID_STATUS_AUDIT_REQUIRED, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x08100000),
+            LAPISID_MEMORY_WRITE, LAPISID_STATUS_OK, UINT64_C(0x08100000)) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x40000000),
+            LAPISID_MEMORY_READ, LAPISID_STATUS_OK, UINT64_C(0x40000000)) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x40000000),
+            LAPISID_MEMORY_WRITE, LAPISID_STATUS_AUDIT_REQUIRED, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x403ff000),
+            LAPISID_MEMORY_EXECUTE, LAPISID_STATUS_OK, UINT64_C(0x403ff000)) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x403ff000),
+            LAPISID_MEMORY_WRITE, LAPISID_STATUS_AUDIT_REQUIRED, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x40600000),
+            LAPISID_MEMORY_EXECUTE, LAPISID_STATUS_OK, UINT64_C(0x40600000)) == 0);
+    /* No local APIC page: it is in no region (npt_space.h). */
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0xfee00000),
+            LAPISID_MEMORY_READ, LAPISID_STATUS_AUDIT_REQUIRED, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x807ffff000),
+            LAPISID_MEMORY_WRITE, LAPISID_STATUS_OK, UINT64_C(0x807ffff000)) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x8080000000),
+            LAPISID_MEMORY_READ, LAPISID_STATUS_AUDIT_REQUIRED, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0xfffffffff000),
+            LAPISID_MEMORY_WRITE, LAPISID_STATUS_OK, UINT64_C(0xfffffffff000)) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0xfffffffff000),
+            LAPISID_MEMORY_EXECUTE, LAPISID_STATUS_AUDIT_REQUIRED, 0) == 0);
+    /* Every page of the low 4 MBytes and around every split and edge. */
+    REQUIRE(npt_probe_range(&npt_test_space, 0, UINT64_C(0x400000),
+            NPT_TEST_REGIONS) == 0);
+    REQUIRE(npt_probe_range(&npt_test_space, UINT64_C(0x07fff000),
+            UINT64_C(0x08201000), NPT_TEST_REGIONS) == 0);
+    REQUIRE(npt_probe_range(&npt_test_space, UINT64_C(0x0fffe000),
+            UINT64_C(0x10002000), NPT_TEST_REGIONS) == 0);
+    REQUIRE(npt_probe_range(&npt_test_space, UINT64_C(0x1ffff000),
+            UINT64_C(0x20201000), NPT_TEST_REGIONS) == 0);
+    REQUIRE(npt_probe_range(&npt_test_space, UINT64_C(0x2ffff000),
+            UINT64_C(0x30201000), NPT_TEST_REGIONS) == 0);
+    REQUIRE(npt_probe_range(&npt_test_space, UINT64_C(0x3ffff000),
+            UINT64_C(0x40801000), NPT_TEST_REGIONS) == 0);
+    REQUIRE(npt_probe_range(&npt_test_space, UINT64_C(0xfebff000),
+            UINT64_C(0xfec02000), NPT_TEST_REGIONS) == 0);
+    REQUIRE(npt_probe_range(&npt_test_space, UINT64_C(0x0ffffff000),
+            UINT64_C(0x1000011000), NPT_TEST_REGIONS) == 0);
+    /* Each region's first and last page and the pages beside them. */
+    for (r = 0; r < NPT_TEST_REGIONS; ++r) {
+        const lapisid_npt_region *region = &npt_region_list[r];
+        const uint64_t end = region->base + region->size;
+        if (region->base != 0)
+            REQUIRE(npt_probe(&npt_test_space, region->base - UINT64_C(0x1000),
+                    NPT_TEST_REGIONS) == 0);
+        REQUIRE(npt_probe(&npt_test_space, region->base, NPT_TEST_REGIONS) == 0);
+        REQUIRE(npt_probe(&npt_test_space, end - UINT64_C(0x1000),
+                NPT_TEST_REGIONS) == 0);
+        if (end < (UINT64_C(1) << 48))
+            REQUIRE(npt_probe(&npt_test_space, end, NPT_TEST_REGIONS) == 0);
+    }
+    /* First and last page of every 2-MByte block of the first 2 GBytes and
+     * of every GByte below 2^48: no stray mapping anywhere. */
+    for (k = 0; k < 1024u; ++k) {
+        REQUIRE(npt_probe(&npt_test_space, k << 21, NPT_TEST_REGIONS) == 0);
+        REQUIRE(npt_probe(&npt_test_space, (k << 21) + UINT64_C(0x1ff000),
+                NPT_TEST_REGIONS) == 0);
+    }
+    for (k = 0; k < (UINT64_C(1) << 18); ++k) {
+        REQUIRE(npt_probe(&npt_test_space, k << 30, NPT_TEST_REGIONS) == 0);
+        REQUIRE(npt_probe(&npt_test_space, (k << 30) + UINT64_C(0x3ffff000),
+                NPT_TEST_REGIONS) == 0);
+    }
+    /* Arguments: no write on failure. */
+    found = NPT_TEST_SENTINEL;
+    REQUIRE(lapisid_npt_space_lookup(&npt_test_space, UINT64_C(1) << 48,
+            LAPISID_MEMORY_READ, &found) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_npt_space_lookup(&npt_test_space, UINT64_C(0x100800),
+            LAPISID_MEMORY_READ, &found) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_npt_space_lookup(&npt_test_space, UINT64_C(0x100000),
+            (lapisid_memory_access)0, &found) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_npt_space_lookup(&npt_test_space, UINT64_C(0x100000),
+            (lapisid_memory_access)3, &found) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_npt_space_lookup(&npt_test_space, UINT64_C(0x100000),
+            (lapisid_memory_access)8, &found) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(found == NPT_TEST_SENTINEL);
+    REQUIRE(lapisid_npt_space_lookup(&npt_test_space, UINT64_C(0x100000),
+            LAPISID_MEMORY_READ, (uint64_t *)0) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(lapisid_npt_space_lookup((const lapisid_npt_space *)0,
+            UINT64_C(0x100000), LAPISID_MEMORY_READ, &found) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    copy = npt_test_space;
+    copy.built = 0;
+    REQUIRE(lapisid_npt_space_lookup(&copy, UINT64_C(0x100000),
+            LAPISID_MEMORY_READ, &found) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(found == NPT_TEST_SENTINEL);
+    return 0;
+}
+
+/* Changes behind the API after build: the audit refuses every one, and
+ * undoing it restores OK. The lookup decodes the tables the way the nested
+ * walker does, so it shows which changes the hardware would follow. */
+static int test_npt_space_audit(void)
+{
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_npt_space copy;
+    lapisid_table_location location;
+    uint64_t saved;
+    uint32_t b;
+    REQUIRE(npt_build_fixture(NPT_TEST_TABLES, &capability, &legacy) == 0);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+
+    /* Every single-bit change of a 4-KByte RWX leaf (PT 3 slot 10h). The
+     * walker follows PWT, PCD, PAT, NX and address bits below 2^48 and
+     * refuses the rest: P, U/S or A clear, R/W without D or D without R/W,
+     * bits 11:8, 51:48 and 62:52. */
+    saved = npt_tables[3].entries[0x10];
+    REQUIRE(saved == UINT64_C(0x10067));
+    for (b = 0; b < 64u; ++b) {
+        const uint64_t bit = UINT64_C(1) << b;
+        npt_tables[3].entries[0x10] = saved ^ bit;
+        REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+        if (b == 3u || b == 4u || b == 7u || b == 63u)
+            REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x10000),
+                    LAPISID_MEMORY_READ, ok, UINT64_C(0x10000)) == 0);
+        else if (b >= 12u && b < 48u)
+            REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x10000),
+                    LAPISID_MEMORY_READ, ok, UINT64_C(0x10000) ^ bit) == 0);
+        else
+            REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x10000),
+                    LAPISID_MEMORY_READ, audit, 0) == 0);
+    }
+    npt_tables[3].entries[0x10] = saved | NPT_TEST_NX;
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x10000),
+            LAPISID_MEMORY_EXECUTE, audit, 0) == 0);
+    npt_tables[3].entries[0x10] = saved;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+
+    /* Every single-bit change of a 2-MByte RW leaf (PD 2 slot 1): bits
+     * 20:13 are MBZ, PS clear turns it into a table entry that does not
+     * decode, and NX clear makes the block executable for the walker. */
+    saved = npt_tables[2].entries[1];
+    REQUIRE(saved == (UINT64_C(0x2000e7) | NPT_TEST_NX));
+    for (b = 0; b < 64u; ++b) {
+        const uint64_t bit = UINT64_C(1) << b;
+        npt_tables[2].entries[1] = saved ^ bit;
+        REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+        if (b == 3u || b == 4u || b == 12u || b == 63u)
+            REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x201000),
+                    LAPISID_MEMORY_READ, ok, UINT64_C(0x201000)) == 0);
+        else if (b >= 21u && b < 48u)
+            REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x201000),
+                    LAPISID_MEMORY_READ, ok, UINT64_C(0x201000) ^ bit) == 0);
+        else
+            REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x201000),
+                    LAPISID_MEMORY_READ, audit, 0) == 0);
+    }
+    npt_tables[2].entries[1] = saved & ~NPT_TEST_NX;
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x201000),
+            LAPISID_MEMORY_EXECUTE, ok, UINT64_C(0x201000)) == 0);
+    npt_tables[2].entries[1] = saved;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+
+    /* Every single-bit change of a table entry (PML4 slot 0): a changed
+     * flag does not decode, and a changed address names a page that is no
+     * table in use or a table the walk cannot use at that level. */
+    saved = npt_tables[0].entries[0];
+    REQUIRE(saved == npt_table_entry(1));
+    for (b = 0; b < 64u; ++b) {
+        npt_tables[0].entries[0] = saved ^ (UINT64_C(1) << b);
+        REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+        REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x10000),
+                LAPISID_MEMORY_READ, audit, 0) == 0);
+    }
+    npt_tables[0].entries[0] = saved;
+
+    /* The not-present slot of the root table's own page (PT 4 slot 0). A
+     * single bit does not decode; a whole leaf does, and would let the
+     * guest write the root table: only the audit sees it. */
+    REQUIRE(npt_tables[4].entries[0] == 0);
+    for (b = 0; b < 64u; ++b) {
+        npt_tables[4].entries[0] = UINT64_C(1) << b;
+        REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+        REQUIRE(npt_lookup_is(&npt_test_space, NPT_TEST_POOL_PA,
+                LAPISID_MEMORY_READ, audit, 0) == 0);
+    }
+    npt_tables[4].entries[0] = NPT_TEST_POOL_PA | UINT64_C(0x67) | NPT_TEST_NX;
+    REQUIRE(npt_lookup_is(&npt_test_space, NPT_TEST_POOL_PA,
+            LAPISID_MEMORY_WRITE, ok, NPT_TEST_POOL_PA) == 0);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_tables[4].entries[0] = 0;
+    /* The same for LP 1's VMCB page and for a hole below 1 MiB. */
+    npt_tables[4].entries[0x21] = UINT64_C(0x08021067) | NPT_TEST_NX;
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x08021000),
+            LAPISID_MEMORY_WRITE, ok, UINT64_C(0x08021000)) == 0);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_tables[4].entries[0x21] = 0;
+    npt_tables[3].entries[0x9f] = UINT64_C(0x9f067) | NPT_TEST_NX;
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x9f000),
+            LAPISID_MEMORY_READ, ok, UINT64_C(0x9f000)) == 0);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_tables[3].entries[0x9f] = 0;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+
+    /* A child retargeted at another table in use, at a spare pool table and
+     * at an unclaimed page; a 1-GByte leaf, which build never writes. */
+    saved = npt_tables[1].entries[1];
+    npt_tables[1].entries[1] = npt_table_entry(9);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x40000000),
+            LAPISID_MEMORY_READ, audit, 0) == 0);
+    npt_tables[1].entries[1] = npt_table_entry(20);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x40000000),
+            LAPISID_MEMORY_READ, audit, 0) == 0);
+    /* Even with a leaf in it: a spare table is no table in use. */
+    npt_tables[20].entries[0] = UINT64_C(0x400000a5) | NPT_TEST_NX;
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x40000000),
+            LAPISID_MEMORY_READ, audit, 0) == 0);
+    npt_tables[20].entries[0] = 0;
+    npt_tables[1].entries[1] = UINT64_C(0x08050027);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x40000000),
+            LAPISID_MEMORY_READ, audit, 0) == 0);
+    npt_tables[1].entries[1] = UINT64_C(0x400000a7) | NPT_TEST_NX;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x40000000),
+            LAPISID_MEMORY_READ, audit, 0) == 0);
+    npt_tables[1].entries[1] = saved;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+
+    /* A spare pool table that is no longer zero. */
+    npt_tables[20].entries[7] = 1;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_tables[20].entries[7] = 0;
+    npt_tables[23].entries[511] = NPT_TEST_NX;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_tables[23].entries[511] = 0;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+
+    /* The regions, which the space refers to, changed after build. */
+    npt_regions[6].permissions = 3;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_regions[6].permissions = 1;
+    npt_regions[6].pat_index = 4;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_regions[6].pat_index = 5;
+    npt_regions[12].base = UINT64_C(0xfec01000);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_regions[12].base = UINT64_C(0xfec00000);
+    npt_regions[14].size = UINT64_C(0x1000);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_regions[14].size = UINT64_C(0x200000);
+    npt_regions[0].writable_executable_audited = 0;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_regions[0].writable_executable_audited = 1;
+    npt_regions[13].reserved[4] = 1;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_regions[13].reserved[4] = 0;
+    REQUIRE(memcmp(npt_regions, npt_region_list, sizeof(npt_region_list)) == 0);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+
+    /* The pool array changed: two tables swapped, in order or not, an
+     * unaligned spare, a spare outside every range, no table. */
+    location = npt_pool[3];
+    npt_pool[3].table = npt_pool[4].table;
+    npt_pool[4].table = location.table;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_pool[3].physical_address = npt_pool[4].physical_address;
+    npt_pool[4].physical_address = location.physical_address;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_pool_setup();
+    REQUIRE(npt_build_fixture(NPT_TEST_TABLES, &capability, &legacy) == 0);
+    location = npt_pool[3];
+    npt_pool[3].table = npt_tables_before;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_pool[3] = location;
+    npt_pool[20].physical_address += UINT64_C(0x800);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_pool[20].physical_address -= UINT64_C(0x800);
+    npt_pool[23].physical_address = UINT64_C(0x09000000);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_pool[23].physical_address = NPT_TEST_POOL_PA + UINT64_C(0x17000);
+    npt_pool[5].table = (lapisid_translation_table *)0;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_pool[5].table = &npt_tables[5];
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+
+    /* The description changed: malformed is INVALID_ARGUMENT, anything
+     * else that differs from what build wrote is AUDIT_REQUIRED. */
+    copy = npt_test_space;
+    copy.built = 0;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy.built = 2;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy = npt_test_space;
+    copy.pool = (lapisid_table_location *)0;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy = npt_test_space;
+    copy.regions = (const lapisid_npt_region *)0;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy = npt_test_space;
+    copy.pool_capacity = 0;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy.pool_capacity = LAPISID_NPT_MAX_POOL_TABLES + 1u;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy = npt_test_space;
+    copy.table_count = 0;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy.table_count = NPT_TEST_TABLES + 1u;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy.table_count = NPT_TEST_NEEDED - 1u;
+    REQUIRE(lapisid_npt_space_audit(&copy) == audit);
+    copy.table_count = NPT_TEST_NEEDED + 1u;
+    REQUIRE(lapisid_npt_space_audit(&copy) == audit);
+    copy = npt_test_space;
+    copy.region_count = 0;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy.region_count = LAPISID_NPT_MAX_REGIONS + 1u;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy.region_count = NPT_TEST_REGIONS - 1u;
+    REQUIRE(lapisid_npt_space_audit(&copy) == audit);
+    copy = npt_test_space;
+    copy.protected_range_count = 0;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy.protected_range_count = LAPISID_MAX_PROTECTED_RANGES + 1u;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy.protected_range_count = 1;
+    REQUIRE(lapisid_npt_space_audit(&copy) == audit);
+    copy = npt_test_space;
+    copy.effective_physical_address_bits = 0;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy.effective_physical_address_bits = 53;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy.effective_physical_address_bits = 47;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy = npt_test_space;
+    copy.address_bits = 0;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy.address_bits = 49;
+    REQUIRE(lapisid_npt_space_audit(&copy) == invalid);
+    copy.address_bits = 47;
+    REQUIRE(lapisid_npt_space_audit(&copy) == audit);
+    copy = npt_test_space;
+    copy.root_pa = npt_pool[1].physical_address;
+    REQUIRE(lapisid_npt_space_audit(&copy) == audit);
+    copy = npt_test_space;
+    copy.protected_ranges[0].base += UINT64_C(0x1000);
+    REQUIRE(lapisid_npt_space_audit(&copy) == audit);
+    copy = npt_test_space;
+    copy.protected_ranges[0].size -= UINT64_C(0x1000);
+    REQUIRE(lapisid_npt_space_audit(&copy) == audit);
+    copy = npt_test_space;
+    copy.protected_ranges[0].size += UINT64_C(0x1000);
+    REQUIRE(lapisid_npt_space_audit(&copy) == audit);
+    copy = npt_test_space;
+    copy.protected_ranges[2].size = UINT64_C(0x1000);
+    REQUIRE(lapisid_npt_space_audit(&copy) == audit);
+    copy = npt_test_space;
+    copy.protected_ranges[0] = npt_test_space.protected_ranges[1];
+    copy.protected_ranges[1] = npt_test_space.protected_ranges[0];
+    REQUIRE(lapisid_npt_space_audit(&copy) == audit);
+    REQUIRE(lapisid_npt_space_audit((const lapisid_npt_space *)0) == invalid);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+    return 0;
+}
+
+static int test_npt_space_inputs(void)
+{
+    static union {
+        lapisid_npt_space space;
+        lapisid_npt_region regions[NPT_TEST_REGIONS];
+    } region_alias;
+    static union {
+        lapisid_npt_space space;
+        lapisid_table_location pool[NPT_TEST_NEEDED];
+    } pool_alias;
+    static union {
+        lapisid_npt_space space;
+        lapisid_page_ledger ledger;
+    } ledger_alias;
+    static union {
+        lapisid_npt_space space;
+        lapisid_svm_capability capability;
+    } capability_alias;
+    static union {
+        lapisid_npt_space space;
+        lapisid_page_record records[NPT_TEST_RECORDS];
+    } records_alias;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const lapisid_status unsupported = LAPISID_STATUS_UNSUPPORTED;
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_svm_capability bad;
+    static lapisid_page_record records_copy[NPT_TEST_RECORDS];
+    lapisid_page_ledger moved;
+    lapisid_page_ledger ledger_copy;
+    lapisid_table_location location;
+    uint32_t i;
+    REQUIRE(npt_fixture(NPT_TEST_NEEDED, &capability, &legacy) == 0);
+    memset(&npt_test_space, 0xa5, sizeof(npt_test_space));
+
+    /* NULL pointers. */
+    REQUIRE(npt_inputs_fail((const lapisid_svm_capability *)0, &npt_ledger,
+            npt_regions, NPT_TEST_REGIONS, invalid) == 0);
+    REQUIRE(npt_inputs_fail(&capability, (const lapisid_page_ledger *)0,
+            npt_regions, NPT_TEST_REGIONS, invalid) == 0);
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger,
+            (const lapisid_npt_region *)0, NPT_TEST_REGIONS, invalid) == 0);
+    REQUIRE(lapisid_npt_space_required_tables(&capability, &npt_ledger,
+            npt_regions, NPT_TEST_REGIONS, (uint32_t *)0) == invalid);
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, (lapisid_table_location *)0, NPT_TEST_NEEDED,
+            &npt_test_space, invalid) == 0);
+    REQUIRE(lapisid_npt_space_build(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED,
+            (lapisid_npt_space *)0) == invalid);
+
+    /* A capability the gate could not produce: UNSUPPORTED before the
+     * ledger and the regions are judged. */
+    bad = capability;
+    bad.asid_count = 1;
+    REQUIRE(npt_inputs_fail(&bad, &npt_ledger, npt_regions, NPT_TEST_REGIONS,
+            unsupported) == 0);
+    REQUIRE(npt_inputs_fail(&bad, (const lapisid_page_ledger *)&npt_other_ledger,
+            npt_regions, 0, unsupported) == 0);
+    bad = capability;
+    bad.npt_change_tlb_control = 0x07;
+    REQUIRE(npt_inputs_fail(&bad, &npt_ledger, npt_regions, NPT_TEST_REGIONS,
+            unsupported) == 0);
+    bad = capability;
+    bad.effective_physical_address_bits = 49;
+    REQUIRE(npt_inputs_fail(&bad, &npt_ledger, npt_regions, NPT_TEST_REGIONS,
+            unsupported) == 0);
+    bad = capability;
+    bad.guest_physical_address_bits = 0;
+    REQUIRE(npt_inputs_fail(&bad, &npt_ledger, npt_regions, NPT_TEST_REGIONS,
+            unsupported) == 0);
+
+    /* The ledger: unusable is INVALID_ARGUMENT and damaged AUDIT_REQUIRED,
+     * as in lapisid_page_ledger_audit; a VMX ledger, or one at a width other
+     * than the capability's effective width (DOC5-03), AUDIT_REQUIRED. */
+    moved = npt_ledger;
+    moved.initialized = 0;
+    REQUIRE(npt_inputs_fail(&capability, &moved, npt_regions, NPT_TEST_REGIONS,
+            invalid) == 0);
+    REQUIRE(npt_records[100].owner == LAPISID_PAGE_FREE);
+    npt_records[100].owner = 9;
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, audit) == 0);
+    npt_records[100].owner = LAPISID_PAGE_FREE;
+    REQUIRE(npt_ledger_setup(&npt_other_ledger, npt_other_records,
+            LAPISID_BACKEND_VMX, 48, NPT_TEST_NEEDED) == LAPISID_STATUS_OK);
+    REQUIRE(npt_inputs_fail(&capability, &npt_other_ledger, npt_regions,
+            NPT_TEST_REGIONS, audit) == 0);
+    REQUIRE(npt_ledger_setup(&npt_other_ledger, npt_other_records,
+            LAPISID_BACKEND_SVM, 47, NPT_TEST_NEEDED) == LAPISID_STATUS_OK);
+    REQUIRE(npt_inputs_fail(&capability, &npt_other_ledger, npt_regions,
+            NPT_TEST_REGIONS, audit) == 0);
+    REQUIRE(npt_ledger_setup(&npt_other_ledger, npt_other_records,
+            LAPISID_BACKEND_SVM, 52, NPT_TEST_NEEDED) == LAPISID_STATUS_OK);
+    REQUIRE(npt_inputs_fail(&capability, &npt_other_ledger, npt_regions,
+            NPT_TEST_REGIONS, audit) == 0);
+
+    /* The regions. */
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions, 0,
+            invalid) == 0);
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            LAPISID_NPT_MAX_REGIONS + 1u, invalid) == 0);
+    npt_regions[2].base = UINT64_C(0x20000800);
+    npt_regions[2].size = UINT64_C(0x000ff800);
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions_setup();
+    npt_regions[2].size = UINT64_C(0x000ff800);
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions[2].size = 0;
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions[2].size = UINT64_C(0x00101000);
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions_setup();
+    npt_regions[2] = npt_region_list[3];
+    npt_regions[3] = npt_region_list[2];
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions[2] = npt_region_list[2];
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions_setup();
+    npt_regions[14].size = UINT64_C(0x201000);
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions[14].base = UINT64_C(1) << 48;
+    npt_regions[14].size = UINT64_C(0x1000);
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions[14].base = UINT64_C(0xffffffe00000);
+    npt_regions[14].size = UINT64_C(0xfffffffffffff000);
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions_setup();
+    {
+        static const uint8_t bad_permissions[6] = {0, 2, 4, 6, 9, 0x83};
+        for (i = 0; i < 6u; ++i) {
+            npt_regions[1].permissions = bad_permissions[i];
+            REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+                    NPT_TEST_REGIONS, invalid) == 0);
+        }
+    }
+    npt_regions[1].permissions = 7; /* RWX without the audit flag */
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions_setup();
+    npt_regions[6].writable_executable_audited = 2;
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions_setup();
+    npt_regions[6].pat_index = 8;
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions[6].pat_index = 0xff;
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    for (i = 0; i < 5u; ++i) {
+        npt_regions_setup();
+        npt_regions[6].reserved[i] = 1;
+        REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+                NPT_TEST_REGIONS, invalid) == 0);
+    }
+    /* The audit flag is allowed on a region that does not need it. */
+    npt_regions_setup();
+    npt_regions[6].writable_executable_audited = 1;
+    REQUIRE(npt_required_is(&capability, &npt_ledger, NPT_TEST_REGIONS,
+            NPT_TEST_NEEDED) == 0);
+    npt_regions_setup();
+
+    /* The pool, which only build reads. */
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, 0, &npt_test_space, invalid) == 0);
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, LAPISID_NPT_MAX_POOL_TABLES + 1u,
+            &npt_test_space, invalid) == 0);
+    location = npt_pool[3];
+    npt_pool[3].table = (lapisid_translation_table *)0;
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            invalid) == 0);
+    npt_pool[3].table = (lapisid_translation_table *)(uintptr_t)
+        ((uintptr_t)location.table + 8u);
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            invalid) == 0);
+    npt_pool[3].table = npt_pool[2].table;
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            invalid) == 0);
+    npt_pool[3].table = npt_pool[4].table;
+    npt_pool[4].table = location.table;
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            invalid) == 0);
+    npt_pool_setup();
+    npt_pool[3].physical_address += UINT64_C(0x800);
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            invalid) == 0);
+    npt_pool[3].physical_address = npt_pool[2].physical_address;
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            invalid) == 0);
+    npt_pool[3].physical_address = npt_pool[4].physical_address;
+    npt_pool[4].physical_address = location.physical_address;
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            invalid) == 0);
+    npt_pool_setup();
+    npt_pool[15].physical_address = UINT64_C(1) << 48;
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            invalid) == 0);
+    npt_pool_setup();
+
+    /* No pool table may hold *space or an input, and *space may not
+     * overlap an input. */
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED,
+            (lapisid_npt_space *)(void *)&npt_tables[3], invalid) == 0);
+    memcpy(&npt_tables[2], npt_regions, sizeof(npt_region_list));
+    REQUIRE(npt_build_fails(&capability, &npt_ledger,
+            (const lapisid_npt_region *)(const void *)&npt_tables[2],
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            invalid) == 0);
+    memcpy(&npt_tables[4], npt_pool, sizeof(npt_pool[0]) * NPT_TEST_NEEDED);
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, (lapisid_table_location *)(void *)&npt_tables[4],
+            NPT_TEST_NEEDED, &npt_test_space, invalid) == 0);
+    memcpy(&npt_tables[5], &capability, sizeof(capability));
+    REQUIRE(npt_build_fails(
+            (const lapisid_svm_capability *)(const void *)&npt_tables[5],
+            &npt_ledger, npt_regions, NPT_TEST_REGIONS, npt_pool,
+            NPT_TEST_NEEDED, &npt_test_space, invalid) == 0);
+    memcpy(&npt_tables[6], &npt_ledger, sizeof(npt_ledger));
+    REQUIRE(npt_build_fails(&capability,
+            (const lapisid_page_ledger *)(const void *)&npt_tables[6],
+            npt_regions, NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED,
+            &npt_test_space, invalid) == 0);
+    memcpy(&npt_tables[7], npt_records, sizeof(npt_records));
+    moved = npt_ledger;
+    moved.records = (lapisid_page_record *)(void *)&npt_tables[7];
+    REQUIRE(lapisid_page_ledger_audit(&moved) == LAPISID_STATUS_OK);
+    REQUIRE(npt_build_fails(&capability, &moved, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            invalid) == 0);
+    memcpy(region_alias.regions, npt_region_list, sizeof(npt_region_list));
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, region_alias.regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &region_alias.space,
+            invalid) == 0);
+    REQUIRE(memcmp(region_alias.regions, npt_region_list,
+            sizeof(npt_region_list)) == 0);
+    memcpy(pool_alias.pool, npt_pool, sizeof(pool_alias.pool));
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, pool_alias.pool, NPT_TEST_NEEDED,
+            &pool_alias.space, invalid) == 0);
+    memcpy(&ledger_alias.ledger, &npt_ledger, sizeof(npt_ledger));
+    REQUIRE(npt_build_fails(&capability, &ledger_alias.ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &ledger_alias.space,
+            invalid) == 0);
+    memcpy(&capability_alias.capability, &capability, sizeof(capability));
+    REQUIRE(npt_build_fails(&capability_alias.capability, &npt_ledger,
+            npt_regions, NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED,
+            &capability_alias.space, invalid) == 0);
+    memcpy(records_alias.records, npt_records, sizeof(npt_records));
+    moved = npt_ledger;
+    moved.records = records_alias.records;
+    REQUIRE(npt_build_fails(&capability, &moved, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &records_alias.space,
+            invalid) == 0);
+    /* required_tables' output may not lie in an input either. */
+    REQUIRE(lapisid_npt_space_required_tables(&capability, &npt_ledger,
+            npt_regions, NPT_TEST_REGIONS,
+            (uint32_t *)(void *)&npt_regions[1].size) == invalid);
+    REQUIRE(memcmp(npt_regions, npt_region_list, sizeof(npt_region_list)) == 0);
+    memcpy(&ledger_copy, &npt_ledger, sizeof(ledger_copy));
+    REQUIRE(lapisid_npt_space_required_tables(&capability, &npt_ledger,
+            npt_regions, NPT_TEST_REGIONS, &npt_ledger.range_count) == invalid);
+    REQUIRE(memcmp(&ledger_copy, &npt_ledger, sizeof(ledger_copy)) == 0);
+    memcpy(records_copy, npt_records, sizeof(records_copy));
+    REQUIRE(lapisid_npt_space_required_tables(&capability, &npt_ledger,
+            npt_regions, NPT_TEST_REGIONS,
+            (uint32_t *)(void *)&npt_records[5]) == invalid);
+    REQUIRE(memcmp(records_copy, npt_records, sizeof(records_copy)) == 0);
+    memcpy(&bad, &capability, sizeof(bad));
+    REQUIRE(lapisid_npt_space_required_tables(&bad, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, (uint32_t *)(void *)&bad) == invalid);
+    REQUIRE(memcmp(&bad, &capability, sizeof(bad)) == 0);
+    npt_pool_setup();
+
+    /* The ledger's table pages must be exactly the pool. */
+    npt_pool[15].physical_address = UINT64_C(0x08050000); /* free */
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            audit) == 0);
+    npt_pool[15].physical_address = UINT64_C(0x08020000); /* LP 0's VMCB */
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            audit) == 0);
+    npt_pool[15].physical_address = UINT64_C(0x09000000); /* no range */
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            audit) == 0);
+    npt_pool[15].physical_address = UINT64_C(0x1000000000); /* range B */
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            audit) == 0);
+    npt_pool_setup();
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED - 1u, &npt_test_space,
+            audit) == 0);
+    REQUIRE(npt_ledger_setup(&npt_other_ledger, npt_other_records,
+            LAPISID_BACKEND_SVM, 48, NPT_TEST_NEEDED + 1u) == LAPISID_STATUS_OK);
+    REQUIRE(npt_build_fails(&capability, &npt_other_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space,
+            audit) == 0);
+    /* All of that is judged before the size: a pool of 15 exact claims
+     * is too small for this space. */
+    REQUIRE(npt_ledger_setup(&npt_other_ledger, npt_other_records,
+            LAPISID_BACKEND_SVM, 48, NPT_TEST_NEEDED - 1u) == LAPISID_STATUS_OK);
+    REQUIRE(npt_build_fails(&capability, &npt_other_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED - 1u, &npt_test_space,
+            unsupported) == 0);
+
+    /* The table limit: one region over all of 2^48 bytes needs 262657
+     * tables, more than LAPISID_NPT_MAX_POOL_TABLES. */
+    npt_regions_setup();
+    npt_regions[0].base = 0;
+    npt_regions[0].size = UINT64_C(1) << 48;
+    npt_regions[0].permissions = 1;
+    npt_regions[0].writable_executable_audited = 0;
+    REQUIRE(npt_required_fails(&capability, &npt_ledger, npt_regions, 1,
+            unsupported) == 0);
+    REQUIRE(npt_build_fails(&capability, &npt_ledger, npt_regions, 1,
+            npt_pool, NPT_TEST_NEEDED, &npt_test_space, unsupported) == 0);
+    /* LAPISID_NPT_MAX_REGIONS one-page regions two pages apart from 4 GiB:
+     * 8 MBytes in four page tables, one PD, PDPT and root; one more region
+     * is refused. */
+    for (i = 0; i <= LAPISID_NPT_MAX_REGIONS; ++i) {
+        memset(&npt_regions[i], 0, sizeof(npt_regions[i]));
+        npt_regions[i].base = UINT64_C(0x100000000) + UINT64_C(0x2000) * i;
+        npt_regions[i].size = UINT64_C(0x1000);
+        npt_regions[i].permissions = 1;
+    }
+    REQUIRE(npt_required_is(&capability, &npt_ledger, LAPISID_NPT_MAX_REGIONS,
+            7) == 0);
+    REQUIRE(npt_inputs_fail(&capability, &npt_ledger, npt_regions,
+            LAPISID_NPT_MAX_REGIONS + 1u, invalid) == 0);
+    REQUIRE(lapisid_npt_space_build(&capability, &npt_ledger, npt_regions,
+            LAPISID_NPT_MAX_REGIONS, npt_pool, NPT_TEST_NEEDED,
+            &npt_test_space) == LAPISID_STATUS_OK);
+    REQUIRE(npt_test_space.table_count == 7);
+    REQUIRE(npt_tables_zero(7, NPT_TEST_NEEDED) == 0);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == LAPISID_STATUS_OK);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x1007fe000),
+            LAPISID_MEMORY_READ, LAPISID_STATUS_OK, UINT64_C(0x1007fe000)) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x1007ff000),
+            LAPISID_MEMORY_READ, audit, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x100800000),
+            LAPISID_MEMORY_READ, audit, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x100000000),
+            LAPISID_MEMORY_WRITE, audit, 0) == 0);
+    /* A region wholly inside a protected range maps nothing and needs no
+     * table; the page after range B needs a PD and a PT. */
+    npt_regions_setup();
+    npt_regions[1].base = UINT64_C(0x1000000000);
+    npt_regions[1].size = UINT64_C(0x10000);
+    npt_regions[1].permissions = 1;
+    REQUIRE(npt_required_is(&capability, &npt_ledger, 2, 4) == 0);
+    npt_regions[1].base = UINT64_C(0x1000010000);
+    npt_regions[1].size = UINT64_C(0x1000);
+    REQUIRE(npt_required_is(&capability, &npt_ledger, 2, 6) == 0);
+    npt_regions_setup();
+    npt_pool_setup();
+    return 0;
+}
+
+static int test_npt_space_widths(void)
+{
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const uint64_t sme_limit = UINT64_C(1) << 43;
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_svm_capability narrow;
+    lapisid_svm_capability sme;
+    lapisid_vmcb_control_layout layout;
+    uint64_t saved;
+    uint32_t i;
+    REQUIRE(npt_fixture(NPT_TEST_NEEDED, &capability, &legacy) == 0);
+    memset(&layout, 0, sizeof(layout));
+    layout.vmcb_pa = UINT64_C(0x08020000);
+    layout.msrpm_pa = UINT64_C(0x08030000);
+    layout.iopm_pa = UINT64_C(0x08032000);
+    layout.nested_cr3_pa = NPT_TEST_POOL_PA;
+    layout.guest_asid = 1;
+
+    /* A guest width of 40 (Fn8000_0008_EAX[23:16]) below the effective
+     * width of 48: the space ends at 2^40, so the region at the top of
+     * 2^48 is refused, and a space built for it is bound to that
+     * capability only. */
+    svm_test_captures(16);
+    for (i = 0; i < 16u; ++i)
+        svm_captures[i].address_leaf.eax = UINT32_C(0x00283030);
+    REQUIRE(svm_gate_passes(16, &narrow) == 0);
+    REQUIRE(narrow.guest_physical_address_bits == 40 &&
+            narrow.effective_physical_address_bits == 48);
+    REQUIRE(npt_inputs_fail(&narrow, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    REQUIRE(npt_required_is(&narrow, &npt_ledger, NPT_TEST_REGIONS - 1u,
+            NPT_TEST_NEEDED - 2u) == 0);
+    REQUIRE(lapisid_npt_space_build(&narrow, &npt_ledger, npt_regions,
+            NPT_TEST_REGIONS - 1u, npt_pool, NPT_TEST_NEEDED,
+            &npt_test_space) == ok);
+    REQUIRE(npt_test_space.address_bits == 40 &&
+            npt_test_space.table_count == NPT_TEST_NEEDED - 2u);
+    for (i = 0; i < LAPISID_PAGE_TABLE_ENTRY_COUNT; ++i)
+        REQUIRE(npt_tables[0].entries[i] == (i == 0 ? npt_table_entry(1) :
+                i == 1 ? npt_table_entry(11) : 0));
+    REQUIRE(npt_tables_are(1, NPT_TEST_NEEDED - 2u) == 0);
+    REQUIRE(npt_tables_zero(NPT_TEST_NEEDED - 2u, NPT_TEST_NEEDED) == 0);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &narrow,
+            &npt_ledger) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == audit);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&narrow, &npt_ledger,
+            &npt_test_space, &layout, 0) == ok);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &layout, 0) == audit);
+    /* The space's own effective width is bound too: with memory
+     * encryption and the same guest width the mapping width is still 40,
+     * but this space was built at an effective width of 48. */
+    svm_test_captures(16);
+    for (i = 0; i < 16u; ++i) {
+        svm_captures[i].address_leaf.eax = UINT32_C(0x00283030);
+        svm_captures[i].syscfg = LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN;
+    }
+    REQUIRE(svm_gate_passes(16, &sme) == 0);
+    REQUIRE(sme.effective_physical_address_bits == 43 &&
+            sme.guest_physical_address_bits == 40);
+    REQUIRE(npt_ledger_setup(&npt_other_ledger, npt_other_records,
+            LAPISID_BACKEND_SVM, 43, NPT_TEST_NEEDED) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &sme,
+            &npt_other_ledger) == audit);
+
+    /* Memory encryption on (SYSCFG MemEncryptionModeEn): effective width
+     * 43, C-bit 51. The ledger must be at 43 bits; a 48-bit ledger is
+     * refused with this capability and a 43-bit one with the 48-bit
+     * capability (DOC5-03), here as in the binding. */
+    svm_test_captures(16);
+    for (i = 0; i < 16u; ++i)
+        svm_captures[i].syscfg = LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN;
+    REQUIRE(svm_gate_passes(16, &sme) == 0);
+    REQUIRE(sme.effective_physical_address_bits == 43 &&
+            sme.guest_physical_address_bits == 48);
+    REQUIRE(npt_ledger_setup(&npt_other_ledger, npt_other_records,
+            LAPISID_BACKEND_SVM, 43, NPT_TEST_NEEDED) == ok);
+    REQUIRE(npt_inputs_fail(&sme, &npt_ledger, npt_regions, NPT_TEST_REGIONS,
+            audit) == 0);
+    npt_regions[14].base = sme_limit - UINT64_C(0x200000);
+    REQUIRE(npt_inputs_fail(&capability, &npt_other_ledger, npt_regions,
+            NPT_TEST_REGIONS, audit) == 0);
+    /* Regions end at or below 2^43. */
+    npt_regions[14].base = sme_limit - UINT64_C(0x1000);
+    npt_regions[14].size = UINT64_C(0x2000);
+    REQUIRE(npt_inputs_fail(&sme, &npt_other_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions[14].base = sme_limit;
+    npt_regions[14].size = UINT64_C(0x1000);
+    REQUIRE(npt_inputs_fail(&sme, &npt_other_ledger, npt_regions,
+            NPT_TEST_REGIONS, invalid) == 0);
+    npt_regions[14].base = sme_limit - UINT64_C(0x200000);
+    npt_regions[14].size = UINT64_C(0x200000);
+    REQUIRE(npt_required_is(&sme, &npt_other_ledger, NPT_TEST_REGIONS,
+            NPT_TEST_NEEDED) == 0);
+    REQUIRE(lapisid_npt_space_build(&sme, &npt_other_ledger, npt_regions,
+            NPT_TEST_REGIONS, npt_pool, NPT_TEST_NEEDED, &npt_test_space) ==
+            ok);
+    REQUIRE(npt_test_space.address_bits == 43 &&
+            npt_test_space.effective_physical_address_bits == 43);
+    /* The same tables as at 48 bits except where the last region now
+     * lies: PML4 slot 15, then PDPT and PD slot 511. */
+    for (i = 0; i < LAPISID_PAGE_TABLE_ENTRY_COUNT; ++i) {
+        REQUIRE(npt_tables[0].entries[i] == (i == 0 ? npt_table_entry(1) :
+                i == 1 ? npt_table_entry(11) :
+                i == 15 ? npt_table_entry(14) : 0));
+        REQUIRE(npt_tables[15].entries[i] == (i == 511 ?
+                ((sme_limit - UINT64_C(0x200000)) | UINT64_C(0xe7) |
+                 NPT_TEST_NX) : 0));
+    }
+    REQUIRE(npt_tables_are(1, 15) == 0);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &sme,
+            &npt_other_ledger) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_other_ledger) == audit);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &sme,
+            &npt_ledger) == audit);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&sme, &npt_other_ledger,
+            &npt_test_space, &layout, 0) == ok);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&sme, &npt_ledger,
+            &npt_test_space, &layout, 0) == audit);
+    /* Nothing at or above 2^43 is mapped: not the C-bit alias of the root
+     * table (bit 47) nor the page at 2^43. */
+    REQUIRE(npt_lookup_is(&npt_test_space, sme_limit - UINT64_C(0x1000),
+            LAPISID_MEMORY_WRITE, ok, sme_limit - UINT64_C(0x1000)) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, sme_limit, LAPISID_MEMORY_READ,
+            audit, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space,
+            (UINT64_C(1) << 47) | NPT_TEST_POOL_PA, LAPISID_MEMORY_READ,
+            audit, 0) == 0);
+    /* A leaf moved above the width does not decode; moved below it, the
+     * walker follows it and only the audit refuses it. */
+    saved = npt_tables[12].entries[0];
+    npt_tables[12].entries[0] = saved | (UINT64_C(1) << 47);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x8000000000),
+            LAPISID_MEMORY_READ, audit, 0) == 0);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_tables[12].entries[0] = saved ^ (UINT64_C(1) << 42);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x8000000000),
+            LAPISID_MEMORY_READ, ok, UINT64_C(0x48000000000)) == 0);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == audit);
+    npt_tables[12].entries[0] = saved;
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+    npt_regions_setup();
+    return 0;
+}
+
+/* Protected ranges that end and start on 2-MByte boundaries inside the RAM
+ * region: 07F00000h..08000000h (256 pages, holding the pool) and
+ * 08200000h..08210000h. The blocks holding them get page tables; the block
+ * between them, touching both, is one 2-MByte leaf. */
+static int test_npt_space_range_edges(void)
+{
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const uint64_t pool_base = UINT64_C(0x07f00000);
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_protected_range ranges[2];
+    uint32_t i;
+    REQUIRE(npt_fixture(0, &capability, &legacy) == 0);
+    ranges[0].base = pool_base;
+    ranges[0].size = UINT64_C(0x00100000);
+    ranges[1].base = UINT64_C(0x08200000);
+    ranges[1].size = UINT64_C(0x00010000);
+    memset(&npt_other_ledger, 0, sizeof(npt_other_ledger));
+    REQUIRE(lapisid_page_ledger_initialize(ranges, 2, LAPISID_BACKEND_SVM, 48,
+            2, npt_other_records, NPT_TEST_RECORDS, &npt_other_ledger) == ok);
+    for (i = 0; i < NPT_TEST_TABLES; ++i) {
+        npt_pool[i].physical_address = pool_base + UINT64_C(0x1000) * i;
+        REQUIRE(lapisid_page_ledger_claim(&npt_other_ledger,
+                npt_pool[i].physical_address, 1,
+                LAPISID_PAGE_TRANSLATION_TABLE, LAPISID_LP_INDEX_UNKNOWN) == ok);
+    }
+    REQUIRE(npt_required_is(&capability, &npt_other_ledger, NPT_TEST_REGIONS,
+            NPT_TEST_NEEDED + 1u) == 0);
+    REQUIRE(lapisid_npt_space_build(&capability, &npt_other_ledger,
+            npt_regions, NPT_TEST_REGIONS, npt_pool, NPT_TEST_TABLES,
+            &npt_test_space) == ok);
+    REQUIRE(npt_test_space.table_count == NPT_TEST_NEEDED + 1u &&
+            npt_test_space.root_pa == pool_base);
+    /* PD 2: page tables 3, 4 and 5 at slots 0, 63 and 65, 2-MByte leaves
+     * at 62 and 64, page tables 6 and 7 at slots 256 and 384. */
+    REQUIRE(npt_tables[2].entries[0] == ((pool_base + 0x3000) | 0x27) &&
+            npt_tables[2].entries[62] ==
+                (UINT64_C(0x07c00000) | 0xe7 | NPT_TEST_NX) &&
+            npt_tables[2].entries[63] == ((pool_base + 0x4000) | 0x27) &&
+            npt_tables[2].entries[64] ==
+                (UINT64_C(0x08000000) | 0xe7 | NPT_TEST_NX) &&
+            npt_tables[2].entries[65] == ((pool_base + 0x5000) | 0x27) &&
+            npt_tables[2].entries[66] ==
+                (UINT64_C(0x08400000) | 0xe7 | NPT_TEST_NX) &&
+            npt_tables[2].entries[256] == ((pool_base + 0x6000) | 0x27) &&
+            npt_tables[2].entries[384] == ((pool_base + 0x7000) | 0x27));
+    for (i = 0; i < LAPISID_PAGE_TABLE_ENTRY_COUNT; ++i) {
+        const uint64_t page = UINT64_C(0x1000) * i;
+        REQUIRE(npt_tables[4].entries[i] == (i < 256u ?
+                ((UINT64_C(0x07e00000) + page) | 0x67 | NPT_TEST_NX) : 0));
+        REQUIRE(npt_tables[5].entries[i] == (i < 16u ? 0 :
+                ((UINT64_C(0x08200000) + page) | 0x67 | NPT_TEST_NX)));
+    }
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_other_ledger) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == audit);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x07eff000),
+            LAPISID_MEMORY_WRITE, ok, UINT64_C(0x07eff000)) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, pool_base, LAPISID_MEMORY_READ,
+            audit, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x07fff000),
+            LAPISID_MEMORY_READ, audit, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x08000000),
+            LAPISID_MEMORY_WRITE, ok, UINT64_C(0x08000000)) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x081ff000),
+            LAPISID_MEMORY_WRITE, ok, UINT64_C(0x081ff000)) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x08200000),
+            LAPISID_MEMORY_READ, audit, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x0820f000),
+            LAPISID_MEMORY_READ, audit, 0) == 0);
+    REQUIRE(npt_lookup_is(&npt_test_space, UINT64_C(0x08210000),
+            LAPISID_MEMORY_WRITE, ok, UINT64_C(0x08210000)) == 0);
+    npt_pool_setup();
+    return 0;
+}
+
+static int test_npt_space_binding(void)
+{
+    static lapisid_table_location pool_copy[NPT_TEST_TABLES];
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const lapisid_status unsupported = LAPISID_STATUS_UNSUPPORTED;
+    const uint32_t shared = LAPISID_LP_INDEX_UNKNOWN;
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_svm_capability sme;
+    lapisid_svm_capability bad;
+    lapisid_npt_space copy;
+    lapisid_page_ledger moved;
+    lapisid_protected_range ranges[2];
+    lapisid_vmcb_control_layout layout;
+    lapisid_vmcb_control_layout wrong;
+    uint64_t saved;
+    uint32_t lp;
+    uint32_t i;
+    REQUIRE(npt_build_fixture(NPT_TEST_NEEDED, &capability, &legacy) == 0);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &legacy,
+            &npt_ledger) == ok);
+    REQUIRE(lapisid_npt_space_check_binding((const lapisid_npt_space *)0,
+            &capability, &npt_ledger) == invalid);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space,
+            (const lapisid_svm_capability *)0, &npt_ledger) == invalid);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            (const lapisid_page_ledger *)0) == invalid);
+    bad = capability;
+    bad.asid_count = 1;
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &bad,
+            &npt_ledger) == unsupported);
+    copy = npt_test_space;
+    copy.built = 0;
+    REQUIRE(lapisid_npt_space_check_binding(&copy, &capability,
+            &npt_ledger) == invalid);
+    moved = npt_ledger;
+    moved.initialized = 0;
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &moved) == invalid);
+    /* The effective width differs (DOC5-03): 43 with memory encryption. */
+    svm_test_captures(16);
+    for (i = 0; i < 16u; ++i)
+        svm_captures[i].syscfg = LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN;
+    REQUIRE(svm_gate_passes(16, &sme) == 0);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &sme,
+            &npt_ledger) == audit);
+    /* A table entry changed after build. */
+    saved = npt_tables[7].entries[0];
+    npt_tables[7].entries[0] = saved | UINT64_C(0x42);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == audit);
+    npt_tables[7].entries[0] = saved;
+
+    /* The ledger changed after build, while the space's own audit still
+     * passes: one table page more, a pool page released or given to
+     * another owner, a table record with an LP index. */
+    REQUIRE(lapisid_page_ledger_claim(&npt_ledger, UINT64_C(0x08050000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == audit);
+    REQUIRE(lapisid_page_ledger_release(&npt_ledger, UINT64_C(0x08050000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == ok);
+    REQUIRE(lapisid_page_ledger_release(&npt_ledger, UINT64_C(0x0800f000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == audit);
+    REQUIRE(lapisid_page_ledger_claim(&npt_ledger, UINT64_C(0x0800f000), 1,
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == audit);
+    /* Also when another page takes its place as a table page, so the
+     * count of table pages matches again. */
+    REQUIRE(lapisid_page_ledger_claim(&npt_ledger, UINT64_C(0x08050000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_audit(&npt_ledger) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == audit);
+    REQUIRE(lapisid_page_ledger_release(&npt_ledger, UINT64_C(0x08050000),
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_release(&npt_ledger, UINT64_C(0x0800f000),
+            LAPISID_PAGE_HYPERVISOR_IMAGE, shared) == ok);
+    REQUIRE(lapisid_page_ledger_claim(&npt_ledger, UINT64_C(0x0800f000), 1,
+            LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == ok);
+    npt_records[3].logical_processor_index = 0;
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == audit);
+    npt_records[3].logical_processor_index = shared;
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == ok);
+    /* Another ledger with the same claims: bound alike when it is equal,
+     * refused when it is VMX, at another width or over other ranges. */
+    REQUIRE(npt_ledger_setup(&npt_other_ledger, npt_other_records,
+            LAPISID_BACKEND_SVM, 48, NPT_TEST_NEEDED) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_other_ledger) == ok);
+    REQUIRE(npt_ledger_setup(&npt_other_ledger, npt_other_records,
+            LAPISID_BACKEND_VMX, 48, NPT_TEST_NEEDED) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_other_ledger) == audit);
+    REQUIRE(npt_ledger_setup(&npt_other_ledger, npt_other_records,
+            LAPISID_BACKEND_SVM, 52, NPT_TEST_NEEDED) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_other_ledger) == audit);
+    ranges[0].base = NPT_TEST_POOL_PA;
+    ranges[0].size = UINT64_C(0x00100000);
+    ranges[1].base = UINT64_C(0x1000000000);
+    ranges[1].size = UINT64_C(0x00008000);
+    memset(&npt_other_ledger, 0, sizeof(npt_other_ledger));
+    REQUIRE(lapisid_page_ledger_initialize(ranges, 2, LAPISID_BACKEND_SVM, 48,
+            2, npt_other_records, NPT_TEST_RECORDS, &npt_other_ledger) == ok);
+    for (i = 0; i < NPT_TEST_NEEDED; ++i)
+        REQUIRE(lapisid_page_ledger_claim(&npt_other_ledger,
+                NPT_TEST_POOL_PA + UINT64_C(0x1000) * i, 1,
+                LAPISID_PAGE_TRANSLATION_TABLE, shared) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_other_ledger) == audit);
+    /* A space whose description the audit accepts but which is not the
+     * ledger's: range B dropped. */
+    copy = npt_test_space;
+    copy.protected_range_count = 1;
+    copy.protected_ranges[1].base = 0;
+    copy.protected_ranges[1].size = 0;
+    REQUIRE(lapisid_npt_space_audit(&copy) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&copy, &capability,
+            &npt_ledger) == audit);
+    /* ... or a third range added after range B. */
+    copy = npt_test_space;
+    copy.protected_range_count = 3;
+    copy.protected_ranges[2].base = UINT64_C(0x2000000000);
+    copy.protected_ranges[2].size = UINT64_C(0x1000);
+    REQUIRE(lapisid_npt_space_audit(&copy) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&copy, &capability,
+            &npt_ledger) == audit);
+
+    /* One VMCB layout per LP, every one with N_CR3 = the space's root:
+     * each passes the control check and the ownership check for its own
+     * LP only. */
+    memset(&layout, 0, sizeof(layout));
+    layout.vmcb_pa = UINT64_C(0x08020000);
+    layout.msrpm_pa = UINT64_C(0x08030000);
+    layout.iopm_pa = UINT64_C(0x08032000);
+    layout.nested_cr3_pa = npt_test_space.root_pa;
+    layout.guest_asid = 1;
+    for (lp = 0; lp < 2u; ++lp) {
+        wrong = layout;
+        wrong.vmcb_pa = UINT64_C(0x08020000) + UINT64_C(0x1000) * lp;
+        REQUIRE(lapisid_vmcb_initialize_control(&capability, &wrong,
+                &vmcb_page) == ok);
+        REQUIRE(lapisid_vmcb_check_control(&capability, &wrong,
+                &vmcb_page) == ok);
+        REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+                &npt_test_space, &wrong, lp) == ok);
+        REQUIRE(lapisid_vmcb_check_npt_ownership(&legacy, &npt_ledger,
+                &npt_test_space, &wrong, lp) == ok);
+        REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+                &npt_test_space, &wrong, 1u - lp) == audit);
+    }
+    /* N_CR3 elsewhere: another table, unaligned, above the width, zero. */
+    wrong = layout;
+    wrong.nested_cr3_pa = npt_pool[1].physical_address;
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &wrong, 0) == audit);
+    wrong.nested_cr3_pa = NPT_TEST_POOL_PA + UINT64_C(0x800);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &wrong, 0) == invalid);
+    wrong.nested_cr3_pa = UINT64_C(1) << 48;
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &wrong, 0) == invalid);
+    wrong.nested_cr3_pa = 0;
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &wrong, 0) == invalid);
+    /* The VMCB on a table page, a free page, unprotected memory; the
+     * MSRPM on a free page; the IOPM not at its claim's start. */
+    wrong = layout;
+    wrong.vmcb_pa = npt_pool[2].physical_address;
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &wrong, 0) == audit);
+    wrong.vmcb_pa = UINT64_C(0x08040000);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &wrong, 0) == audit);
+    wrong.vmcb_pa = UINT64_C(0x09000000);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &wrong, 0) == audit);
+    wrong = layout;
+    wrong.msrpm_pa = UINT64_C(0x08040000);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &wrong, 0) == audit);
+    wrong = layout;
+    wrong.iopm_pa = UINT64_C(0x08033000);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &wrong, 0) == audit);
+    /* A layout initialize_control would refuse: INVALID_ARGUMENT, but a
+     * capability the gate could not produce is UNSUPPORTED first. */
+    wrong = layout;
+    wrong.guest_asid = 0;
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &wrong, 0) == invalid);
+    wrong.guest_asid = capability.asid_count;
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &wrong, 0) == invalid);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&bad, &npt_ledger,
+            &npt_test_space, &wrong, 0) == unsupported);
+    wrong = layout;
+    wrong.msrpm_pa = UINT64_C(0x08031000); /* overlaps the IOPM */
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &wrong, 0) == invalid);
+    /* The binding is checked first after the layout: an unbuilt or changed
+     * space, a damaged ledger or another width refuse every layout. */
+    copy = npt_test_space;
+    copy.built = 0;
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger, &copy,
+            &layout, 0) == invalid);
+    npt_tables[0].entries[1] ^= UINT64_C(0x8);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &layout, 0) == audit);
+    npt_tables[0].entries[1] ^= UINT64_C(0x8);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&sme, &npt_ledger,
+            &npt_test_space, &layout, 0) == audit);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_other_ledger,
+            &npt_test_space, &layout, 0) == audit);
+    /* A second VMCB for LP 1 written behind the API: the ledger audit inside
+     * the binding refuses LP 0's layout too. */
+    REQUIRE(npt_records[0x22].owner == LAPISID_PAGE_FREE);
+    npt_records[0x22].owner = LAPISID_PAGE_CONTROL_PAGE;
+    npt_records[0x22].claim_pages = 1;
+    npt_records[0x22].logical_processor_index = 1;
+    REQUIRE(lapisid_page_ledger_check_claim(&npt_ledger, UINT64_C(0x08020000),
+            LAPISID_PAGE_CONTROL_PAGE, 0, 1) == ok);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &layout, 0) == audit);
+    npt_records[0x22].owner = LAPISID_PAGE_FREE;
+    npt_records[0x22].claim_pages = 0;
+    npt_records[0x22].logical_processor_index = shared;
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, &layout, 0) == ok);
+    REQUIRE(lapisid_vmcb_check_npt_ownership((const lapisid_svm_capability *)0,
+            &npt_ledger, &npt_test_space, &layout, 0) == invalid);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability,
+            (const lapisid_page_ledger *)0, &npt_test_space, &layout, 0) ==
+            invalid);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            (const lapisid_npt_space *)0, &layout, 0) == invalid);
+    REQUIRE(lapisid_vmcb_check_npt_ownership(&capability, &npt_ledger,
+            &npt_test_space, (const lapisid_vmcb_control_layout *)0, 0) ==
+            invalid);
+
+    /* A spare pool page moved off the ledger's table pages: the audit
+     * accepts the description, the binding does not. */
+    REQUIRE(npt_build_fixture(NPT_TEST_TABLES, &capability, &legacy) == 0);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == ok);
+    npt_pool[23].physical_address = UINT64_C(0x08050000);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == audit);
+    npt_pool[23].physical_address = NPT_TEST_POOL_PA + UINT64_C(0x17000);
+    REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
+            &npt_ledger) == ok);
+
+    /* lapisid_page_ledger_check_table_pool on its own. */
+    memcpy(pool_copy, npt_pool, sizeof(pool_copy));
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy,
+            NPT_TEST_TABLES) == ok);
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy,
+            NPT_TEST_TABLES - 1u) == audit);
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy + 1,
+            NPT_TEST_TABLES - 1u) == audit);
+    REQUIRE(lapisid_page_ledger_check_table_pool((const lapisid_page_ledger *)0,
+            pool_copy, NPT_TEST_TABLES) == invalid);
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger,
+            (const lapisid_table_location *)0, NPT_TEST_TABLES) == invalid);
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy, 0) ==
+            invalid);
+    REQUIRE(lapisid_page_ledger_check_table_pool(&moved, pool_copy,
+            NPT_TEST_TABLES) == invalid);
+    pool_copy[23].physical_address += UINT64_C(0x10);
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy,
+            NPT_TEST_TABLES) == invalid);
+    pool_copy[23].physical_address = pool_copy[22].physical_address;
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy,
+            NPT_TEST_TABLES) == invalid);
+    pool_copy[23].physical_address = pool_copy[21].physical_address;
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy,
+            NPT_TEST_TABLES) == invalid);
+    pool_copy[23].physical_address = UINT64_C(0x08030000); /* MSRPM */
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy,
+            NPT_TEST_TABLES) == audit);
+    pool_copy[23].physical_address = UINT64_C(0x08031000); /* its 2nd page */
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy,
+            NPT_TEST_TABLES) == audit);
+    pool_copy[23].physical_address = UINT64_C(0x09000000); /* no range */
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy,
+            NPT_TEST_TABLES) == audit);
+    pool_copy[23] = npt_pool[23];
+    npt_records[100].owner = 9;
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy,
+            NPT_TEST_TABLES) == audit);
+    npt_records[100].owner = LAPISID_PAGE_FREE;
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy,
+            NPT_TEST_TABLES) == ok);
+    /* It reads only the physical addresses, never the tables. */
+    for (i = 0; i < NPT_TEST_TABLES; ++i)
+        pool_copy[i].table = (lapisid_translation_table *)0;
+    REQUIRE(lapisid_page_ledger_check_table_pool(&npt_ledger, pool_copy,
+            NPT_TEST_TABLES) == ok);
+    return 0;
+}
+
 static int test_latency_policy(void)
 {
     uint64_t samples[LAPISID_LATENCY_SAMPLE_COUNT];
@@ -5017,8 +6755,15 @@ int main(void)
     REQUIRE(test_page_ledger_allocate_release() == 0);
     REQUIRE(test_page_ledger_audit() == 0);
     REQUIRE(test_page_ledger_translation_and_vmcb() == 0);
+    REQUIRE(test_npt_space_build() == 0);
+    REQUIRE(test_npt_space_lookup() == 0);
+    REQUIRE(test_npt_space_audit() == 0);
+    REQUIRE(test_npt_space_inputs() == 0);
+    REQUIRE(test_npt_space_widths() == 0);
+    REQUIRE(test_npt_space_range_edges() == 0);
+    REQUIRE(test_npt_space_binding() == 0);
     REQUIRE(test_latency_policy() == 0);
     REQUIRE(test_uefi_exit_status() == 0);
-    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, latency statistics/budget and UEFI exit status (not hardware activation)");
+    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space (built, audited and ledger-bound host-side only; never published), latency statistics/budget and UEFI exit status (not hardware activation)");
     return 0;
 }

@@ -2,6 +2,7 @@
 #define LAPISID_VMCB_H
 
 #include "svm_capability.h"
+#include "npt_space.h"
 #include "../ept_npt/translation_builder.h"
 #include "../ept_npt/page_ownership.h"
 
@@ -324,6 +325,29 @@ lapisid_status lapisid_vmcb_check_control(
 lapisid_status lapisid_vmcb_check_ownership(
     const lapisid_page_ledger *ledger,
     const lapisid_translation_builder *builder,
+    const lapisid_vmcb_control_layout *layout,
+    uint32_t logical_processor_index);
+
+/*
+ * The design B counterpart of lapisid_vmcb_check_ownership, which binds
+ * the four-table P7b builder instead. Before the first VMRUN on LP
+ * logical_processor_index:
+ * - INVALID_ARGUMENT for a NULL argument; UNSUPPORTED for a capability the
+ *   gate could not produce; INVALID_ARGUMENT for a layout that
+ *   lapisid_vmcb_initialize_control would refuse for it;
+ * - the space is still bound to capability and ledger
+ *   (lapisid_npt_space_check_binding, whose status is returned
+ *   otherwise): audited entry by entry, its pool exactly the ledger's
+ *   table pages, its ranges the ledger's, and the ledger's width the
+ *   capability's effective width;
+ * - N_CR3 is the space's root, and the VMCB, MSRPM and IOPM are claimed
+ *   as in lapisid_vmcb_check_ownership (AUDIT_REQUIRED otherwise).
+ * Writes nothing. Every LP's layout passes this with the same space
+ * before any LP is released to its first VMRUN (npt_space.h).
+ */
+lapisid_status lapisid_vmcb_check_npt_ownership(
+    const lapisid_svm_capability *capability,
+    const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
     const lapisid_vmcb_control_layout *layout,
     uint32_t logical_processor_index);
 

@@ -351,3 +351,46 @@ lapisid_status lapisid_svm_capability_evaluate(
     return gate_result(report, LAPISID_SVM_GATE_OK, LAPISID_LP_INDEX_UNKNOWN,
                        LAPISID_STATUS_OK);
 }
+
+/* The rule lapisid_svm_capability_check documents. Moved unchanged from
+ * vmcb.c so the VMCB and nested page table functions share one rule. */
+static int capability_is_usable(const lapisid_svm_capability *capability)
+{
+    const uint32_t required = LAPISID_SVM_EDX_NP | LAPISID_SVM_EDX_NRIPS;
+    const uint32_t physical_bits = capability->physical_address_bits;
+    const uint32_t effective_bits = capability->effective_physical_address_bits;
+    const uint32_t c_bit = capability->c_bit_position;
+    const uint8_t expected_flush =
+        (capability->svm_feature_edx & LAPISID_SVM_EDX_FLUSH_BY_ASID) != 0 ?
+        (uint8_t)LAPISID_SVM_TLB_CONTROL_FLUSH_GUEST :
+        (uint8_t)LAPISID_SVM_TLB_CONTROL_FLUSH_ALL;
+    if (capability->logical_processor_count == 0 ||
+        capability->logical_processor_count > LAPISID_LP_MAX_COUNT ||
+        capability->svm_revision > 0xffu ||
+        capability->asid_count < 2u ||
+        (capability->svm_feature_edx & required) != required ||
+        effective_bits == 0 || effective_bits > physical_bits ||
+        physical_bits > LAPISID_PHYSICAL_ADDRESS_BITS_MAX ||
+        capability->guest_physical_address_bits == 0 ||
+        capability->guest_physical_address_bits >
+            LAPISID_PHYSICAL_ADDRESS_BITS_MAX ||
+        capability->npt_change_tlb_control != expected_flush)
+        return 0;
+    /* Without memory encryption nothing is taken from the width and there
+     * is no C-bit; with it, at most LAPISID_SME_REDUCTION_MAX bits are, and
+     * the C-bit lies at or above the effective width, below bit 52. */
+    if (capability->memory_encryption_enabled == 0)
+        return effective_bits == physical_bits && c_bit == 0;
+    return capability->memory_encryption_enabled == 1 &&
+        physical_bits - effective_bits <= LAPISID_SME_REDUCTION_MAX &&
+        c_bit >= effective_bits && c_bit < LAPISID_PHYSICAL_ADDRESS_BITS_MAX;
+}
+
+lapisid_status lapisid_svm_capability_check(
+    const lapisid_svm_capability *capability)
+{
+    if (capability == (const lapisid_svm_capability *)0)
+        return LAPISID_STATUS_INVALID_ARGUMENT;
+    return capability_is_usable(capability) ? LAPISID_STATUS_OK :
+        LAPISID_STATUS_UNSUPPORTED;
+}

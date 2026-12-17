@@ -517,3 +517,83 @@ Dijalankan di working tree live setelah tiga belas file disalin dari salinan ker
 Keempat gate native juga lulus di salinan kerja sebelum penyalinan. Loader tetap gagal secara eksplisit: `efi_main` mengembalikan `EFI_ACCESS_DENIED`, `lapisid_vmm_activate()` tidak pernah melewati `BOOT_NOT_AVAILABLE`, dan backend SVM tetap `NOT_INITIALIZED`.
 
 Tidak ada guest, aktivasi hardware atau uji boot.
+
+## P7c langkah 4 (desain B) — ruang alamat NPT lengkap, host-side (2026-12-17)
+
+Pemilik memilih desain B (`docs/18` §6, 2026-12-16): NPT lengkap dibangun dan diaudit sebelum VMRUN pertama, lalu tidak pernah diubah saat runtime. Potongan ini mengerjakan bagian host-side: membangun, mengaudit dan mengikat NPT ke ledger dan capability, serta mengikat N_CR3 setiap LP ke root yang sama. VMRUN, flush TLB dan rendezvous belum ada. Desain dan kontrak lengkap ada di `docs/18` §9.
+
+### Pemeriksaan sebelum perubahan
+
+- Kode yang diubah dan dependensinya dibaca: `translation_builder`, `page_ownership`, `vmcb`, `svm_capability`, `lp_state`, `svm_backend` dan `permission_maps`. Builder P7b memegang empat tabel 4 KiB, jadi paling banyak memetakan 2 MiB. Karena itu desain B membutuhkan modul baru, bukan perluasan builder itu.
+- Gate wajib di working tree live sebelum perubahan: 97 test Python OK; self-test `PASS_NEGATIVE_CONTROLS`; native Clang PASS; target MSVC PASS; compile-check exit 0.
+- Fakta encoding diambil dari AMD64 APM Vol. 2 (24593) rev. 3.46 (Oktober 2026): §5.3.3–§5.3.4 dan Gambar 5-20 s.d. 5-23 dan 5-29 (format entri long mode), §5.4.1 (PAT, A/D, NX, bit reserved), §7.7.4 (MTRR di dalam halaman besar), §15.16.1 (TLB_CONTROL), dan §15.25.3–§15.25.9 (mode walk nested, N_CR3, walk tabel guest sebagai tulisan user, kombinasi atribut dan tipe memori). Tidak ada layout VMX yang dipakai.
+- Tidak ada defect baru yang ditemukan di kode lama. Risiko terbuka DOC5-03 (`docs/18` §7) tertutup pada jalur desain B; lihat di bawah.
+
+### Yang diimplementasikan
+
+- **`src/vmm/svm/npt_space.{h,c}` (baru).** `required_tables`, `build`, `audit`, `lookup` dan `check_binding`.
+  - Model: identitas GPA = SPA, region menaik dengan satu set izin dan satu indeks PAT, dan range ledger yang tidak present.
+  - Leaf 2 MiB bila satu blok utuh berada dalam satu region tanpa halaman terlindungi; selain itu leaf 4 KiB. Tidak ada leaf 1 GiB.
+  - A dan D diset lebih dulu. Pool dibagikan depth-first.
+  - Audit menghitung ulang setiap entri. Lookup adalah decoder ketat dengan cara walker nested.
+  - Semua pemeriksaan input sebelum tulisan pertama. Bila build gagal, pool dan `*space` tidak berubah.
+- **`lapisid_page_ledger_check_table_pool`** (`page_ownership.{h,c}`). Pool harus sama tepat dengan halaman `TRANSLATION_TABLE` ledger, dalam satu pass.
+- **`lapisid_vmcb_check_npt_ownership`** (`vmcb.{h,c}`). Padanan `check_ownership` untuk desain B: binding space, N_CR3 = root, dan klaim VMCB/MSRPM/IOPM.
+- **`lapisid_svm_capability_check`** (`svm_capability.{h,c}`). Aturan `capability_is_usable` dipindah dari `vmcb.c` tanpa perubahan logika, sehingga `vmcb.c` dan `npt_space.c` memakai aturan yang sama.
+- **Script gate.** `npt_space.c` ditambahkan ke `tools/test-native.sh`, `tools/test-native-msvc-target.sh` dan `tools/compile-check.sh`.
+
+**DOC5-03.** Sebelumnya tidak ada kode yang memeriksa bahwa lebar ledger sama dengan lebar efektif capability. `lapisid_vmcb_check_ownership` (P7b) tidak menerima capability, jadi ledger 52 bit dengan capability 48 bit tidak terlihat olehnya. Pada jalur desain B, build, `required_tables`, `check_binding` dan `check_npt_ownership` kini menolak ledger seperti itu dengan `AUDIT_REQUIRED`.
+
+- **Test.** Ledger 47 dan 52 bit dengan capability 48 bit; ledger 48 bit dengan SME 43 bit dan sebaliknya; dan ledger 43 bit pada space 48 bit dengan lebar guest 40.
+- **Mutan.** M38, M39 dan M42 mati.
+
+Jalur P7b tidak diubah dan tidak dipakai untuk launch desain B.
+
+### Bukti
+
+- **Test.** Tujuh fungsi baru di `tests/unit/test_native.c`. Jumlah `REQUIRE` naik dari 1287 ke 1730, dan fungsi test dari 39 ke 46. Cakupannya ada di `docs/18` §9.6:
+  - setiap entri dari 16 tabel dibandingkan dengan nilai yang ditulis tangan;
+  - lookup dibandingkan dengan oracle region dan range pada tepi, blok 2 MiB dan setiap GiB di bawah 2^48;
+  - setiap perubahan satu bit pada empat jenis entri;
+  - tamper deskripsi, region dan pool;
+  - setiap aturan input, dengan pemeriksaan tanpa tulisan;
+  - lebar guest 40 dan SME 43;
+  - range di batas 2 MiB;
+  - binding per LP.
+- **Mutasi.** Alatnya ada di luar repo, di `lapisid-work/round17/mutation/run_mutants.py`. Ada 85 mutan dengan verdict identik di Clang 16.0.6 dan GCC 13.2.0: 83 mati dan 2 ekuivalen. Mutan ekuivalen pertama adalah urutan PA di build, karena `check_table_pool` memeriksanya lagi dengan status sama. Yang kedua adalah pemeriksaan ulang pasca-walk build, yang tidak dapat dicapai. Saat merencanakan mutan, lima celah test ditemukan dan ditutup sebelum run:
+  - tabel cadangan yang berisi leaf;
+  - relabel halaman tabel yang diimbangi klaim tabel lain;
+  - range yang berakhir atau dimulai di batas 2 MiB;
+  - space dengan range tambahan;
+  - space dengan lebar efektif sendiri yang berbeda.
+
+### Risiko desain dan belum diimplementasikan
+
+- **Sisi launch belum ada.** Pemeriksaan seluruh LP sebelum VMRUN pertama, rendezvous dengan rollback seluruh LP, penulisan TLB_CONTROL 00h setelah flush pertama, region dari memory map UEFI yang dipecah di batas MTRR, dan pengecualian halaman local APIC (`docs/18` §9.4).
+- **Kewajiban runtime belum diperiksa kode:** EFER.NXE host = 1, CR4.LA57 = 0, PAT host sesuai indeks region, dan mapping pool WB dengan C-bit 0 dan VA = PA (`docs/18` §9.5).
+- **Ukuran.** Pool paling banyak 65536 tabel. Seluruh 2^48 dengan leaf 2 MiB membutuhkan 262.657 tabel dan ditolak. Leaf 1 GiB tidak dipakai.
+- **Tidak berubah:** keputusan IOIO_PROT (`docs/18` §8.8), GATE4-01 (berikutnya: pencocokan capture dengan daftar LP firmware, lalu profil v2), IOMMU/DMA, dan intercept #AC/#DB.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, sebelum penyalinan ke live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS |
+| `sh tools/test-native-msvc-target.sh` | PASS |
+| `sh tools/compile-check.sh` | PASS (exit 0) |
+
+Setelah penyalinan ke live: 13 file live lama dicadangkan ke `lapisid-work/live_backup_18` beserta SHA-256-nya, lalu `diff -rq` menunjukkan live identik byte dengan staging (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`). Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |

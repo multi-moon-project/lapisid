@@ -188,4 +188,21 @@ lapisid_status lapisid_page_ledger_check_translation(
     const lapisid_page_ledger *ledger,
     const lapisid_translation_builder *builder);
 
+/* Checks in one pass that the count pages of pool are exactly the ledger's
+ * table pages: each physical address is the start of a one-page
+ * TRANSLATION_TABLE claim with LAPISID_LP_INDEX_UNKNOWN, and the ledger
+ * holds no other TRANSLATION_TABLE page. The addresses must be page
+ * aligned and strictly ascending, which makes them distinct, so equal
+ * counts mean equal sets. INVALID_ARGUMENT for an unusable ledger, a NULL
+ * pool, a count of 0, or unaligned or unordered addresses; AUDIT_REQUIRED
+ * for damaged records, an address outside every range, any other record
+ * or a different number of table pages. Claim limits are
+ * lapisid_page_ledger_audit's. Reads only the pool's physical addresses,
+ * never the tables. (The four-table builder above is bound by
+ * lapisid_page_ledger_check_translation instead; one ledger serves one of
+ * the two.) */
+lapisid_status lapisid_page_ledger_check_table_pool(
+    const lapisid_page_ledger *ledger, const lapisid_table_location *pool,
+    uint32_t count);
+
 #endif

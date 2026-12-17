@@ -1,6 +1,6 @@
-# P7c langkah 2–3 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO dan kepemilikan halaman
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman dan NPT desain B
 
-Status 2026-12-16: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -185,9 +185,9 @@ Rekomendasi untuk milestone lab pertama: **B**. Pilihan ini tidak menambah inter
 
 - VM_CR/EFER/SYSCFG/PATCH_LEVEL/x2APIC belum diambil per LP di UEFI. Aturan VM_CR dan keseragaman belum diuji dengan nilai MSR nyata.
 - Relaksasi SYSCFG bit 19 (MtrrFixDramModEn boleh berbeda antar LP) berasal dari PPR Model 51h dan belum diverifikasi untuk Model 21h. Bila SYSCFG lab sudah terukur dan seragam, aturan ini dapat dibuat ketat.
-- Builder NPT masih memakai batas tetap 2^48. Alias C-bit sudah ditutup oleh `check_translation` (setiap alamat mapping harus di bawah lebar ledger). Namun ledger tidak menerima capability, jadi bahwa lebar ledger sama dengan lebar efektif gate masih kewajiban pemanggil yang belum diperiksa kode. Builder yang lebih besar untuk langkah 4 sebaiknya menerima lebar efektif secara langsung. Saat ledger diintegrasikan ke lifecycle per-LP, `lapisid_vmcb_check_ownership()` sebaiknya juga menerima capability dan menolak ledger yang lebarnya berbeda dari lebar efektif (DOC5-03).
+- Builder NPT P7b masih memakai batas tetap 2^48. Alias C-bit sudah ditutup oleh `check_translation` (setiap alamat mapping harus di bawah lebar ledger). Namun ledger tidak menerima capability, jadi pada jalur P7b bahwa lebar ledger sama dengan lebar efektif gate masih kewajiban pemanggil yang belum diperiksa kode (DOC5-03). **Pada jalur desain B, DOC5-03 tertutup (2026-12-17, §9):** `npt_space` menerima capability dan menolak ledger yang bukan SVM atau yang lebarnya berbeda dari lebar efektif, di build, `required_tables`, `check_binding` dan `lapisid_vmcb_check_npt_ownership()`. `lapisid_vmcb_check_ownership()` (P7b) tidak diubah dan tidak dipakai untuk launch desain B.
 - Pemeriksaan lebar mengandalkan SYSCFG yang tidak berubah setelah gate. Bila tulisan guest ke SYSCFG tidak di-intercept, guest dapat menyalakan SME atau SME-MK. Akibatnya alamat yang sudah diterima dapat menjadi alias lewat C-bit (bila C-bit berada di bawah lebar fisik) atau lewat field EncrKeyID. MSRPM yang dibangun meng-intercept setiap RDMSR/WRMSR begitu launch memakainya, dan tulis ke SYSCFG termasuk lantai (§8.4). Model lab tidak terdampak: C-bit 51 berada di atas lebar fisik 48, dan Fn8000_0023_EAX bernilai 0 (MemHmk 0, SME-MK tidak didukung; diukur user-mode di PC pemilik, 2026-12-16).
-- Pemeriksaan lebar menolak setiap leaf NPT dengan C-bit 1, sehingga memori guest belum dapat dipetakan terenkripsi dengan host key. Penanganannya bagian dari keputusan langkah 4.
+- Pemeriksaan lebar menolak setiap leaf NPT dengan C-bit 1, sehingga memori guest belum dapat dipetakan terenkripsi dengan host key. Desain B (§9) mempertahankan aturan ini: setiap region harus berakhir di bawah lebar efektif, sehingga tidak ada leaf dengan C-bit 1. Bila guest kelak memerlukan memori terenkripsi host key, itu perubahan desain tersendiri.
 - Ikatan builder–ledger mengandaikan alamat virtual dan fisik setiap tabel menunjuk halaman yang sama, dan harus diperiksa ulang tepat sebelum publikasi (§4). Keduanya kewajiban pemanggil. Scrubbing halaman saat klaim dan release juga tugas pemanggil dan belum ada.
 - Topologi (GATE4-01): ApicIdSize dan jumlah package tidak terikat ke profil. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware, tetap lolos. CPUID saja tidak dapat menutupnya. Pilihannya: (a) platform layer mencocokkan capture dengan enumerasi LP firmware (MP services/MADT) dan menolak selisih, dan/atau (b) format profil v2 mengikat Fn8000_0008_ECX dan jumlah LP ke model lab. Pilihan (b) mengubah format bundle bertanda tangan (`docs/16`). **Keputusan pemilik (2026-12-16):** keduanya, dimulai dari (a), yaitu pencocokan dengan daftar LP firmware, lalu (b) profil v2.
 - Record ledger yang ditulis ulang tetap well-formed tidak terdeteksi (§4). Record harus berada di range terlindungi sebagai `HYPERVISOR_IMAGE`.
@@ -503,3 +503,96 @@ SYSCFG lab belum terukur.
 **Mode x2APIC Windows di lab belum diketahui.** Mode ini menentukan apakah lalu lintas EOI/TPR/ICR menjadi exit MSR, yang kemungkinan biaya exit terbesar.
 
 **`tools/compile-check.sh` tanpa `-std=c11`/`-Wpedantic`.** Celah ini sudah ada sebelumnya. File baru lulus kedua flag di dua script lain; perbaikannya sebaiknya perubahan terpisah.
+
+## 9. Langkah 4 (desain B) — ruang alamat NPT lengkap (`src/vmm/svm/npt_space.{h,c}`)
+
+Status 2026-12-17: **host-side saja.** Modul ini membangun, mengaudit dan mengikat NPT lengkap ke ledger dan capability. Belum ada pemanggil di loader. Tidak ada yang menulis N_CR3 ke VMCB yang dijalankan, mengeksekusi VMRUN, melakukan flush TLB, atau menjalankan rendezvous. Builder empat tabel P7b tetap ada untuk test lama dan tidak dipakai untuk launch desain B.
+
+### 9.1 Model
+
+- **Identitas.** Alamat fisik guest sama dengan alamat fisik sistem, karena guest adalah instalasi Windows yang sudah berjalan di platform ini.
+- **Region.** Pemanggil memberikan daftar region yang menaik dan tidak bertumpang tindih (boleh bersebelahan). Base dan ukuran setiap region kelipatan 4 KiB. Setiap region punya satu set izin (READ wajib) dan satu indeks PAT 0..7. W+X hanya diterima dengan flag audit 1. Paling banyak 1024 region.
+- **Halaman terlindungi.** Range terlindungi adalah range ledger. Setiap halaman di dalamnya tidak present, walaupun berada di dalam region. Halaman di luar semua region juga tidak present. Akses guest ke halaman tidak present menghasilkan #VMEXIT(NPF).
+- **Lebar.** Region berakhir paling tinggi di 2^b. Nilai b adalah yang terkecil dari lebar efektif capability, lebar guest (Fn8000_0008_EAX[23:16], atau [7:0] bila nol) dan 48. Karena itu tidak ada leaf dengan C-bit 1 (§4, §7).
+- **Immutable.** Tidak ada fungsi yang mengubah space yang sudah dibangun. Pool tabel dibagikan dalam urutan depth-first, sehingga pohon tabel ditentukan oleh region, range terlindungi dan pool saja. Pohon yang sama dapat dihitung ulang dan dibandingkan entri demi entri.
+
+### 9.2 Encoding (AMD64 APM Vol. 2, 24593 rev. 3.46)
+
+| Bagian | Isi | Sumber |
+|---|---|---|
+| Mode walk | Tabel nested memakai mode paging host saat VMRUN. Long mode empat level menerjemahkan GPA bit 47:0 | §15.25.3 |
+| Entri tabel (PML4E, PDPE, PDE tanpa PS) | Alamat \| P \| R/W \| U/S \| A (27h). Bit 8:6 nol | Gambar 5-20 s.d. 5-22 |
+| U/S di semua level | Setiap akses guest adalah akses user di level nested | §15.25.5, §15.25.8 |
+| Leaf 2 MiB (PDE dengan PS) | Hanya bila satu blok 2 MiB yang selaras berada utuh dalam satu region dan tidak memuat halaman terlindungi. Bit 20:13 MBZ | §5.3.4, Gambar 5-29 |
+| Leaf 4 KiB (PTE) | Selain itu, di bawah page table. Tidak ada leaf 1 GiB | §5.3.3, Gambar 5-23 |
+| Izin leaf | P \| U/S \| A. R/W dan D hanya dengan izin tulis; NX (bit 63) tanpa izin eksekusi | §5.4.1, §15.25.8 |
+| Tipe memori | PWT = bit 0, PCD = bit 1, PAT = bit 2 indeks PAT. Bit PAT di bit 7 (PTE) atau bit 12 (PDE 2 MiB). Indeks itu memilih entri PAT host | §5.4.1, §15.25.9 |
+| A dan D | A di setiap entri dan D di setiap leaf writable diset lebih dulu. Prosesor sendiri men-set A/D pada entri nested (walk tabel guest selalu) dan tidak pernah membersihkannya. Karena keduanya sudah 1, prosesor tidak perlu menulis tabel, dan byte yang diaudit tetap byte yang dipakai setelah launch | §5.4.1, §15.25.5 |
+
+Region dengan tipe MTRR yang berbeda harus dipisah di batas tipe itu. MTRR dengan tipe berbeda di dalam satu halaman besar membuat tipe memorinya tidak terdefinisi (§7.7.4). Leaf 2 MiB hanya dibuat di dalam satu region, dan region bersebelahan dengan atribut sama diterima untuk keperluan ini.
+
+### 9.3 API dan semantik kegagalan
+
+| Fungsi | Isi |
+|---|---|
+| `lapisid_npt_space_required_tables` | Jumlah tabel (root termasuk) yang dibutuhkan build. Tidak menulis apa pun selain output. `UNSUPPORTED` di atas 65536 tabel |
+| `lapisid_npt_space_build` | Membangun ke pool pemanggil dan menulis deskripsi ke `*space` |
+| `lapisid_npt_space_audit` | Menghitung ulang pohon dari region, range dan pool, lalu membandingkan setiap entri setiap tabel yang dipakai. Tabel cadangan harus nol, dan deskripsi diperiksa ulang |
+| `lapisid_npt_space_lookup` | Walk seperti walker nested untuk satu jenis akses. Entri yang tidak persis seperti yang ditulis build ditolak |
+| `lapisid_npt_space_check_binding` | Pemeriksaan ulang tepat sebelum publikasi: capability, audit space, audit ledger, SVM, kedua lebar, aturan lebar alamat, range sama dengan ledger dan pool tepat halaman tabel ledger |
+| `lapisid_page_ledger_check_table_pool` | Pool sama tepat dengan halaman `TRANSLATION_TABLE` ledger (satu halaman per klaim, LP `UNKNOWN`) |
+| `lapisid_vmcb_check_npt_ownership` | Padanan `check_ownership` untuk desain B: binding space, N_CR3 = root space, VMCB = `CONTROL_PAGE` LP itu, MSRPM dan IOPM = klaim bersama |
+| `lapisid_svm_capability_check` | Aturan capability yang dulu statis di `vmcb.c`, kini diekspor tanpa perubahan logika |
+
+Build memeriksa input dalam urutan ini, dan status kegagalan pertama yang dipakai:
+
+1. Pointer NULL: `INVALID_ARGUMENT`.
+2. Capability yang tidak mungkin keluar dari gate: `UNSUPPORTED`.
+3. Ledger: status `lapisid_page_ledger_audit` bila tidak OK. `AUDIT_REQUIRED` bila bukan SVM atau lebarnya bukan lebar efektif capability (DOC5-03).
+4. Region tidak valid: `INVALID_ARGUMENT`.
+5. Pool tidak menaik, tidak selaras, di atas lebar, atau tumpang tindih dengan input atau `*space`; atau `*space` tumpang tindih dengan input: `INVALID_ARGUMENT`.
+6. Pool bukan tepat halaman tabel ledger: `AUDIT_REQUIRED`.
+7. Pool terlalu kecil: `UNSUPPORTED`.
+
+Semua pemeriksaan terjadi sebelum tulisan pertama. Bila build gagal, tidak ada tabel pool atau byte `*space` yang berubah.
+
+### 9.4 Urutan publikasi yang direncanakan (belum diimplementasikan)
+
+1. **BSP.** Gate kapabilitas seluruh LP dijalankan. Ledger diinisialisasi dengan lebar efektif, dan pool, VMCB, MSRPM serta IOPM diklaim. Region dibentuk dari memory map UEFI, dipecah di batas MTRR, tanpa halaman local APIC (kewajiban INIT §3). Lalu `required_tables`, build dan audit.
+2. **Setiap LP.** `lapisid_vmcb_initialize_control` dengan N_CR3 = `root_pa` dan TLB_CONTROL = flush pertama capability (03h dengan FlushByAsid, selain itu 01h). Lalu `check_control` dan `check_npt_ownership` untuk LP itu.
+3. **Rendezvous.** Tidak ada LP yang menjalankan VMRUN sebelum semua LP lolos langkah 2 dan BSP menjalankan `check_binding` sekali lagi. Bila satu LP gagal, seluruh LP di-rollback (P7a) tanpa VMRUN.
+4. **VMRUN pertama** di setiap LP mengonsumsi flush itu. Sesudahnya runtime menulis TLB_CONTROL 00h (`vmcb.h`).
+5. **Setelah launch.** NPT tidak berubah dan tidak ada shootdown. Proteksi baru atau remap MMIO memerlukan teardown seluruh LP dan relaunch. Pool yang sedang dipublikasikan tidak dibangun ulang sebelum semua LP keluar dari guest secara permanen.
+
+### 9.5 Kewajiban runtime yang tidak dapat diperiksa host-side
+
+- EFER.NXE host = 1 di setiap LP pada setiap VMRUN. Tanpanya bit 63 adalah bit reserved, atau semua mapping nested executable (§5.4.1, §15.25.8).
+- CR4.LA57 host = 0 saat VMRUN, sehingga walk nested empat level.
+- MSR PAT host memuat tipe yang diasumsikan indeks PAT region (§15.25.9).
+- RAM guest yang dapat memuat page table guest harus writable, karena walk tabel guest adalah tulisan user di level nested (§15.25.5).
+- Semua halaman LapisID, termasuk tabel ini dan daftar region, berada di range ledger, dan range itu tidak ada di memory map yang diberikan ke Windows.
+- Pool ditulis dan dibaca lewat mapping WB dengan C-bit 0 dan VA = PA. Tidak ada perangkat yang menulisnya lewat DMA (IOMMU adalah tahap tersendiri).
+
+### 9.6 Bukti
+
+- **Test.** Tujuh fungsi test baru di `tests/unit/test_native.c`: build, lookup, audit, inputs, widths, range_edges dan binding. Jumlah `REQUIRE` naik dari 1287 ke 1730, dan fungsi test dari 39 ke 46. Platform test sintetis memakai 15 region yang membutuhkan tepat 16 tabel. Region itu mencakup semua bentuk leaf dan kedelapan indeks PAT. Isinya antara lain blok 2 MiB yang dipecah oleh range terlindungi, oleh batas MTRR dan oleh dua indeks PAT, 2 GiB leaf 2 MiB di 512 GiB, serta 2 MiB terakhir di bawah 2^48.
+  - Setiap entri setiap tabel dibandingkan dengan nilai yang ditulis tangan dari daftar region, bukan dihitung ulang dengan cara builder.
+  - Lookup dibandingkan dengan oracle yang hanya memakai daftar region dan range. Yang diperiksa: setiap halaman di sekitar setiap pemecahan dan tepi region, halaman pertama dan terakhir setiap blok 2 MiB di 2 GiB pertama, dan halaman pertama dan terakhir setiap GiB di bawah 2^48.
+  - Setiap perubahan satu bit pada leaf 4 KiB, leaf 2 MiB, entri tabel dan slot kosong halaman root ditolak audit. Hasil lookup untuk setiap bit juga dipaku, sehingga terlihat perubahan mana yang akan diikuti walker. Leaf lengkap yang memetakan halaman root atau VMCB lolos lookup tetapi ditolak audit.
+  - Ada test untuk retarget ke tabel lain, ke tabel cadangan (juga berisi leaf) dan ke halaman tanpa klaim, serta untuk leaf 1 GiB, tabel cadangan yang tidak nol, region, pool atau deskripsi yang berubah setelah build, dan setiap aturan input dengan pemeriksaan tanpa tulisan.
+  - Lebar diuji dengan lebar guest 40 dan dengan SME (lebar efektif 43). Ledger 48 bit ditolak dengan capability 43 bit, dan sebaliknya. Leaf dengan bit 47 tidak terdekode.
+  - Range yang berakhir dan dimulai tepat di batas 2 MiB juga diuji.
+  - Satu layout VMCB per LP diterima hanya untuk LP itu.
+- **Mutasi.** Ada 85 mutan: 69 pada `npt_space.c`, 5 pada `check_table_pool`, 7 pada `check_npt_ownership` dan 4 pada `capability_is_usable`/`lapisid_svm_capability_check`. Sebanyak 83 mati dan 2 ekuivalen, dengan verdict identik di Clang 16.0.6 dan GCC 13.2.0:
+  - pemeriksaan urutan PA di build, karena `check_table_pool` memeriksanya lagi dengan status yang sama;
+  - pemeriksaan ulang setelah walk build, yang tidak dapat dicapai karena walk build mengklasifikasi persis seperti walk hitung. Pemeriksaan itu dipertahankan sebagai pertahanan.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 9.7 Risiko terbuka
+
+- **Runtime belum ada.** Belum ada VMRUN, rendezvous, pengambilan memory map UEFI dan MTRR, maupun penulisan N_CR3 ke VMCB yang dijalankan.
+- **Kewajiban §9.5 belum diperiksa kode** (NXE, LA57, PAT host, A/D di RAM tabel guest).
+- **Ukuran.** Pool paling banyak 65536 tabel (256 MiB). Memetakan seluruh 2^48 dengan leaf 2 MiB membutuhkan 262.657 tabel dan ditolak, jadi region harus terbatas pada RAM dan MMIO yang ada. Leaf 1 GiB tidak dipakai; dampaknya pada TLB diukur nanti.
+- **Entri tabel non-leaf** selalu R/W dan tanpa NX, sehingga izin ditentukan oleh leaf.
+- **Lookup memercayai array pool** sebagai sudah diaudit. Pemeriksaan pool ada di audit dan `check_binding`.
+- **`check_ownership` P7b** tetap tanpa capability (§7). Jalur itu tidak dipakai untuk launch desain B.

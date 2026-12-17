@@ -276,4 +276,17 @@ lapisid_status lapisid_svm_capability_evaluate(
     const lapisid_svm_lp_capture *captures, uint32_t logical_processor_count,
     lapisid_svm_capability *capability, lapisid_svm_gate_report *report);
 
+/* Re-checks that capability is one lapisid_svm_capability_evaluate could
+ * have returned: 1..LAPISID_LP_MAX_COUNT LPs, an 8-bit SVM revision, a
+ * guest ASID (NASID of at least 2), nested paging and NRIP save, physical
+ * and guest widths of 1..52 bits, the effective width and C-bit that the
+ * memory encryption state allows (no reduction and no C-bit without it; a
+ * reduction of at most LAPISID_SME_REDUCTION_MAX and a C-bit at or above
+ * the effective width, below bit 52, with it), and the flush the gate
+ * derives from FlushByAsid. OK, UNSUPPORTED for any other capability, or
+ * INVALID_ARGUMENT for NULL. Reads only *capability. The VMCB and nested
+ * page table functions accept a capability only through this check. */
+lapisid_status lapisid_svm_capability_check(
+    const lapisid_svm_capability *capability);
+
 #endif

@@ -25,6 +25,7 @@ for src in \
     vmm/svm/svm_capability.c \
     vmm/svm/vmcb.c \
     vmm/svm/permission_maps.c \
+    vmm/svm/npt_space.c \
     vmm/ept_npt/memory_isolation.c \
     vmm/ept_npt/translation_builder.c \
     vmm/ept_npt/page_ownership.c \

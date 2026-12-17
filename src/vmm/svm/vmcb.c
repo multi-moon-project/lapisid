@@ -37,40 +37,11 @@ static int has_flush_by_asid(const lapisid_svm_capability *capability)
     return (capability->svm_feature_edx & LAPISID_SVM_EDX_FLUSH_BY_ASID) != 0;
 }
 
-/* Only a capability lapisid_svm_capability_evaluate could return: 1..4096
- * LPs, an 8-bit SVM revision, a guest ASID, nested paging and NRIP save,
- * physical and guest widths of 1..52 bits, the effective width and C-bit
- * the memory encryption state allows, and the flush the gate derives from
- * FlushByAsid. */
+/* Only a capability lapisid_svm_capability_evaluate could return; the rule
+ * is lapisid_svm_capability_check's (svm_capability.h). */
 static int capability_is_usable(const lapisid_svm_capability *capability)
 {
-    const uint32_t required = LAPISID_SVM_EDX_NP | LAPISID_SVM_EDX_NRIPS;
-    const uint32_t physical_bits = capability->physical_address_bits;
-    const uint32_t effective_bits = capability->effective_physical_address_bits;
-    const uint32_t c_bit = capability->c_bit_position;
-    const uint8_t expected_flush = has_flush_by_asid(capability) ?
-        (uint8_t)LAPISID_SVM_TLB_CONTROL_FLUSH_GUEST :
-        (uint8_t)LAPISID_SVM_TLB_CONTROL_FLUSH_ALL;
-    if (capability->logical_processor_count == 0 ||
-        capability->logical_processor_count > LAPISID_LP_MAX_COUNT ||
-        capability->svm_revision > 0xffu ||
-        capability->asid_count < 2u ||
-        (capability->svm_feature_edx & required) != required ||
-        effective_bits == 0 || effective_bits > physical_bits ||
-        physical_bits > LAPISID_PHYSICAL_ADDRESS_BITS_MAX ||
-        capability->guest_physical_address_bits == 0 ||
-        capability->guest_physical_address_bits >
-            LAPISID_PHYSICAL_ADDRESS_BITS_MAX ||
-        capability->npt_change_tlb_control != expected_flush)
-        return 0;
-    /* Without memory encryption nothing is taken from the width and there
-     * is no C-bit; with it, at most LAPISID_SME_REDUCTION_MAX bits are, and
-     * the C-bit lies at or above the effective width, below bit 52. */
-    if (capability->memory_encryption_enabled == 0)
-        return effective_bits == physical_bits && c_bit == 0;
-    return capability->memory_encryption_enabled == 1 &&
-        physical_bits - effective_bits <= LAPISID_SME_REDUCTION_MAX &&
-        c_bit >= effective_bits && c_bit < LAPISID_PHYSICAL_ADDRESS_BITS_MAX;
+    return lapisid_svm_capability_check(capability) == LAPISID_STATUS_OK;
 }
 
 /* Nonzero, 4-KByte aligned, and the last byte below 2^bits: VMRUN fails a
@@ -265,4 +236,37 @@ lapisid_status lapisid_vmcb_check_ownership(
         status = lapisid_page_ledger_check_claim(ledger, layout->iopm_pa,
             LAPISID_PAGE_IO_PERMISSION_MAP, LAPISID_LP_INDEX_UNKNOWN, 3u);
     return status;
+}
+
+lapisid_status lapisid_vmcb_check_npt_ownership(
+    const lapisid_svm_capability *capability,
+    const lapisid_page_ledger *ledger, const lapisid_npt_space *space,
+    const lapisid_vmcb_control_layout *layout,
+    uint32_t logical_processor_index)
+{
+    lapisid_status status;
+    if (capability == (const lapisid_svm_capability *)0 ||
+        ledger == (const lapisid_page_ledger *)0 ||
+        space == (const lapisid_npt_space *)0 ||
+        layout == (const lapisid_vmcb_control_layout *)0)
+        return LAPISID_STATUS_INVALID_ARGUMENT;
+    if (!capability_is_usable(capability))
+        return LAPISID_STATUS_UNSUPPORTED;
+    if (!layout_is_valid(layout, capability))
+        return LAPISID_STATUS_INVALID_ARGUMENT;
+    status = lapisid_npt_space_check_binding(space, capability, ledger);
+    if (status != LAPISID_STATUS_OK)
+        return status;
+    if (layout->nested_cr3_pa != space->root_pa)
+        return LAPISID_STATUS_AUDIT_REQUIRED;
+    status = lapisid_page_ledger_check_claim(ledger, layout->vmcb_pa,
+        LAPISID_PAGE_CONTROL_PAGE, logical_processor_index, 1u);
+    if (status == LAPISID_STATUS_OK)
+        status = lapisid_page_ledger_check_claim(ledger, layout->msrpm_pa,
+            LAPISID_PAGE_MSR_PERMISSION_MAP, LAPISID_LP_INDEX_UNKNOWN, 2u);
+    if (status == LAPISID_STATUS_OK)
+        status = lapisid_page_ledger_check_claim(ledger, layout->iopm_pa,
+            LAPISID_PAGE_IO_PERMISSION_MAP, LAPISID_LP_INDEX_UNKNOWN, 3u);
+    return status == LAPISID_STATUS_OK ? LAPISID_STATUS_OK :
+        LAPISID_STATUS_AUDIT_REQUIRED;
 }
