@@ -22,9 +22,17 @@
  *   disabled; Location.Package is the zero-based physical package. Its
  *   ProcessorId text ("the same as the Local APIC ID. Only the lower 8 bits
  *   are used") predates x2APIC. EDK2's MpInitLib (UefiCpuPkg MpLib.c,
- *   commit 48a80b65) reports the whole APIC ID, and derives Location from
- *   it with the processor's CPUID topology fields, so on such firmware the
- *   package check below is a consistency check, not independent evidence.
+ *   commit 48a80b65) reports the whole APIC ID. Its GetProcessorInfo, which
+ *   only the BSP may call, derives Location from that ID with
+ *   GetProcessorLocationByApicId (UefiCpuPkg BaseXApicX2ApicLib.c, commit
+ *   e49e1842). That function executes CPUID on its caller, the BSP. It
+ *   returns Package 0 for every ID when Fn0000_0001_EDX[HTT] is clear;
+ *   otherwise it shifts the ID by the level shifts of leaf 0Bh whenever
+ *   that leaf reports logical processors, and only without it falls back,
+ *   on AMD, to Fn8000_0008_ECX ApicIdCoreIdSize and Fn8000_001E. So the
+ *   firmware's packages need not come from the ApicIdSize that the gate
+ *   and step 4 below read, and step 4 is a consistency check, not
+ *   independent evidence.
  * - EDK2 MdePkg/Include/IndustryStandard/Acpi65.h (commit ac8655e8): MADT
  *   structure type 0, Processor Local APIC, with an 8-bit ApicId; type 9,
  *   Processor Local x2APIC, with a 32-bit X2ApicId; and their Flags, bit 0
@@ -63,8 +71,10 @@ typedef enum {
     LAPISID_FIRMWARE_LP_CAPTURE_REPEATED = 2,
     /* The MP services count a different number of processors. */
     LAPISID_FIRMWARE_LP_MP_COUNT = 3,
-    /* A StatusFlag bit above bit 2 is set. */
-    LAPISID_FIRMWARE_LP_MP_STATUS_RESERVED = 4,
+    /* A StatusFlag that MpService.h does not define: a bit above bit 2, or
+     * the BSP bit without Enabled ("Invalid. The BSP can never be in the
+     * disabled state."). */
+    LAPISID_FIRMWARE_LP_MP_STATUS_INVALID = 4,
     LAPISID_FIRMWARE_LP_MP_DISABLED = 5,
     LAPISID_FIRMWARE_LP_MP_UNHEALTHY = 6,
     /* ProcessorId is not the x2APIC ID the capture reports. */
@@ -102,37 +112,46 @@ typedef struct {
  * lapisid_svm_capability_evaluate returned OK. This function reads only
  * their x2APIC IDs and LP 0's ApicIdSize (Fn8000_0008_ECX[15:12]), as the
  * gate's package rule does. Capture i must have been taken on the firmware's
- * ProcessorNumber i. madt_processors holds every type 0 and type 9 structure
- * of the MADT, in table order, as lapisid_madt_parse (firmware/acpi/madt.h)
- * returns them.
+ * ProcessorNumber i. A disabled processor cannot be captured, because the
+ * MP services run no code on it; step 3a refuses it whatever the captures.
+ * madt_processors holds every type 0 and type 9 structure of the MADT, in
+ * table order, as lapisid_madt_parse (firmware/acpi/madt.h) returns them.
  *
  * Order of evaluation:
  * 1. Arguments (INVALID_ARGUMENT): an array is NULL; logical_processor_count
  *    is 0 or above LAPISID_LP_MAX_COUNT; processor_count is above
  *    LAPISID_LP_MAX_COUNT; madt_processor_count is above
  *    LAPISID_MADT_PROCESSOR_MAX.
- * 2. No two captures report one x2APIC ID (CAPTURE_REPEATED, at the later
- *    LP). The gate already refuses this; it is checked again because every
- *    rule below relies on it.
+ * 2. No two captures report one x2APIC ID (CAPTURE_REPEATED, at the first
+ *    LP, in ascending order, that repeats an earlier LP's ID). The gate
+ *    already refuses this; it is checked again because every rule below
+ *    relies on it.
  * 3. MP services:
- *    a. processor_count equals logical_processor_count (MP_COUNT).
- *    b. For each entry, in ascending order: no StatusFlag bit above bit 2
- *       (MP_STATUS_RESERVED); enabled (MP_DISABLED); healthy (MP_UNHEALTHY);
- *       ProcessorId, all 64 bits, equal to capture i's x2APIC ID
- *       (MP_ID_MISMATCH); not a second BSP (MP_BSP).
- *    c. One entry is the BSP (MP_BSP, with no index).
+ *    a. For each of the processor_count entries, in ascending order, its
+ *       StatusFlag: a value MpService.h defines (MP_STATUS_INVALID);
+ *       enabled (MP_DISABLED); healthy (MP_UNHEALTHY). These reasons name
+ *       the entry and no LP.
+ *    b. processor_count equals logical_processor_count (MP_COUNT).
+ *    c. For each entry, in ascending order: ProcessorId, all 64 bits, equal
+ *       to capture i's x2APIC ID (MP_ID_MISMATCH); not a second BSP
+ *       (MP_BSP).
+ *    d. One entry is the BSP (MP_BSP, with no index).
  * 4. Packages: two LPs share a firmware package exactly when their x2APIC
- *    IDs above the low ApicIdSize bits are equal (PACKAGE_MISMATCH, at the
- *    later LP of the first pair). Only the grouping is compared, not the
- *    package numbers. ApicIdSize 0 makes every LP a package of its own, as
- *    in the gate.
+ *    IDs above the low ApicIdSize bits are equal. PACKAGE_MISMATCH names the
+ *    first LP, in ascending order, that an earlier LP shares a package with
+ *    in one grouping but not in the other. Only the grouping is compared,
+ *    not the package numbers. ApicIdSize 0 makes every LP a package of its
+ *    own, as in the gate.
  * 5. MADT, for each structure in table order:
  *    a. Type 0 with an APIC ID of at most FFh, or type 9, and no Flags bit
  *       above bit 1 (MADT_RECORD_INVALID).
  *    b. Enabled clear: with Online Capable set, the hardware could bring the
  *       processor up after launch, outside LapisID (MADT_ONLINE_CAPABLE).
  *       With it clear, the processor is neither usable nor can it be
- *       enabled, so the structure is skipped.
+ *       enabled, so the structure is skipped. Online Capable is defined
+ *       from ACPI 6.3 on; in an older table bit 1 is reserved, and a clear
+ *       bit does not show that the processor cannot be hot-added (docs/18
+ *       §10.7).
  *    c. Enabled set, whatever Online Capable holds: the APIC ID is a
  *       captured x2APIC ID (MADT_UNKNOWN), and no earlier enabled structure
  *       names it (MADT_REPEATED, which also names the LP).
@@ -141,9 +160,11 @@ typedef struct {
  *
  * The first failing check decides the status and the report.
  * MP_DISABLED, MP_UNHEALTHY and MADT_ONLINE_CAPABLE return UNSUPPORTED: the
- * platform has an LP that LapisID cannot virtualize at launch. Every other
- * failure past the arguments returns AUDIT_REQUIRED: the captures and the
- * firmware lists disagree, or a list holds a value that is not defined.
+ * platform has an LP that LapisID cannot virtualize at launch. An entry
+ * disabled after its capture (EnableDisableAP, or SwitchBSP without
+ * EnableOldBSP) is refused the same way. Every other failure past the
+ * arguments returns AUDIT_REQUIRED: the captures and the firmware lists
+ * disagree, or a list holds a value that is not defined.
  * report may be NULL. When report is not NULL, it is written on every return,
  * except when it overlaps an input array (counted in whole entries, even past
  * the bounds above): that call returns INVALID_ARGUMENT and writes nothing.

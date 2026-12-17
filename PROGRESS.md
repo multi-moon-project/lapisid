@@ -860,3 +860,101 @@ Setelah penyalinan ke live: 9 file live lama dicadangkan ke `lapisid-work/live_b
 | `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+## GATE4-01 (a) — tindak lanjut review komit `e75c92d`, host-side (2026-12-17)
+
+Review adversarial atas pencocokan LP firmware (`e75c92d`) memakai tiga lensa: semantik firmware, kontrak terhadap kode, dan desain test. Ada 22 temuan. Verifier mengonfirmasi 21 dan membantah satu (TD12). Severity menurut verifier: medium S1, TD1, TD2 dan TD3; low S2, S3, S4, c-S1 sampai c-S4, dan TD4 sampai TD10; info S5, S6 dan TD11. Tidak ada yang kritis atau tinggi. Potongan ini menindaklanjuti semuanya. Satu temuan mengubah kode, sisanya test dan teks.
+
+### Pemeriksaan sebelum perubahan
+
+- Kode yang dibaca: `firmware_lp_match.{h,c}`, fixture `fw_*` dan `test_svm_firmware_lp_match` di `tests/unit/test_native.c`, komentar kontrak di `svm_capability.h` dan kewajiban INIT di `vmcb.h`.
+- **Sumber yang diperiksa ulang.**
+  - EDK2 `MpService.h` @ `6f73fbea`: `StartupThisAP` mengembalikan `EFI_INVALID_PARAMETER` untuk AP disabled, dan `SwitchBSP` tanpa `EnableOldBSP` menonaktifkan BSP lama.
+  - EDK2 `BaseXApicX2ApicLib.c` @ `e49e1842`: turunan `Location.Package` di BSP, yaitu Package 0 bila HTT 0, shift leaf 0Bh, dan fallback AMD hanya tanpa leaf 0Bh.
+  - Linux `arch/x86/kernel/acpi/boot.c` @ `3cfe889f`: Online Capable hanya untuk FADT 6.3 ke atas, dan struktur tipe 9 dengan ID di bawah FFh dilewati bila ada tipe 0.
+- **Defect (S1, c-S3).** `match_mp_services` memeriksa jumlah entri sebelum StatusFlag. Prosesor disabled tidak dapat di-capture, jadi platform dengan prosesor disabled selalu punya lebih banyak entri daripada capture. Keadaan itu dilaporkan `MP_COUNT`/`AUDIT_REQUIRED`, padahal penyebabnya prosesor yang tidak dapat divirtualisasi (`UNSUPPORTED`). BSP tanpa Enabled, yang menurut `MpService.h` "Invalid", dilaporkan sebagai `MP_DISABLED`.
+
+### Yang diimplementasikan
+
+- **Kode.** `match_mp_services` kini berjalan dalam empat langkah:
+  - 3a: StatusFlag setiap entri. Hasilnya `MP_STATUS_INVALID`/`AUDIT_REQUIRED`, atau `MP_DISABLED` dan `MP_UNHEALTHY`/`UNSUPPORTED`, dengan LP `LAPISID_LP_INDEX_UNKNOWN` dan indeks entri.
+  - 3b: jumlah entri.
+  - 3c: ID dan BSP kedua per entri.
+  - 3d: ada tepat satu BSP.
+  Nama `MP_STATUS_RESERVED` diganti `MP_STATUS_INVALID` dengan nilai 4 yang sama, dan alasan itu kini juga mencakup bit BSP tanpa Enabled.
+- **Header `firmware_lp_match.h`** memuat:
+  - catatan sumber turunan Package (S2);
+  - urutan langkah 2 sampai 5 yang menyebut LP yang dilaporkan (c-S4);
+  - catatan bahwa bit 1 MADT baru berarti sejak ACPI 6.3 (S6);
+  - catatan bahwa entri yang dinonaktifkan setelah capture ditolak dengan cara yang sama.
+- **`svm_capability.h` (S3).** Pencocokan menolak kedua kasus GATE4-01 bila daftar MP menyebut prosesor yang hilang, atau MADT menyebutnya enabled atau Online Capable. Prosesor yang tidak disebut kedua daftar dengan cara itu tidak terdeteksi.
+- **`vmcb.h` (S4).** Tulisan ICR guest berisi INIT atau STARTUP tidak mencapai APIC fisik, apa pun destination mode, tujuan (termasuk himpunan logical dan cluster x2APIC) dan shorthand-nya. INIT yang dikirim runtime hanya INIT miliknya sendiri, dalam mode fisik dan tanpa shorthand, ke ID LP yang di-capture. IPI NMI dan SMI guest tidak mencapai ID di luar capture, dan tidak dikirim dalam bentuk broadcast, logical atau shorthand.
+- **Test.** Jumlah `REQUIRE` naik dari 2249 ke 2285, dan fungsi test tetap 50. Rinciannya di `docs/18` §10.8:
+  - urutan MP baru, termasuk dua kasus prosesor disabled dengan gate lolos;
+  - setiap alasan MP pada entri terakhir dan struktur gagal di indeks MADT 0 (TD1, TD2);
+  - capture berselang-seling dengan kasus gagal (TD3, TD5, c-S2);
+  - validitas sebelum Online Capable (TD4);
+  - urutan pasangan package (TD6, c-S4);
+  - `report` di atas capture dengan jumlah lain dan capture ke-4097 (TD7, c-S1);
+  - struktur absen yang dipasang kembali (TD10) dan sentinel sebelum tulisan `report` (TD11);
+  - bentuk EDK2 untuk HTT 0, yang ditolak langkah 4 (S2).
+- **Dokumentasi.**
+  - `docs/18` §7 ("atau"), §10.1 sampai §10.7, dan §10.8 baru;
+  - `docs/02` §2 (S3, TD8);
+  - `CHECKPOINT.md`.
+
+### Bukti
+
+- **Repro S1.** Test baru dikompilasi terhadap kode lama, dengan alias untuk nama alasan lama, di salinan sementara di scratchpad. Test itu gagal pada kasus pertama urutan baru, yaitu entri ke-17 yang unhealthy. Kode lama mengembalikan `MP_COUNT`, sedangkan kontrak baru `MP_UNHEALTHY`/`UNSUPPORTED`.
+- **Repro celah test (TD1 sampai TD7, c-S1, c-S2, c-S4).** Ada 16 mutan dari jenis yang disebut review (R02, R05–R11, R17–R22 dan T01–T03). Semuanya dijalankan terhadap repo live sebelum tindak lanjut, dengan test `e75c92d` dan parser MADT. Tiga belas bertahan: R02, R07, R08, R17, R18, R21, R22, R05, R06, R10, R11, T01 dan T02. Hanya R09, R19 dan T03 yang mati. Alatnya `lapisid-work/round17/mutation/run_mutants_fwlp2_prefix.py`, dan hasilnya di `run7-fwlp-prefix.txt`.
+- **Mutasi.** `run_mutants_fwlp2.py` menjalankan 99 mutan pada `firmware_lp_match.c`:
+  - 61 mutan F lama yang masih berlaku;
+  - 9 mutan F (F26–F32, F38, F39) yang ditarget ulang ke urutan baru;
+  - 13 mutan N untuk urutan baru, misalnya jumlah sebelum status, BSP tanpa Enabled diterima, alasan status menyebut LP, dan entri terakhir dilewati;
+  - 16 mutan R dan T.
+  Semuanya mati di Clang 16.0.6 dan GCC 13.2.0, dengan verdict identik dan baseline PASS, pada pohon staging final (`run8-fwlp*.txt`).
+
+### Koreksi catatan lama
+
+Catatan di bagian GATE4-01 (a) pertama tidak diubah, tetapi tiga di antaranya dikoreksi di sini:
+
+- **"EDK2 menurunkan Location dari field topologi CPUID"** (S2). EDK2 menurunkannya di BSP dari leaf 0Bh, atau dari ApicIdCoreIdSize hanya tanpa leaf 0Bh, dan memberi Package 0 untuk semua LP bila HTT 0. Field itu bukan Fn8000_0008_ECX[15:12] yang dibaca gate. Kesimpulan bahwa langkah 4 hanya cek konsistensi tetap berlaku.
+- **"INIT/SIPI guest, baik ditujukan ke satu APIC ID maupun broadcast"** (S4). Aturan yang berlaku kini aturan `vmcb.h` di atas, termasuk destination logical, shorthand, dan IPI NMI/SMI.
+- **"Struktur duplikat untuk satu APIC ID ditolak (`AUDIT_REQUIRED`)"** (TD9). Hanya struktur enabled kedua yang ditolak `AUDIT_REQUIRED`. Duplikat yang tidak enabled dilewati, dan duplikat yang hanya Online Capable ditolak `UNSUPPORTED`. Penolakan itu pilihan ketat, bukan aturan keamanan (S5, `docs/18` §10.7).
+
+### Risiko dan belum diimplementasikan
+
+- **Platform layer belum ada.** Belum ada salinan MP services dan MADT dari firmware, catatan revisi FADT, atau pemanggil pencocokan di loader. Keputusan launch belum menuntut bukti pencocokan.
+- **MADT dan daftar MP lab belum dibaca.** Pasangan tipe 0 dan tipe 9 untuk satu ID masih ditolak sampai diaudit (§10.7).
+- **Runtime.** Aturan INIT/STARTUP/NMI/SMI baru kewajiban teks. Belum ada intercept ICR.
+- **Berikutnya.** GATE4-01 (b), profil v2 bertanda tangan. Region dari memory map UEFI dan MTRR, keputusan IOIO_PROT (`docs/18` §8.8) dan IOMMU/DMA tetap menunggu.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, setelah perubahan source, test dan dokumen, sebelum penyalinan ke live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Kesembilan file live lama dicadangkan ke `lapisid-work/live_backup_23` beserta SHA-256-nya, dan pemeriksaan checksum cadangan OK untuk 9 file.
+- `diff -rq` menunjukkan live identik byte dengan staging, di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`. Ketiga run native mencetak baris PASS yang menyebut pencocokan LP firmware.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |

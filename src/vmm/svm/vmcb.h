@@ -155,11 +155,20 @@ typedef struct {
  *   state, takes the SIPI vector from the guest's ICR write (the x2APIC
  *   ICR, MSR 830h, through the MSRPM, or the xAPIC ICR page through the
  *   NPT), and only then resumes the guest. R_INIT is cleared again on
- *   teardown. No guest INIT or SIPI, sent to one APIC ID or broadcast,
- *   reaches the physical APIC: the firmware lists prove only which
- *   processors existed at launch (firmware_lp_match.h), and a processor
- *   both lists leave out, but present and parked, would start natively,
- *   outside LapisID.
+ *   teardown. No guest ICR write of INIT or STARTUP reaches a physical
+ *   APIC, whatever its destination mode (physical or logical), destination
+ *   (an APIC ID, a logical set, FFh or FFFF_FFFFh) or shorthand (Table
+ *   16-4). In x2APIC mode a logical destination is a cluster of up to 16
+ *   IDs, matched through an LDR that the hardware derives from each
+ *   x2APIC ID, captured or not. The only INIT the runtime sends is its
+ *   own, in physical mode and without shorthand, to a captured LP's ID:
+ *   that is how a captured LP takes the guest's INIT as #VMEXIT(INIT).
+ *   Guest NMI and SMI IPIs, which also end HLT, likewise never reach an ID
+ *   outside the captured set, nor go out in a broadcast, logical or
+ *   shorthand form. The firmware lists prove only which processors existed
+ *   at launch (firmware_lp_match.h), and a processor both lists leave out,
+ *   but present and parked, would otherwise start natively, outside
+ *   LapisID.
  * - NMI. That STGI window also delivers any NMI held since the #VMEXIT to
  *   the host IDT (Tables 15-10 and 15-13); the host hands it back to the
  *   guest instead of dropping it, as it does an NMI whose delivery the

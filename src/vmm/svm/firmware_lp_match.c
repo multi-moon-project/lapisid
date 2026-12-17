@@ -59,22 +59,31 @@ static lapisid_status match_mp_services(
     lapisid_firmware_lp_report *report)
 {
     const uint32_t none = LAPISID_LP_INDEX_UNKNOWN;
+    const uint32_t bsp_flags = LAPISID_MP_STATUS_BSP | LAPISID_MP_STATUS_ENABLED;
     uint32_t bsp = none;
     uint32_t i;
+    /* a. Every entry's StatusFlag, before the count: a disabled processor
+     * has no capture, since the MP services run no code on it. */
+    for (i = 0; i < processor_count; ++i) {
+        const uint32_t status_flag = processors[i].status_flag;
+        if ((status_flag & ~LAPISID_MP_STATUS_DEFINED) != 0 ||
+            (status_flag & bsp_flags) == LAPISID_MP_STATUS_BSP)
+            return match_result(report, LAPISID_FIRMWARE_LP_MP_STATUS_INVALID,
+                                none, i, LAPISID_STATUS_AUDIT_REQUIRED);
+        if ((status_flag & LAPISID_MP_STATUS_ENABLED) == 0)
+            return match_result(report, LAPISID_FIRMWARE_LP_MP_DISABLED, none,
+                                i, LAPISID_STATUS_UNSUPPORTED);
+        if ((status_flag & LAPISID_MP_STATUS_HEALTHY) == 0)
+            return match_result(report, LAPISID_FIRMWARE_LP_MP_UNHEALTHY, none,
+                                i, LAPISID_STATUS_UNSUPPORTED);
+    }
+    /* b. */
     if (processor_count != logical_processor_count)
         return match_result(report, LAPISID_FIRMWARE_LP_MP_COUNT, none, none,
                             LAPISID_STATUS_AUDIT_REQUIRED);
+    /* c. and d. */
     for (i = 0; i < processor_count; ++i) {
         const lapisid_firmware_processor *processor = &processors[i];
-        if ((processor->status_flag & ~LAPISID_MP_STATUS_DEFINED) != 0)
-            return match_result(report, LAPISID_FIRMWARE_LP_MP_STATUS_RESERVED,
-                                i, i, LAPISID_STATUS_AUDIT_REQUIRED);
-        if ((processor->status_flag & LAPISID_MP_STATUS_ENABLED) == 0)
-            return match_result(report, LAPISID_FIRMWARE_LP_MP_DISABLED, i, i,
-                                LAPISID_STATUS_UNSUPPORTED);
-        if ((processor->status_flag & LAPISID_MP_STATUS_HEALTHY) == 0)
-            return match_result(report, LAPISID_FIRMWARE_LP_MP_UNHEALTHY, i, i,
-                                LAPISID_STATUS_UNSUPPORTED);
         if (processor->processor_id != (uint64_t)captures[i].x2apic_id)
             return match_result(report, LAPISID_FIRMWARE_LP_MP_ID_MISMATCH, i,
                                 i, LAPISID_STATUS_AUDIT_REQUIRED);

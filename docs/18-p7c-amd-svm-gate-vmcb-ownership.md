@@ -189,7 +189,7 @@ Rekomendasi untuk milestone lab pertama: **B**. Pilihan ini tidak menambah inter
 - Pemeriksaan lebar mengandalkan SYSCFG yang tidak berubah setelah gate. Bila tulisan guest ke SYSCFG tidak di-intercept, guest dapat menyalakan SME atau SME-MK. Akibatnya alamat yang sudah diterima dapat menjadi alias lewat C-bit (bila C-bit berada di bawah lebar fisik) atau lewat field EncrKeyID. MSRPM yang dibangun meng-intercept setiap RDMSR/WRMSR begitu launch memakainya, dan tulis ke SYSCFG termasuk lantai (§8.4). Model lab tidak terdampak: C-bit 51 berada di atas lebar fisik 48, dan Fn8000_0023_EAX bernilai 0 (MemHmk 0, SME-MK tidak didukung; diukur user-mode di PC pemilik, 2026-12-16).
 - Pemeriksaan lebar menolak setiap leaf NPT dengan C-bit 1, sehingga memori guest belum dapat dipetakan terenkripsi dengan host key. Desain B (§9) mempertahankan aturan ini: setiap region harus berakhir di bawah lebar efektif, sehingga tidak ada leaf dengan C-bit 1. Bila guest kelak memerlukan memori terenkripsi host key, itu perubahan desain tersendiri.
 - Ikatan builder–ledger mengandaikan alamat virtual dan fisik setiap tabel menunjuk halaman yang sama, dan harus diperiksa ulang tepat sebelum publikasi (§4). Keduanya kewajiban pemanggil. Scrubbing halaman saat klaim dan release juga tugas pemanggil dan belum ada.
-- Topologi (GATE4-01): ApicIdSize dan jumlah package tidak terikat ke profil. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware, tetap lolos. CPUID saja tidak dapat menutupnya. Pilihannya: (a) platform layer mencocokkan capture dengan enumerasi LP firmware (MP services/MADT) dan menolak selisih, dan/atau (b) format profil v2 mengikat Fn8000_0008_ECX dan jumlah LP ke model lab. Pilihan (b) mengubah format bundle bertanda tangan (`docs/16`). **Keputusan pemilik (2026-12-16):** keduanya, dimulai dari (a), yaitu pencocokan dengan daftar LP firmware, lalu (b) profil v2. **Pilihan (a), host-side (2026-12-17, §10):** `lapisid_svm_firmware_lp_match` menolak kedua kasus itu bila daftar MP services dan MADT dari firmware menyebut LP yang tidak di-capture. Platform layer yang menyalin daftar itu belum ada (parser MADT host-side ada sejak 2026-12-17, §11), dan ApicIdSize baru terikat ke model lewat (b).
+- Topologi (GATE4-01): ApicIdSize dan jumlah package tidak terikat ke profil. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware, tetap lolos. CPUID saja tidak dapat menutupnya. Pilihannya: (a) platform layer mencocokkan capture dengan enumerasi LP firmware (MP services/MADT) dan menolak selisih, dan/atau (b) format profil v2 mengikat Fn8000_0008_ECX dan jumlah LP ke model lab. Pilihan (b) mengubah format bundle bertanda tangan (`docs/16`). **Keputusan pemilik (2026-12-16):** keduanya, dimulai dari (a), yaitu pencocokan dengan daftar LP firmware, lalu (b) profil v2. **Pilihan (a), host-side (2026-12-17, §10):** `lapisid_svm_firmware_lp_match` menolak kedua kasus itu bila daftar MP services dari firmware menyebut prosesor yang tidak di-capture, atau MADT menyebutnya enabled atau Online Capable. Prosesor yang tidak disebut kedua daftar dengan cara itu tidak terdeteksi (§10.4). Platform layer yang menyalin daftar itu belum ada (parser MADT host-side ada sejak 2026-12-17, §11), dan ApicIdSize baru terikat ke model lewat (b).
 - Record ledger yang ditulis ulang tetap well-formed tidak terdeteksi (§4). Record harus berada di range terlindungi sebagai `HYPERVISOR_IMAGE`.
 - Belum ada intercept #AC/#DB. Tanpanya, guest dapat memicu loop exception mikrokode (kelas CVE-2015-5307/8104). Ini harus dirancang bersama encoder injeksi `#GP(0)`.
 - Struktur host di luar range ledger tidak terlindungi. Pemeriksaan bahwa semua halaman LapisID ada di range dan diklaim adalah tugas loader dan belum ada.
@@ -652,7 +652,7 @@ Gate (§2) hanya melihat apa yang dilaporkan LP yang di-capture. Ada dua celah y
 - satu package utuh tidak di-capture;
 - ApicIdSize lebih besar dari hardware, sehingga dua package yang masing-masing kehilangan LP tampak sebagai satu package utuh.
 
-Kedua kasus itu sekarang ada di test. Gate tetap meloloskannya, dan pencocokan menolaknya.
+Kedua kasus itu sekarang ada di test. Gate tetap meloloskannya, dan pencocokan menolaknya selama salah satu daftar firmware menyebut prosesor yang hilang (§10.4).
 
 Daftar firmware dapat menutup celah itu:
 
@@ -666,11 +666,13 @@ Situs UEFI Forum menolak unduhan otomatis spesifikasi PI dan ACPI (HTTP 403 pada
 | Sumber | Yang dipakai |
 |---|---|
 | EDK2 `MdePkg/Include/Protocol/MpService.h` @ `6f73fbea` | `EFI_PROCESSOR_INFORMATION`: ProcessorId (UINT64); StatusFlag bit 0 BSP, bit 1 enabled, bit 2 healthy, "Bits 3..31 are reserved and must be 0"; BSP tidak pernah disabled; `Location.Package` adalah nomor package fisik nol-based |
-| EDK2 `UefiCpuPkg/Library/MpInitLib/MpLib.c` @ `48a80b65` | ProcessorId diisi APIC ID utuh, tidak hanya 8 bit seperti teks lama di header. Location diturunkan dari APIC ID dengan field topologi CPUID |
+| EDK2 `UefiCpuPkg/Library/MpInitLib/MpLib.c` @ `48a80b65` | ProcessorId diisi APIC ID utuh, tidak hanya 8 bit seperti teks lama di header. `GetProcessorInfo` hanya boleh dipanggil BSP, dan menurunkan Location dari APIC ID lewat `GetProcessorLocationByApicId` (baris berikut) |
+| EDK2 `UefiCpuPkg/Library/BaseXApicX2ApicLib/BaseXApicX2ApicLib.c` @ `e49e1842` | `GetProcessorLocationByApicId` menjalankan CPUID di pemanggilnya, yaitu BSP. Bila Fn0000_0001_EDX[HTT] 0, Package 0 untuk setiap ID. Bila tidak, ID digeser sebesar shift level leaf 0Bh selama leaf itu melaporkan LP; hanya tanpa leaf itu ada fallback AMD ke Fn8000_0008_ECX ApicIdCoreIdSize dan Fn8000_001E |
+| Linux `arch/x86/kernel/acpi/boot.c` @ `3cfe889f` | Arti Online Capable dipakai hanya bila revisi FADT 6.3 atau lebih baru ("ACPI 6.3 and newer support the online capable bit"). Struktur tipe 9 dengan ID di bawah FFh dilewati bila ada struktur tipe 0 (mengutip ACPI 6.5) |
 | EDK2 `MdePkg/Include/IndustryStandard/Acpi65.h` @ `ac8655e8` | MADT tipe 0, Processor Local APIC (8 byte, ApicId 8 bit), dan tipe 9, Processor Local x2APIC (16 byte, X2ApicId 32 bit). Flags bit 0 Enabled, bit 1 Online Capable, bit lain "reserved and must be 0" |
 | ACPICA `source/include/actbl2.h` @ `a918446f` | Enabled: "Processor is usable if set". Online Capable: "System HW supports enabling processor at runtime" |
 
-Ini bukan teks spesifikasi. Pemilik dapat mencocokkannya dengan salinan spesifikasi. Aturan yang hanya ada di prosa spesifikasi tidak dipakai, misalnya apakah Online Capable menjadi reserved bila Enabled diset. Struktur yang enabled dengan Online Capable 1 diterima sebagai satu prosesor yang dapat dipakai, dan prosesor itu memang wajib di-capture.
+Ini bukan teks spesifikasi. Pemilik dapat mencocokkannya dengan salinan spesifikasi. Aturan yang hanya ada di prosa spesifikasi tidak dipakai, misalnya apakah Online Capable menjadi reserved bila Enabled diset. Struktur yang enabled dengan Online Capable 1 diterima sebagai satu prosesor yang dapat dipakai, dan prosesor itu memang wajib di-capture. Online Capable baru berarti sejak ACPI 6.3. Pada tabel yang lebih lama bit 1 reserved, sehingga bit 1 yang 0 tidak membuktikan bahwa prosesor itu tidak dapat di-hot-add (§10.7).
 
 ### 10.3 Aturan dan urutan
 
@@ -679,17 +681,18 @@ Pemanggil memberi capture yang diterima gate (dengan jumlah yang sama), salinan 
 | Langkah | Aturan | Alasan laporan | Status |
 |---|---|---|---|
 | 1 | Array NULL; jumlah LP 0 atau di atas 4096; jumlah MP di atas 4096; struktur MADT di atas 8192 | `INVALID_ARGUMENT` | `INVALID_ARGUMENT` |
-| 2 | Tidak ada dua capture dengan x2APIC ID yang sama (gate sudah menolaknya; diperiksa lagi karena semua aturan berikutnya bergantung padanya) | `CAPTURE_REPEATED` (LP yang belakangan) | `AUDIT_REQUIRED` |
-| 3a | Jumlah entri MP sama dengan jumlah LP | `MP_COUNT` | `AUDIT_REQUIRED` |
-| 3b | Per entri, menaik: tidak ada bit StatusFlag di atas bit 2; enabled; healthy; ProcessorId (64 bit) sama dengan x2APIC ID capture i; bukan BSP kedua | `MP_STATUS_RESERVED`, `MP_DISABLED`, `MP_UNHEALTHY`, `MP_ID_MISMATCH`, `MP_BSP` | disabled dan unhealthy `UNSUPPORTED`, lainnya `AUDIT_REQUIRED` |
-| 3c | Tepat satu BSP | `MP_BSP` (tanpa indeks) | `AUDIT_REQUIRED` |
-| 4 | Dua LP berada di package firmware yang sama tepat bila x2APIC ID mereka di atas ApicIdSize bit bawah sama. Yang dibandingkan pengelompokannya, bukan nomor package. ApicIdSize 0 menjadikan setiap LP package sendiri, sama seperti gate | `PACKAGE_MISMATCH` (LP belakangan dari pasangan pertama) | `AUDIT_REQUIRED` |
+| 2 | Tidak ada dua capture dengan x2APIC ID yang sama (gate sudah menolaknya; diperiksa lagi karena semua aturan berikutnya bergantung padanya) | `CAPTURE_REPEATED` (LP pertama, menaik, yang mengulang ID LP sebelumnya) | `AUDIT_REQUIRED` |
+| 3a | Untuk setiap entri MP, menaik, StatusFlag-nya: nilai yang didefinisikan `MpService.h` (tidak ada bit di atas bit 2, dan bit BSP tidak tanpa Enabled); enabled; healthy. Langkah ini mendahului jumlah: prosesor disabled tidak punya capture, karena MP services tidak menjalankan kode di sana | `MP_STATUS_INVALID`, `MP_DISABLED`, `MP_UNHEALTHY` (menyebut entri, tanpa LP) | `MP_STATUS_INVALID` `AUDIT_REQUIRED`; disabled dan unhealthy `UNSUPPORTED` |
+| 3b | Jumlah entri MP sama dengan jumlah LP | `MP_COUNT` | `AUDIT_REQUIRED` |
+| 3c | Per entri, menaik: ProcessorId (64 bit) sama dengan x2APIC ID capture i; bukan BSP kedua | `MP_ID_MISMATCH`, `MP_BSP` (LP i, entri i) | `AUDIT_REQUIRED` |
+| 3d | Tepat satu BSP | `MP_BSP` (tanpa indeks) | `AUDIT_REQUIRED` |
+| 4 | Dua LP berada di package firmware yang sama tepat bila x2APIC ID mereka di atas ApicIdSize bit bawah sama. Yang dibandingkan pengelompokannya, bukan nomor package. ApicIdSize 0 menjadikan setiap LP package sendiri, sama seperti gate | `PACKAGE_MISMATCH` (LP pertama, menaik, yang satu package dengan LP sebelumnya menurut satu pengelompokan tetapi tidak menurut yang lain) | `AUDIT_REQUIRED` |
 | 5a | Per struktur MADT, urutan tabel: tipe 0 dengan APIC ID ≤ FFh atau tipe 9, dan tidak ada bit Flags di atas bit 1, juga untuk struktur yang tidak enabled | `MADT_RECORD_INVALID` | `AUDIT_REQUIRED` |
-| 5b | Enabled 0 dengan Online Capable 1 ditolak: hardware dapat menyalakan prosesor itu setelah launch, di luar LapisID. Enabled 0 dengan Online Capable 0 dilewati, karena prosesor itu tidak dapat dipakai dan tidak dapat dinyalakan | `MADT_ONLINE_CAPABLE` | `UNSUPPORTED` |
+| 5b | Enabled 0 dengan Online Capable 1 ditolak: hardware dapat menyalakan prosesor itu setelah launch, di luar LapisID. Enabled 0 dengan Online Capable 0 dilewati, karena prosesor itu tidak dapat dipakai dan, pada tabel ACPI 6.3 ke atas, tidak dapat dinyalakan (§10.2) | `MADT_ONLINE_CAPABLE` | `UNSUPPORTED` |
 | 5c | Enabled 1: APIC ID adalah x2APIC ID yang di-capture, dan belum disebut struktur enabled sebelumnya | `MADT_UNKNOWN`, `MADT_REPEATED` (menyebut LP-nya) | `AUDIT_REQUIRED` |
 | 5d | Setiap LP yang di-capture, menaik, disebut struktur enabled | `MADT_MISSING` (tanpa indeks struktur) | `AUDIT_REQUIRED` |
 
-`UNSUPPORTED` berarti platform punya LP yang tidak dapat divirtualisasi LapisID saat launch. `AUDIT_REQUIRED` berarti capture dan daftar firmware tidak cocok, atau daftar memuat nilai yang tidak terdefinisi. `report` boleh NULL. Bila tidak NULL, `report` ditulis pada setiap return, kecuali bila tumpang tindih dengan array input (dihitung per entri utuh, juga melewati batas di atas). Dalam hal itu hasilnya `INVALID_ARGUMENT` tanpa tulisan. Tidak ada yang lain yang ditulis.
+`UNSUPPORTED` berarti platform punya LP yang tidak dapat divirtualisasi LapisID saat launch. Entri yang dinonaktifkan setelah capture-nya (`EnableDisableAP`, atau `SwitchBSP` tanpa `EnableOldBSP`) ditolak dengan cara yang sama. `AUDIT_REQUIRED` berarti capture dan daftar firmware tidak cocok, atau daftar memuat nilai yang tidak terdefinisi. `report` boleh NULL. Bila tidak NULL, `report` ditulis pada setiap return, kecuali bila tumpang tindih dengan array input (dihitung per entri utuh, juga melewati batas di atas). Dalam hal itu hasilnya `INVALID_ARGUMENT` tanpa tulisan. Tidak ada yang lain yang ditulis.
 
 ### 10.4 Yang dibuktikan dan yang tidak
 
@@ -698,12 +701,14 @@ Pemanggil memberi capture yang diterima gate (dengan jumlah yang sama), salinan 
 Yang tidak dibuktikan:
 
 - **Prosesor yang dihilangkan kedua daftar sekaligus.** Test memaku bahwa dua daftar yang sama-sama setuju dengan capture yang salah tetap lolos. Pencocokan memeriksa capture terhadap firmware, bukan kejujuran firmware.
-- **Bukti independen untuk ApicIdSize.** Pada firmware turunan EDK2, `Location.Package` dihitung dari field CPUID yang sama dengan yang dibaca gate. Langkah 4 karena itu cek konsistensi. ApicIdSize dan jumlah LP baru terikat ke model lab lewat profil v2 (GATE4-01 (b)).
+- **Bukti independen untuk ApicIdSize.** Pada firmware turunan EDK2, `Location.Package` dihitung BSP dari CPUID-nya sendiri (§10.2): dari shift level leaf 0Bh, dari Fn8000_0008_ECX ApicIdCoreIdSize hanya bila leaf 0Bh tidak ada, dan Package 0 untuk semua LP bila HTT 0. Itu bukan field yang dibaca gate dan langkah 4 (Fn8000_0008_ECX[15:12] LP 0), tetapi keduanya berasal dari CPU yang sama dan dibaca di firmware yang sama. Langkah 4 karena itu cek konsistensi, bukan bukti independen. Untuk lab (satu package, ID 0..0Fh) kedua cara mengelompokkan 16 LP bersama. Dengan HTT 0 dan lebih dari satu LP, EDK2 memberi Package 0 untuk semua LP, dan langkah 4 menolaknya (`PACKAGE_MISMATCH`, dipaku test). ApicIdSize dan jumlah LP baru terikat ke model lab lewat profil v2 (GATE4-01 (b)).
+- **Hot-add pada tabel sebelum ACPI 6.3.** Struktur dengan Enabled 0 dan bit 1 0 dilewati. Pada tabel ACPI 6.3 ke atas prosesor itu memang tidak dapat dinyalakan. Pada tabel yang lebih lama bit 1 reserved, sehingga kemampuan hot-add tidak terlihat. Prosesor yang kelak ditambahkan lewat namespace ACPI juga tidak terlihat di MADT. Keduanya hanya ditahan aturan INIT/SIPI runtime (§10.5).
 - **Kebenaran salinan.** Platform layer yang membaca MP services dan menemukan MADT belum ada. Parser MADT ada (§11), tetapi belum ada pemanggil yang memberinya tabel firmware.
 
 ### 10.5 Kewajiban platform layer dan runtime
 
-- Panggil `GetNumberOfProcessors` dan pakai `NumberOfProcessors`, yang juga menghitung prosesor disabled. Lalu panggil `GetProcessorInfo` untuk setiap nomor 0..N−1. Entri i adalah ProcessorNumber i, dan capture i diambil di prosesor itu.
+- Panggil `GetNumberOfProcessors` dan pakai `NumberOfProcessors`, yang juga menghitung prosesor disabled. Lalu, dari BSP dan sebelum capture, panggil `GetProcessorInfo` untuk setiap nomor 0..N−1. Entri i adalah ProcessorNumber i, dan capture i diambil di prosesor itu. Prosesor disabled tidak dapat di-capture (`StartupThisAP` mengembalikan `EFI_INVALID_PARAMETER` untuk AP disabled, `MpService.h` §10.2), sehingga platform layer boleh berhenti di situ dengan `UNSUPPORTED`. Fungsi ini sendiri menolak entri disabled apa pun capture-nya.
+- Catat revisi FADT bersama salinan MADT. Arti Online Capable bergantung padanya (§10.2, §10.4), walaupun fungsi ini belum menerimanya.
 - Temukan MADT lewat XSDT dari RSDP di configuration table UEFI, salin byte-nya, lalu parse dengan `lapisid_madt_parse` (§11). Parser menolak:
   - checksum dan panjang header tabel yang salah;
   - struktur yang panjangnya bukan panjang tipenya, panjang di bawah 2, atau struktur yang melewati akhir tabel;
@@ -711,11 +716,11 @@ Yang tidak dibuktikan:
   - Multiprocessor Wakeup (10h).
   Struktur tipe 0 dan 9 diteruskan ke fungsi ini dalam urutan tabel, dengan ID dan Flags apa adanya.
 - Panggil fungsi ini setelah gate `OK` dengan array capture yang sama, sebelum persiapan VMCB. Saat ini ikatan itu kewajiban pemanggil. Keputusan launch (§9.4) belum menuntut bukti pencocokan.
-- **Runtime.** Daftar firmware hanya membuktikan keadaan saat launch. INIT dan SIPI dari guest, baik ditujukan ke satu APIC ID maupun broadcast, tidak boleh mencapai APIC fisik (`vmcb.h`, kewajiban INIT). Prosesor yang dihilangkan kedua daftar tetapi ada secara fisik dan sedang diparkir akan berjalan native, di luar LapisID, bila menerima INIT/SIPI.
+- **Runtime.** Daftar firmware hanya membuktikan keadaan saat launch. Tulisan ICR guest berisi INIT atau STARTUP tidak boleh mencapai APIC fisik, apa pun destination mode-nya (fisik atau logical), tujuannya (satu APIC ID, himpunan logical, FFh atau FFFF_FFFFh) maupun shorthand-nya (APM Vol. 2 Table 16-4; `vmcb.h`, kewajiban INIT). Pada mode x2APIC, tujuan logical adalah satu cluster berisi hingga 16 ID, dicocokkan lewat LDR yang diturunkan hardware dari x2APIC ID setiap prosesor, termasuk yang tidak di-capture. Satu-satunya INIT yang dikirim runtime adalah INIT miliknya sendiri, dalam mode fisik dan tanpa shorthand, ke ID LP yang di-capture; dengan cara itu LP tersebut menerima INIT guest sebagai #VMEXIT(INIT). IPI NMI dan SMI dari guest, yang juga mengakhiri HLT, juga tidak pernah mencapai ID di luar himpunan capture, dan tidak dikirim dalam bentuk broadcast, logical atau shorthand. Tanpa aturan ini, prosesor yang dihilangkan kedua daftar tetapi ada secara fisik dan sedang diparkir akan berjalan native, di luar LapisID.
 
 ### 10.6 Bukti
 
-- **Test.** `test_svm_firmware_lp_match` dan helper `fw_match_overlaps` memakai daftar sintetis berbentuk EDK2. Jumlah `REQUIRE` naik dari 1910 ke 2017, dan fungsi test dari 47 ke 48. Yang diuji:
+- **Test.** `test_svm_firmware_lp_match` dan helper `fw_match_overlaps` memakai daftar sintetis. Komentar fixture dan §10.4 menjelaskan kapan bentuknya sama dengan EDK2. Jumlah `REQUIRE` naik dari 1910 ke 2017, dan fungsi test dari 47 ke 48. Tindak lanjut review menambah kasus (§10.8). Yang diuji:
   - Kasus lolos: model lab (16 LP, ApicIdSize 4) dengan 16 struktur prosesor absen; BSP bukan ProcessorNumber 0; Enabled bersama Online Capable; dua package yang di-capture berselang-seling dengan nomor package firmware 3 dan 1; satu LP per package (ApicIdSize 0); 144 LP dengan ApicIdSize 8; serta 4096 LP dengan 8192 struktur.
   - Setiap langkah §10.3 punya kasus gagal dengan status, alasan, indeks LP dan indeks entri yang tepat, dengan dan tanpa `report`, dan tanpa tulisan ke input. Urutan antar-langkah dan di dalam satu entri MP juga diuji.
   - Kasus GATE4-01 (gate lolos, pencocokan menolak):
@@ -729,9 +734,67 @@ Yang tidak dibuktikan:
 
 ### 10.7 Risiko terbuka
 
-- **Firmware nyata belum dibaca.** MADT dan daftar MP mesin lab belum pernah dibaca. Struktur duplikat untuk satu APIC ID (misalnya tipe 0 dan tipe 9 sekaligus) ditolak sebagai `AUDIT_REQUIRED`. Bit 1 pada struktur yang tidak enabled ditolak sebagai `UNSUPPORTED`, apa pun revisi ACPI firmware. Bila firmware lab melakukan salah satunya, launch ditolak sampai diaudit.
+- **Firmware nyata belum dibaca.** MADT dan daftar MP mesin lab belum pernah dibaca. Struktur enabled kedua untuk satu APIC ID (misalnya tipe 0 dan tipe 9 sekaligus) ditolak sebagai `AUDIT_REQUIRED`. Duplikat yang tidak enabled dilewati, dan duplikat yang hanya Online Capable ditolak sebagai `UNSUPPORTED`. Bit 1 pada struktur yang tidak enabled ditolak sebagai `UNSUPPORTED`, apa pun revisi ACPI firmware. Bila firmware lab melakukan salah satunya, launch ditolak sampai diaudit.
+- **`MADT_REPEATED` adalah pilihan ketat, bukan aturan keamanan.** `MADT_UNKNOWN` dan `MADT_MISSING` saja sudah membuat himpunan ID enabled sama dengan himpunan capture, sehingga duplikat tidak dapat menyembunyikan atau memasukkan prosesor. Linux melewati struktur tipe 9 dengan ID di bawah FFh bila ada struktur tipe 0 (§10.2). Bila tabel lab ternyata memuat pasangan itu, aturan ini dapat dilonggarkan dengan cara yang sama, dengan duplikat bertipe sama tetap ditolak.
+- **Revisi ACPI tidak diterima.** Fungsi ini tidak menerima revisi FADT atau MADT, sehingga arti ACPI 6.3 untuk bit 1 dipakai pada setiap tabel (§10.4).
 - **Biaya.** Perbandingan berpasangan (capture, package, struktur MADT) berjalan dalam waktu kuadratik. Pada 4096 LP dan 8192 struktur jumlahnya puluhan juta perbandingan, sekali saat launch. Lab (16 LP) jauh di bawahnya.
 - **Tanpa ikatan ke launch.** `lapisid_vmcb_check_launch` belum menuntut bukti bahwa pencocokan sudah dijalankan.
+
+### 10.8 Tindak lanjut review komit `e75c92d` (2026-12-17)
+
+Review memakai tiga lensa: semantik firmware, kontrak terhadap kode, dan desain test. Hasilnya 22 temuan. Verifier mengonfirmasi 21 dan membantah satu (TD12). Severity yang dipakai adalah severity verifier:
+
+- medium: S1, TD1, TD2, TD3;
+- low: S2, S3, S4, c-S1, c-S2, c-S3, c-S4, TD4–TD10;
+- info: S5, S6, TD11.
+
+**Perubahan kode (S1, c-S3).** `match_mp_services` kini memeriksa StatusFlag setiap entri lebih dulu, sebelum jumlah (langkah 3a–3d, §10.3). Prosesor disabled tidak dapat di-capture, jadi platform dengan prosesor disabled selalu punya lebih banyak entri MP daripada capture. Urutan lama melaporkan keadaan itu sebagai `MP_COUNT` (`AUDIT_REQUIRED`), seolah capture dan firmware tidak cocok. Penyebab sebenarnya adalah prosesor yang tidak dapat divirtualisasi (`UNSUPPORTED`). Alasan status kini hanya menyebut entri, dengan LP `LAPISID_LP_INDEX_UNKNOWN`, karena entri disabled tidak punya capture. `MP_STATUS_RESERVED` diganti nama menjadi `MP_STATUS_INVALID` dengan nilai 4 yang sama. Alasan itu kini juga mencakup bit BSP tanpa Enabled, yang menurut `MpService.h` "Invalid" (BSP tidak pernah disabled); sebelumnya keadaan itu dilaporkan `MP_DISABLED`/`UNSUPPORTED`.
+
+- Repro: test baru dikompilasi terhadap kode lama, dengan alias untuk nama alasan yang lama. Test itu gagal pada entri ke-17 yang unhealthy: kode lama mengembalikan `MP_COUNT`, sedangkan kontrak baru `MP_UNHEALTHY`/`UNSUPPORTED`.
+
+**Perubahan dokumen:**
+
+- S2: turunan `Location.Package` di header, §10.2 dan §10.4.
+- S3: `svm_capability.h`, `docs/02`, §7 ("atau", bukan "dan") dan §10.1.
+- S4: aturan INIT, STARTUP, NMI dan SMI di `vmcb.h` dan §10.5.
+- S5 dan TD9: §10.7.
+- S6: ACPI 6.3 dan revisi FADT di header, §10.2, §10.4, §10.5 dan §10.7.
+- TD8: `docs/02`.
+- c-S4/TD6: kata-kata langkah 2 dan 4 di header dan di §10.3.
+
+**Test.** Jumlah `REQUIRE` naik dari 2249 ke 2285, dan fungsi test tetap 50.
+
+- MP services:
+  - Entri ke-17: valid (`MP_COUNT`); unhealthy, disabled, atau BSP tanpa Enabled ditolak karena statusnya sebelum jumlah.
+  - Bit reserved dengan `processor_count` 15 (alasan status) dan 4 (entri di luar jumlah tidak dibaca).
+  - Status setiap entri diperiksa sebelum ID entri mana pun.
+  - BSP tanpa Enabled.
+  - Setiap alasan MP pada entri terakhir.
+  - Dua kasus dengan gate lolos: package kedua disabled di MP services (`MP_DISABLED`, entri 16), dan satu LP per package dengan ProcessorNumber 1 disabled (tiga capture, `MP_DISABLED`, entri 1).
+- Package:
+  - Capture berselang-seling dengan package firmware yang pertama kali memisah di LP 17 dan di LP 16.
+  - Urutan pasangan {0,1,1,0}, {0,1,0,2} dan {0,1,2,1}.
+  - Bentuk EDK2 untuk HTT 0 (semua Package 0) ditolak di LP 1.
+- MADT:
+  - Struktur gagal di indeks 0 (`MADT_UNKNOWN`, `MADT_ONLINE_CAPABLE`, dan `MADT_RECORD_INVALID` dua cara), dan duplikat struktur LP 0 di indeks 1.
+  - Validitas diperiksa sebelum Online Capable (tipe 7, ID tipe 0 di atas FFh, bit 2).
+  - LP terakhir tanpa struktur.
+  - Pada capture berselang-seling, `MADT_REPEATED` dan `MADT_MISSING` menyebut indeks capture (LP 1), bukan ID 10h.
+  - Struktur absen dipasang kembali sebelum struktur LP 7 (TD10).
+- Overlap:
+  - `report` di atas capture dengan jumlah MP 3 atau jumlah MADT 2.
+  - Capture ke-4097 dengan jumlah 4097.
+  - Sentinel 0x5a dipasang sebelum dua panggilan yang menulis `report` (TD11).
+
+**Mutasi.** `run_mutants_fwlp2.py` (alat kerja di `lapisid-work`, tidak di repo) menjalankan 99 mutan:
+
+- 61 mutan F lama yang masih berlaku;
+- 9 mutan F yang ditarget ulang ke kode baru;
+- 13 mutan N untuk urutan baru;
+- 13 mutan R dari jenis yang disebut review;
+- 3 mutan T yang hanya terbedakan dengan capture berselang-seling.
+
+Semuanya mati di Clang 16.0.6 dan GCC 13.2.0, dengan verdict identik. Sebagai repro celah test, 16 mutan R dan T dijalankan terhadap test sebelum tindak lanjut (repo live). Tiga belas bertahan: R02, R07, R08, R17, R18, R21, R22, R05, R06, R10, R11, T01 dan T02. Dengan test baru, ke-13 mutan itu mati.
 
 ## 11. GATE4-01 (a) — parser MADT (`src/firmware/acpi/madt.{h,c}`)
 

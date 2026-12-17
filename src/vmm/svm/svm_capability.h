@@ -251,8 +251,11 @@ typedef struct {
  *    So a capture that leaves out a whole package, or one whose ApicIdSize
  *    is larger than the hardware's and merges packages that each miss LPs,
  *    still passes here. lapisid_svm_firmware_lp_match (firmware_lp_match.h)
- *    refuses both against the firmware's own LP lists, which the platform
- *    layer must copy and pass to it.
+ *    refuses both whenever the firmware's MP services list names a
+ *    processor that the capture lacks, or its MADT names one as enabled or
+ *    Online Capable; the platform layer must copy both lists and pass them
+ *    to it. A processor that neither list names so is not detected
+ *    (docs/18 §10).
  * Reserved CPUID bits are not interpreted. Some hardware sets them; for
  * example, the lab's Family 19h Model 21h part reports Fn8000_000A_EDX bit 11
  * set. They still take part in the uniformity comparison.

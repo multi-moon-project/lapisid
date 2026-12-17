@@ -2426,9 +2426,11 @@ static int test_svm_capability_gate_topology(void)
     return 0;
 }
 
-/* GATE4-01 (a). Synthetic firmware lists shaped like EDK2's: MP services
- * entry i is capture i, enabled and healthy, entry 0 the BSP, and
- * Location.Package the x2APIC ID above ApicIdSize; the MADT names each LP
+/* GATE4-01 (a). Synthetic firmware lists: MP services entry i is capture i,
+ * enabled and healthy, entry 0 the BSP, and Location.Package the x2APIC ID
+ * above ApicIdSize. That is EDK2's package whenever its leaf-0Bh shift
+ * equals ApicIdSize; with HTT clear EDK2 reports Package 0 for every LP
+ * instead (docs/18 §10.4), which a test below pins. The MADT names each LP
  * once with an enabled structure, type 0 below ID FFh and type 9 from FFh
  * on (the fixture's choice). Field values are not from any real table. */
 static lapisid_firmware_processor fw_processors[LAPISID_LP_MAX_COUNT + 1];
@@ -2436,6 +2438,8 @@ static lapisid_firmware_processor fw_processors_before[LAPISID_LP_MAX_COUNT + 1]
 static lapisid_madt_processor fw_madt[LAPISID_MADT_PROCESSOR_MAX + 1];
 static lapisid_madt_processor fw_madt_before[LAPISID_MADT_PROCESSOR_MAX + 1];
 static lapisid_svm_lp_capture fw_captures_before[LAPISID_LP_MAX_COUNT];
+/* One capture past LAPISID_LP_MAX_COUNT, for a report counted into it. */
+static lapisid_svm_lp_capture fw_captures_over[LAPISID_LP_MAX_COUNT + 1];
 static uint32_t fw_madt_count;
 
 static void fw_madt_add(uint32_t type, uint32_t apic_id, uint32_t flags)
@@ -2443,6 +2447,16 @@ static void fw_madt_add(uint32_t type, uint32_t apic_id, uint32_t flags)
     fw_madt[fw_madt_count].type = type;
     fw_madt[fw_madt_count].apic_id = apic_id;
     fw_madt[fw_madt_count].flags = flags;
+    ++fw_madt_count;
+}
+
+/* Puts a structure before the current ones, at index 0. */
+static void fw_madt_put_first(uint32_t type, uint32_t apic_id, uint32_t flags)
+{
+    memmove(&fw_madt[1], &fw_madt[0], fw_madt_count * sizeof(fw_madt[0]));
+    fw_madt[0].type = type;
+    fw_madt[0].apic_id = apic_id;
+    fw_madt[0].flags = flags;
     ++fw_madt_count;
 }
 
@@ -2561,11 +2575,29 @@ static int fw_match_overlaps(void)
             fw_madt, LAPISID_MADT_PROCESSOR_MAX + 1u,
             (lapisid_firmware_lp_report *)(void *)
             &fw_madt[LAPISID_MADT_PROCESSOR_MAX]) == invalid);
+    /* The captures are counted by logical_processor_count alone, not by
+     * either list's count. */
+    REQUIRE(lapisid_svm_firmware_lp_match(svm_captures, 16, fw_processors, 3,
+            fw_madt, 16,
+            (lapisid_firmware_lp_report *)(void *)&svm_captures[10]) ==
+            invalid);
+    REQUIRE(lapisid_svm_firmware_lp_match(svm_captures, 16, fw_processors, 16,
+            fw_madt, 2,
+            (lapisid_firmware_lp_report *)(void *)&svm_captures[10]) ==
+            invalid);
     REQUIRE(memcmp(fw_captures_before, svm_captures,
                    sizeof(fw_captures_before)) == 0);
     REQUIRE(memcmp(fw_processors_before, fw_processors,
                    sizeof(fw_processors_before)) == 0);
     REQUIRE(memcmp(fw_madt_before, fw_madt, sizeof(fw_madt_before)) == 0);
+    /* And past LAPISID_LP_MAX_COUNT, as the lists are. */
+    memset(fw_captures_over, 0x5a, sizeof(fw_captures_over));
+    REQUIRE(lapisid_svm_firmware_lp_match(fw_captures_over,
+            LAPISID_LP_MAX_COUNT + 1u, fw_processors, 16, fw_madt, 16,
+            (lapisid_firmware_lp_report *)(void *)
+            &fw_captures_over[LAPISID_LP_MAX_COUNT]) == invalid);
+    REQUIRE(memcmp(&fw_captures_over[LAPISID_LP_MAX_COUNT],
+                   &fw_captures_over[0], sizeof(fw_captures_over[0])) == 0);
 
     /* A report that starts before the MADT copy and runs into it. */
     memset(&before_madt, 0x5a, sizeof(before_madt));
@@ -2577,6 +2609,7 @@ static int fw_match_overlaps(void)
             memcmp(before_madt.madt, fw_madt, sizeof(before_madt.madt)) == 0);
     /* With no MADT structure to read, the same report overlaps nothing: the
      * call runs, and the empty MADT names no LP. */
+    memset(&before_madt, 0x5a, sizeof(before_madt));
     REQUIRE(lapisid_svm_firmware_lp_match(svm_captures, 2, fw_processors, 2,
             before_madt.madt, 0,
             (lapisid_firmware_lp_report *)(void *)&before_madt) ==
@@ -2595,6 +2628,7 @@ static int fw_match_overlaps(void)
             beside_madt.madt, 2, &beside_madt.report) == LAPISID_STATUS_OK);
     REQUIRE(beside_madt.report.reason == LAPISID_FIRMWARE_LP_OK);
     report = (lapisid_firmware_lp_report *)(void *)&fw_madt[16];
+    memset(&fw_madt[16], 0x5a, sizeof(fw_madt[16]));
     REQUIRE(lapisid_svm_firmware_lp_match(svm_captures, 16, fw_processors, 16,
             fw_madt, 16, report) == LAPISID_STATUS_OK);
     REQUIRE(report->reason == LAPISID_FIRMWARE_LP_OK &&
@@ -2643,6 +2677,8 @@ static int test_svm_firmware_lp_match(void)
     /* LP 7 named only by a structure after the absent ones. */
     fw_test_lists(16);
     fw_madt[7].flags = 0;
+    for (i = 16; i < 32u; ++i)
+        fw_madt_add(local_apic, i, 0);
     fw_madt_add(x2apic, 7, enabled);
     REQUIRE(fw_match_ok(16) == 0);
 
@@ -2658,6 +2694,29 @@ static int test_svm_firmware_lp_match(void)
         fw_processors[i].package = svm_captures[i].x2apic_id < 16u ? 3u : 1u;
     fw_madt_ids(32);
     REQUIRE(fw_match_ok(32) == 0);
+    /* Packages are compared capture by capture: package 7 for IDs 18h..1Fh
+     * first splits from 10h..17h at LP 17 (ID 18h), and packages of eight
+     * IDs (the ID above three bits) first split at LP 16 (ID 8). */
+    for (i = 0; i < 32u; ++i) {
+        if (svm_captures[i].x2apic_id >= 0x18u)
+            fw_processors[i].package = 7;
+    }
+    REQUIRE(fw_match_expect(32, 32, audit,
+            LAPISID_FIRMWARE_LP_PACKAGE_MISMATCH, 17, 17) == 0);
+    fw_mp_packages(32, 3);
+    REQUIRE(fw_match_expect(32, 32, audit,
+            LAPISID_FIRMWARE_LP_PACKAGE_MISMATCH, 16, 16) == 0);
+    fw_mp_packages(32, 4);
+    REQUIRE(fw_match_ok(32) == 0);
+    /* MADT reasons name the capture: LP 1 is ID 10h, which structure 16
+     * names. A second enabled structure for it, then that one disabled. */
+    fw_madt_add(x2apic, 0x10, enabled);
+    REQUIRE(fw_match_expect(32, 32, audit, LAPISID_FIRMWARE_LP_MADT_REPEATED,
+                            1, 32) == 0);
+    fw_madt_count = 32;
+    fw_madt[16].flags = 0;
+    REQUIRE(fw_match_expect(32, 32, audit, LAPISID_FIRMWARE_LP_MADT_MISSING,
+                            1, none) == 0);
 
     /* One LP per package (NC 0, ApicIdSize 0): each LP is a package of its
      * own, so two LPs in one firmware package are refused. */
@@ -2668,6 +2727,31 @@ static int test_svm_firmware_lp_match(void)
     fw_processors[3].package = fw_processors[2].package;
     REQUIRE(fw_match_expect(4, 4, audit, LAPISID_FIRMWARE_LP_PACKAGE_MISMATCH,
                             3, 3) == 0);
+    /* The first LP, in ascending order, that shares a package with any
+     * earlier LP in one grouping only: packages {0,1,1,0} fail at LP 2
+     * (with LP 1) before LP 3 (with LP 0); {0,1,0,2} at LP 2, whose partner
+     * LP 0 is not the LP before it; {0,1,2,1} at LP 3, whose partner is
+     * neither LP 0 nor LP 2. */
+    fw_processors[0].package = 0;
+    fw_processors[1].package = 1;
+    fw_processors[2].package = 1;
+    fw_processors[3].package = 0;
+    REQUIRE(fw_match_expect(4, 4, audit, LAPISID_FIRMWARE_LP_PACKAGE_MISMATCH,
+                            2, 2) == 0);
+    fw_processors[2].package = 0;
+    fw_processors[3].package = 2;
+    REQUIRE(fw_match_expect(4, 4, audit, LAPISID_FIRMWARE_LP_PACKAGE_MISMATCH,
+                            2, 2) == 0);
+    fw_processors[2].package = 2;
+    fw_processors[3].package = 1;
+    REQUIRE(fw_match_expect(4, 4, audit, LAPISID_FIRMWARE_LP_PACKAGE_MISMATCH,
+                            3, 3) == 0);
+    /* EDK2's GetProcessorLocationByApicId reports Package 0 for every LP
+     * when HTT is clear, as here: step 4 refuses that grouping. */
+    for (i = 0; i < 4u; ++i)
+        fw_processors[i].package = 0;
+    REQUIRE(fw_match_expect(4, 4, audit, LAPISID_FIRMWARE_LP_PACKAGE_MISMATCH,
+                            1, 1) == 0);
 
     /* LAPISID_LP_MAX_COUNT LPs (IDs 0..FFFh in 128-thread packages, type 9
      * from FFh on) and LAPISID_MADT_PROCESSOR_MAX structures, the second
@@ -2732,50 +2816,101 @@ static int test_svm_firmware_lp_match(void)
             LAPISID_FIRMWARE_LP_CAPTURE_REPEATED, 1, none) == 0);
     svm_test_captures(16);
 
-    /* MP services: the count, then each entry in ascending order, then
-     * the BSP. */
+    /* MP services: the StatusFlag of every entry, in ascending order, before
+     * the count; then each entry's ID and BSP bit; then the BSP. A StatusFlag
+     * reason names the entry and no LP. */
     fw_test_lists(16);
     REQUIRE(fw_match_expect(16, 15, audit, LAPISID_FIRMWARE_LP_MP_COUNT,
                             none, none) == 0);
-    REQUIRE(fw_match_expect(16, 17, audit, LAPISID_FIRMWARE_LP_MP_COUNT,
-                            none, none) == 0);
     REQUIRE(fw_match_expect(16, 0, audit, LAPISID_FIRMWARE_LP_MP_COUNT,
                             none, none) == 0);
+    /* A seventeenth entry: enabled and healthy, it is counted; unhealthy,
+     * disabled, or a BSP that is not enabled, it is refused for its
+     * StatusFlag before the count. */
+    fw_processors[16].processor_id = 16;
+    fw_processors[16].status_flag =
+        LAPISID_MP_STATUS_ENABLED | LAPISID_MP_STATUS_HEALTHY;
+    REQUIRE(fw_match_expect(16, 17, audit, LAPISID_FIRMWARE_LP_MP_COUNT,
+                            none, none) == 0);
+    fw_processors[16].status_flag = LAPISID_MP_STATUS_ENABLED;
+    REQUIRE(fw_match_expect(16, 17, unsupported,
+            LAPISID_FIRMWARE_LP_MP_UNHEALTHY, none, 16) == 0);
+    fw_processors[16].status_flag = 0;
+    REQUIRE(fw_match_expect(16, 17, unsupported,
+            LAPISID_FIRMWARE_LP_MP_DISABLED, none, 16) == 0);
+    fw_processors[16].status_flag = LAPISID_MP_STATUS_BSP;
+    REQUIRE(fw_match_expect(16, 17, audit,
+            LAPISID_FIRMWARE_LP_MP_STATUS_INVALID, none, 16) == 0);
+    memset(&fw_processors[16], 0, sizeof(fw_processors[16]));
+    /* A bit above bit 2 comes before the count, too; an entry past
+     * processor_count is not read. */
     fw_processors[4].status_flag |= UINT32_C(1) << 3;
     REQUIRE(fw_match_expect(16, 16, audit,
-            LAPISID_FIRMWARE_LP_MP_STATUS_RESERVED, 4, 4) == 0);
+            LAPISID_FIRMWARE_LP_MP_STATUS_INVALID, none, 4) == 0);
+    REQUIRE(fw_match_expect(16, 15, audit,
+            LAPISID_FIRMWARE_LP_MP_STATUS_INVALID, none, 4) == 0);
+    REQUIRE(fw_match_expect(16, 4, audit, LAPISID_FIRMWARE_LP_MP_COUNT,
+                            none, none) == 0);
     fw_processors[4].status_flag ^= (UINT32_C(1) << 3) | (UINT32_C(1) << 31);
     REQUIRE(fw_match_expect(16, 16, audit,
-            LAPISID_FIRMWARE_LP_MP_STATUS_RESERVED, 4, 4) == 0);
+            LAPISID_FIRMWARE_LP_MP_STATUS_INVALID, none, 4) == 0);
     fw_processors[2].status_flag &= ~LAPISID_MP_STATUS_ENABLED;
     REQUIRE(fw_match_expect(16, 16, unsupported,
-            LAPISID_FIRMWARE_LP_MP_DISABLED, 2, 2) == 0);
+            LAPISID_FIRMWARE_LP_MP_DISABLED, none, 2) == 0);
     fw_test_lists(16);
     fw_processors[6].status_flag &= ~LAPISID_MP_STATUS_HEALTHY;
     REQUIRE(fw_match_expect(16, 16, unsupported,
-            LAPISID_FIRMWARE_LP_MP_UNHEALTHY, 6, 6) == 0);
-    /* Within one entry: reserved, enabled, healthy, ID, then BSP. */
+            LAPISID_FIRMWARE_LP_MP_UNHEALTHY, none, 6) == 0);
+    /* Every entry's StatusFlag before any entry's ID: a wrong ID at entry 2
+     * does not hide entry 6. */
+    fw_processors[2].processor_id = 3;
+    REQUIRE(fw_match_expect(16, 16, unsupported,
+            LAPISID_FIRMWARE_LP_MP_UNHEALTHY, none, 6) == 0);
+    fw_processors[2].processor_id = 2;
+    /* Within one entry: a StatusFlag MpService.h does not define (a bit
+     * above bit 2, or the BSP bit without Enabled), enabled, healthy; then,
+     * with the count matched, the ID, then a second BSP. */
     fw_processors[6].processor_id = 7;
     fw_processors[6].status_flag = UINT32_C(1) << 3 | LAPISID_MP_STATUS_BSP;
     REQUIRE(fw_match_expect(16, 16, audit,
-            LAPISID_FIRMWARE_LP_MP_STATUS_RESERVED, 6, 6) == 0);
+            LAPISID_FIRMWARE_LP_MP_STATUS_INVALID, none, 6) == 0);
     fw_processors[6].status_flag = LAPISID_MP_STATUS_BSP;
-    REQUIRE(fw_match_expect(16, 16, unsupported,
-            LAPISID_FIRMWARE_LP_MP_DISABLED, 6, 6) == 0);
+    REQUIRE(fw_match_expect(16, 16, audit,
+            LAPISID_FIRMWARE_LP_MP_STATUS_INVALID, none, 6) == 0);
     fw_processors[6].status_flag |= LAPISID_MP_STATUS_ENABLED;
     REQUIRE(fw_match_expect(16, 16, unsupported,
-            LAPISID_FIRMWARE_LP_MP_UNHEALTHY, 6, 6) == 0);
+            LAPISID_FIRMWARE_LP_MP_UNHEALTHY, none, 6) == 0);
     fw_processors[6].status_flag |= LAPISID_MP_STATUS_HEALTHY;
     REQUIRE(fw_match_expect(16, 16, audit,
             LAPISID_FIRMWARE_LP_MP_ID_MISMATCH, 6, 6) == 0);
     fw_processors[6].processor_id = 6;
     REQUIRE(fw_match_expect(16, 16, audit, LAPISID_FIRMWARE_LP_MP_BSP, 6, 6) ==
             0);
-    /* A disabled BSP is refused as disabled. */
+    /* A BSP that is not enabled is a StatusFlag MpService.h does not
+     * define. */
     fw_test_lists(16);
     fw_processors[0].status_flag &= ~LAPISID_MP_STATUS_ENABLED;
+    REQUIRE(fw_match_expect(16, 16, audit,
+            LAPISID_FIRMWARE_LP_MP_STATUS_INVALID, none, 0) == 0);
+    /* The last entry is checked like the others. */
+    fw_test_lists(16);
+    fw_processors[15].status_flag |= UINT32_C(1) << 3;
+    REQUIRE(fw_match_expect(16, 16, audit,
+            LAPISID_FIRMWARE_LP_MP_STATUS_INVALID, none, 15) == 0);
+    fw_processors[15].status_flag = LAPISID_MP_STATUS_HEALTHY;
     REQUIRE(fw_match_expect(16, 16, unsupported,
-            LAPISID_FIRMWARE_LP_MP_DISABLED, 0, 0) == 0);
+            LAPISID_FIRMWARE_LP_MP_DISABLED, none, 15) == 0);
+    fw_processors[15].status_flag = LAPISID_MP_STATUS_ENABLED;
+    REQUIRE(fw_match_expect(16, 16, unsupported,
+            LAPISID_FIRMWARE_LP_MP_UNHEALTHY, none, 15) == 0);
+    fw_processors[15].status_flag |= LAPISID_MP_STATUS_HEALTHY;
+    fw_processors[15].processor_id = 0x10;
+    REQUIRE(fw_match_expect(16, 16, audit,
+            LAPISID_FIRMWARE_LP_MP_ID_MISMATCH, 15, 15) == 0);
+    fw_processors[15].processor_id = 15;
+    fw_processors[15].status_flag |= LAPISID_MP_STATUS_BSP;
+    REQUIRE(fw_match_expect(16, 16, audit, LAPISID_FIRMWARE_LP_MP_BSP, 15, 15) ==
+            0);
     /* ProcessorId in all 64 bits. */
     fw_test_lists(16);
     fw_processors[9].processor_id = 10;
@@ -2838,15 +2973,28 @@ static int test_svm_firmware_lp_match(void)
                             none) == 0);
     REQUIRE(fw_match_expect(16, 16, audit, LAPISID_FIRMWARE_LP_MADT_UNKNOWN,
                             none, 16) == 0);
+    /* Package 1 disabled in the MP services: its LPs are counted but run no
+     * code, so none is captured. That is refused as unsupported at its
+     * first entry, not as a count that disagrees with the captures. */
+    for (i = 16; i < 32u; ++i)
+        fw_processors[i].status_flag = 0;
+    REQUIRE(fw_match_expect(16, 32, unsupported,
+            LAPISID_FIRMWARE_LP_MP_DISABLED, none, 16) == 0);
     /* ApicIdSize 5 instead of 4 makes IDs 0..7 and 10h..17h one package of
-     * sixteen, which the gate accepts. The MP services count 32; an MP list
-     * of the sixteen with the hardware's packages groups them otherwise; and
+     * sixteen, which the gate accepts. The MP services count 32 (the other
+     * sixteen, IDs 8..0Fh and 18h..1Fh, enabled and healthy); an MP list of
+     * the sixteen with the hardware's packages groups them otherwise; and
      * with packages that agree with the capture, the MADT names ID 8. */
     svm_test_packages(16, 16, 5);
     for (i = 8; i < 16u; ++i)
         svm_test_move_lp(i, i + 8u);
     REQUIRE(svm_gate_passes(16, &capability) == 0);
     fw_test_lists(16);
+    for (i = 16; i < 32u; ++i) {
+        fw_processors[i].processor_id = i < 24u ? i - 8u : i;
+        fw_processors[i].status_flag =
+            LAPISID_MP_STATUS_ENABLED | LAPISID_MP_STATUS_HEALTHY;
+    }
     REQUIRE(fw_match_expect(16, 32, audit, LAPISID_FIRMWARE_LP_MP_COUNT, none,
                             none) == 0);
     fw_mp_packages(16, 4);
@@ -2860,6 +3008,17 @@ static int test_svm_firmware_lp_match(void)
      * compare: what both lists omit is outside this check (docs/18 §10). */
     fw_test_lists(16);
     REQUIRE(fw_match_ok(16) == 0);
+    /* One LP per package with ProcessorNumber 1 disabled: the captures, of
+     * ProcessorNumbers 0, 2 and 3, pass the gate, and the disabled entry is
+     * refused before any entry is compared with a capture. */
+    svm_test_packages(4, 1, 0);
+    fw_test_lists(4);
+    fw_processors[1].status_flag = 0;
+    svm_test_move_lp(1, 2);
+    svm_test_move_lp(2, 3);
+    REQUIRE(svm_gate_passes(3, &capability) == 0);
+    REQUIRE(fw_match_expect(3, 4, unsupported,
+            LAPISID_FIRMWARE_LP_MP_DISABLED, none, 1) == 0);
 
     /* MADT structures in table order: validity first, even for a structure
      * that is not enabled, then Online Capable, then the ID. */
@@ -2889,6 +3048,18 @@ static int test_svm_firmware_lp_match(void)
     fw_madt[16].flags = online;
     REQUIRE(fw_match_expect(16, 16, unsupported,
             LAPISID_FIRMWARE_LP_MADT_ONLINE_CAPABLE, none, 16) == 0);
+    /* With Online Capable set as well, a type 7, a type 0 APIC ID above FFh
+     * and a Flags bit above bit 1 are still invalid first. */
+    fw_madt[16].type = 7;
+    REQUIRE(fw_match_expect(16, 16, audit,
+            LAPISID_FIRMWARE_LP_MADT_RECORD_INVALID, none, 16) == 0);
+    fw_madt[16].type = local_apic;
+    REQUIRE(fw_match_expect(16, 16, audit,
+            LAPISID_FIRMWARE_LP_MADT_RECORD_INVALID, none, 16) == 0);
+    fw_madt[16].type = x2apic;
+    fw_madt[16].flags = online | (UINT32_C(1) << 2);
+    REQUIRE(fw_match_expect(16, 16, audit,
+            LAPISID_FIRMWARE_LP_MADT_RECORD_INVALID, none, 16) == 0);
     fw_madt[16].flags = enabled;
     REQUIRE(fw_match_expect(16, 16, audit, LAPISID_FIRMWARE_LP_MADT_UNKNOWN,
                             none, 16) == 0);
@@ -2907,6 +3078,28 @@ static int test_svm_firmware_lp_match(void)
     fw_madt[10].apic_id = 40;
     REQUIRE(fw_match_expect(16, 16, audit, LAPISID_FIRMWARE_LP_MADT_UNKNOWN,
                             none, 10) == 0);
+    /* The structure at index 0 is checked like the others. Enabled for
+     * LP 0's ID, it names LP 0 first, so LP 0's own structure, now at
+     * index 1, repeats it. */
+    fw_test_lists(16);
+    fw_madt_put_first(local_apic, 0x20, enabled);
+    REQUIRE(fw_match_expect(16, 16, audit, LAPISID_FIRMWARE_LP_MADT_UNKNOWN,
+                            none, 0) == 0);
+    fw_madt[0].type = x2apic;
+    fw_madt[0].flags = online;
+    REQUIRE(fw_match_expect(16, 16, unsupported,
+            LAPISID_FIRMWARE_LP_MADT_ONLINE_CAPABLE, none, 0) == 0);
+    fw_madt[0].type = 7;
+    REQUIRE(fw_match_expect(16, 16, audit,
+            LAPISID_FIRMWARE_LP_MADT_RECORD_INVALID, none, 0) == 0);
+    fw_madt[0].type = local_apic;
+    fw_madt[0].apic_id = 0;
+    fw_madt[0].flags = enabled | (UINT32_C(1) << 2);
+    REQUIRE(fw_match_expect(16, 16, audit,
+            LAPISID_FIRMWARE_LP_MADT_RECORD_INVALID, none, 0) == 0);
+    fw_madt[0].flags = enabled;
+    REQUIRE(fw_match_expect(16, 16, audit, LAPISID_FIRMWARE_LP_MADT_REPEATED,
+                            0, 1) == 0);
     /* LP 7's structure disabled, or Online Capable but not enabled, and an
      * empty MADT. */
     fw_test_lists(16);
@@ -2916,6 +3109,11 @@ static int test_svm_firmware_lp_match(void)
     fw_madt[7].flags = online;
     REQUIRE(fw_match_expect(16, 16, unsupported,
             LAPISID_FIRMWARE_LP_MADT_ONLINE_CAPABLE, none, 7) == 0);
+    /* The last LP is checked like the others. */
+    fw_madt[7].flags = enabled;
+    fw_madt[15].flags = 0;
+    REQUIRE(fw_match_expect(16, 16, audit, LAPISID_FIRMWARE_LP_MADT_MISSING,
+                            15, none) == 0);
     fw_madt_count = 0;
     REQUIRE(fw_match_expect(16, 16, audit, LAPISID_FIRMWARE_LP_MADT_MISSING,
                             0, none) == 0);
@@ -2930,7 +3128,7 @@ static int test_svm_firmware_lp_match(void)
             LAPISID_FIRMWARE_LP_PACKAGE_MISMATCH, 5, 5) == 0);
     fw_processors[14].status_flag &= ~LAPISID_MP_STATUS_HEALTHY;
     REQUIRE(fw_match_expect(16, 16, unsupported,
-            LAPISID_FIRMWARE_LP_MP_UNHEALTHY, 14, 14) == 0);
+            LAPISID_FIRMWARE_LP_MP_UNHEALTHY, none, 14) == 0);
     svm_captures[15].x2apic_id = svm_captures[0].x2apic_id;
     REQUIRE(fw_match_expect(16, 16, audit,
             LAPISID_FIRMWARE_LP_CAPTURE_REPEATED, 15, none) == 0);
