@@ -737,3 +737,70 @@ Setelah penyalinan ke live: 10 file live lama dicadangkan ke `lapisid-work/live_
 | `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+## Perbaikan review komit 35ebc88 (NPT desain B), host-side (2026-12-17)
+
+Review adversarial empat lensa atas komit `35ebc88` (ruang alamat NPT desain B) memeriksa binding ledger/VMCB, encoding APM, celah isolasi, serta test dan dokumen. Ada 17 temuan, dan verifikator mengonfirmasi semuanya. Menurut severity verifikator, satu sedang (A1), lima belas rendah dan satu info (B2). Penemu menilai T1, T2 dan T3 sedang, tetapi verifikator menurunkannya ke rendah. Tidak ada yang kritis atau tinggi. Dua temuan memerlukan perubahan kode; sisanya celah test dan teks yang menyatakan lebih dari yang dibuktikan.
+
+### Pemeriksaan sebelum perubahan
+
+- Verifikator mengonfirmasi setiap temuan dengan repro sendiri sebelum perbaikan, kecuali T11 (urutan kegagalan di dokumen). T11 dikonfirmasi dengan membaca kode terhadap dokumen dan test yang ada. Kode yang dibaca: `npt_space.{h,c}`, `vmcb.{h,c}` (`check_npt_ownership`, `check_launch`), `page_ownership.h` dan fixture NPT di `tests/unit/test_native.c`.
+- **B1 (rendah).** Pool yang dimulai di PA 0 dibangun, diaudit dan diikat. Root-nya adalah N_CR3, dan `initialize_control` serta `check_npt_ownership` menolak N_CR3 0, sehingga space itu tidak pernah dapat diluncurkan. Kegagalannya baru muncul di langkah per LP, bukan di build. Tidak ada celah isolasi.
+- **B2 (info).** Build dan `check_binding` mengikat lebar dan backend ledger ke capability, tetapi tidak jumlah LP-nya. `check_launch` sudah menuntut ledger melayani tepat LP grup, tetapi grup dan ledger bersama-sama dapat menyebut jumlah LP lain dari jumlah LP yang diperiksa gate. Akibatnya LP yang tidak diperiksa gate dapat diluncurkan, atau LP yang diperiksa gate tertinggal di luar hypervisor.
+- **A1 (sedang), A1 isolasi dan T3 (rendah).** Komentar `npt_space.h`, `docs/18` dan komentar test menyebut lookup sebagai walk seperti walker nested, dan menyebut hasil lookup per bit sebagai bukti perubahan yang diikuti hardware. Lookup hanya mendekode format entri build. Walker hardware juga mengikuti antara lain A 0, D yang berbeda dari R/W, bit G/AVL/available, dan leaf 2 MiB dengan PS 0, yang dibacanya sebagai entri tabel, sehingga halaman pertama blok (RAM guest) dipakai sebagai page table. Kode lookup tidak salah: dengan pool yang sudah diaudit, lookup tidak pernah melaporkan akses yang tidak diberikan walker. Yang salah adalah klaimnya.
+- **A2 (rendah).** Belum ada kewajiban yang menetapkan tipe memori yang dipakai walker nested untuk membaca tabel pool. N_CR3 dan entri tabel memakai PWT = PCD = 0 tanpa bit PAT, sehingga walker memakai entri 0 PAT host (APM Vol. 2 §5.4.1).
+- **T1–T11.** Ada celah test, yaitu pemeriksaan yang dapat dihapus tanpa ada test yang gagal: basis range di `check_binding`, overlap yang tidak dimulai di byte pertama, aturan PS per level di lookup, pemeriksaan ulang milik audit, tabel cadangan selain 20/23, aturan lebar, batas tepat dan urutan kegagalan. Ada pula dua komentar test yang salah (posisi C-bit dan jumlah tabel), serta urutan kegagalan build di `docs/18` §9.3 yang tidak lengkap.
+
+### Yang diimplementasikan
+
+- **B1** (`npt_space.c`). Build menolak entri pool dengan PA 0 (`INVALID_ARGUMENT`). Karena PA pool harus menaik, hanya entri pertama (root) yang dapat bernilai 0. Pemeriksaan bentuk deskripsi, yang dipakai audit, lookup dan binding, menolak `root_pa` 0.
+- **B2** (`npt_space.c`). Pemeriksaan input bersama build/`required_tables` dan `check_binding` menolak ledger yang jumlah LP-nya bukan jumlah LP capability (`AUDIT_REQUIRED`). Bersama aturan grup di `check_launch`, jumlah LP grup, ledger dan capability kini harus sama, sehingga grup meluncurkan tepat LP yang diperiksa gate.
+- **Teks.**
+  - `npt_space.h`: lookup dijelaskan ulang. Ada kewajiban PAT host entri 0 = WB, atau write-back pool (CLFLUSH/WBINVD) setelah build bila itu tidak dapat dijamin. Aturan jumlah LP dan root PA 0 ditambahkan ke kontrak.
+  - `vmcb.h`: kontrak `check_npt_ownership` dan langkah 6 `check_launch`.
+  - `docs/18`: §9.3 (baris lookup, urutan kegagalan build termasuk `pool_capacity` dan pointer NULL), §9.4, §9.5 (PA0 = WB), §9.6 dan §9.7 (risiko "Lookup bukan model hardware", koreksi jumlah tabel).
+  - `CHECKPOINT.md`.
+- **Test** (`tests/unit/test_native.c`). Kasus baru untuk B1, B2 dan T1–T9, serta komentar yang dikoreksi. Rinciannya di `docs/18` §9.6. Fixture NPT kini memakai capability 2 LP (sebelumnya capability 16 LP dari fixture VMCB), agar jumlah LP-nya sama dengan ledger dan grup. Helper baru: `npt_ledger_setup_ranges`, `npt_gate_capability` dan `npt_big_pool_setup`. Yang terakhir membuat pool 65536 entri; entri di atas 24 adalah pointer tabel palsu yang tidak pernah didereferensi.
+
+### Bukti
+
+- **Test.** Jumlah `REQUIRE` naik dari 2017 ke 2106, dan fungsi test tetap 48. Test baru gagal pada implementasi lama: mutan R01–R04 mengembalikan tepat kode lama B1 dan B2, dan semuanya mati.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_r35.py`, di luar repo. Ada 33 mutan baru, dan semuanya mati dengan verdict identik di Clang 16.0.6 dan GCC 13.2.0. Satu di antaranya (R08) mati karena access violation, bukan `REQUIRE`. Bila array pool dalam pemeriksaan overlap dianggap kurang satu entri, build menulis tabel root di atas entri pool terakhir lalu memakai pointer yang tertimpa.
+- **Set lama dijalankan ulang di kedua compiler.**
+  - Keputusan launch: 47/47 mati.
+  - Pencocokan LP firmware: 70/70 mati.
+  - Set dasar: snippet M39, M40, M42 dan M43 tidak lagi cocok karena kondisinya kini memuat aturan jumlah LP. Keempatnya diarahkan ulang ke teks baru dan mati.
+  - V01–V03 dan V06 set dasar sudah tidak cocok sejak `vmcb.c` direfaktor untuk keputusan launch (`ff9922c`), karena run set dasar terakhir mendahului refaktor itu. Pemeriksaan yang sama dimutasi oleh set launch (V01–V06b), jadi keempatnya dipensiunkan dengan catatan di runner.
+  - Dari 81 mutan set dasar, 79 mati dan 2 tetap ekuivalen seperti dicatat sebelumnya: urutan PA di build dan pemeriksaan ulang pasca-walk. B1 tidak mengubah ekuivalensi itu, karena `physical == 0` diperiksa untuk setiap entri.
+- **Catatan alat.** Run ulang pertama set lama tidak menilai satu mutan pun. Path staging hanya di-set di subshell pertama (`S=... && (A) & (B)`), sehingga lima runner lain menerima path kosong, mencari `tools/test-native.sh` di direktori mutasi, dan berhenti dengan `FileNotFoundError`. Run diulang dengan `export S` sebelum semua proses.
+
+### Risiko dan belum diimplementasikan
+
+- **Lookup bukan model hardware.** Bukti tentang entri mana yang diikuti walker nested memerlukan model walker APM tersendiri. Keputusan isolasi tetap di audit, yang membandingkan setiap entri.
+- **Kewajiban PAT PA0 = WB** (atau write-back pool) belum diperiksa kode, sama seperti NXE dan LA57 (`docs/18` §9.5).
+- **Tidak berubah.** Runtime belum ada (IPI, penantian dengan timeout, serialisasi laporan LP, VMRUN, TLB_CONTROL 00h). Region dari memory map UEFI dan MTRR tanpa halaman local APIC, keputusan IOIO_PROT (`docs/18` §8.8), dan IOMMU/DMA juga tetap menunggu.
+- **Berikutnya.** Tindak lanjut review GATE4-01 (a) (komit `e75c92d`), parser MADT dengan batas, lalu GATE4-01 (b) profil v2.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, setelah perubahan source, test dan dokumen, sebelum penyalinan ke live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Setelah penyalinan ke live: 7 file live lama dicadangkan ke `lapisid-work/live_backup_21` beserta SHA-256-nya, lalu `diff -rq` menunjukkan live identik byte dengan staging (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`). Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`. Ketiga run native mencetak baris PASS yang sama dengan staging.
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |

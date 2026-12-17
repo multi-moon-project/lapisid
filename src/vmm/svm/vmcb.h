@@ -344,8 +344,9 @@ lapisid_status lapisid_vmcb_check_ownership(
  * - the space is still bound to capability and ledger
  *   (lapisid_npt_space_check_binding, whose status is returned
  *   otherwise): audited entry by entry, its pool exactly the ledger's
- *   table pages, its ranges the ledger's, and the ledger's width the
- *   capability's effective width;
+ *   table pages, its ranges the ledger's, the ledger's width the
+ *   capability's effective width and its LP count the capability's, so
+ *   the LP whose VMCB claim is checked below is one the gate checked;
  * - N_CR3 is the space's root, and the VMCB, MSRPM and IOPM are claimed
  *   as in lapisid_vmcb_check_ownership (AUDIT_REQUIRED otherwise).
  * Writes nothing. Each LP runs it for its own layout before it reports
@@ -380,8 +381,10 @@ lapisid_status lapisid_vmcb_check_npt_ownership(
  *    as prepared and none as active (AUDIT_REQUIRED);
  * 6. the space is still bound to capability and ledger
  *    (lapisid_npt_space_check_binding, whose status is returned), checked
- *    once for the whole group, and the ledger serves exactly the group's
- *    LPs (AUDIT_REQUIRED);
+ *    once for the whole group, which also holds the ledger's LP count to
+ *    the capability's, and the ledger serves exactly the group's LPs
+ *    (AUDIT_REQUIRED), so the group launches exactly the LPs the gate
+ *    checked;
  * 7. for every LP i in index order: vmcbs[i] is no lower LP's pointer
  *    (INVALID_ARGUMENT); the VMCB passes lapisid_vmcb_check_control for
  *    layouts[i] (whose status is returned, INVALID_ARGUMENT for NULL);

@@ -322,7 +322,8 @@ static lapisid_status check_common(const lapisid_svm_capability *capability,
         return status;
     if (ledger->backend != LAPISID_BACKEND_SVM ||
         ledger->physical_address_bits !=
-            capability->effective_physical_address_bits)
+            capability->effective_physical_address_bits ||
+        ledger->logical_processor_count != capability->logical_processor_count)
         return LAPISID_STATUS_AUDIT_REQUIRED;
     bits = address_bits_for(capability);
     if (!regions_are_valid(regions, region_count, bits))
@@ -443,7 +444,9 @@ lapisid_status lapisid_npt_space_build(
     for (i = 0; i < pool_capacity; ++i) {
         const uintptr_t table = (uintptr_t)pool[i].table;
         const uint64_t physical = pool[i].physical_address;
-        if (table == 0 || table % LAPISID_PAGE_SIZE != 0 ||
+        /* A root at PA 0 could never be published: the VMCB refuses
+         * N_CR3 0 (vmcb.h). Addresses ascend, so only pool[0] can be 0. */
+        if (table == 0 || table % LAPISID_PAGE_SIZE != 0 || physical == 0 ||
             physical % LAPISID_PAGE_SIZE != 0 ||
             (physical >> capability->effective_physical_address_bits) != 0 ||
             (i != 0 &&
@@ -505,6 +508,7 @@ static int space_shape_is_valid(const lapisid_npt_space *space)
     return space != (const lapisid_npt_space *)0 && space->built == 1 &&
         space->pool != (lapisid_table_location *)0 &&
         space->regions != (const lapisid_npt_region *)0 &&
+        space->root_pa != 0 &&
         space->pool_capacity != 0 &&
         space->pool_capacity <= LAPISID_NPT_MAX_POOL_TABLES &&
         space->table_count != 0 &&
@@ -678,6 +682,8 @@ lapisid_status lapisid_npt_space_check_binding(
     if (ledger->backend != LAPISID_BACKEND_SVM ||
         ledger->physical_address_bits !=
             capability->effective_physical_address_bits ||
+        ledger->logical_processor_count !=
+            capability->logical_processor_count ||
         space->effective_physical_address_bits !=
             capability->effective_physical_address_bits ||
         space->address_bits != address_bits_for(capability) ||

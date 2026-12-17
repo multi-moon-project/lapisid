@@ -49,7 +49,14 @@
  *   (15.25.8) or bit 63 is a reserved bit.
  * - Host CR4.LA57 = 0 at VMRUN, so the nested walk has four levels.
  * - The host PAT MSR at VMRUN holds the types the regions' PAT indexes
- *   assume (the nested PCD/PWT/PAT bits index the host PAT, 15.25.9).
+ *   assume (the nested PCD/PWT/PAT bits index the host PAT, 15.25.9), and
+ *   its entry 0 is WB. N_CR3 and every table entry here have PWT = PCD = 0
+ *   and no PAT bit, so the walker reads every pool table with the type of
+ *   host PAT entry 0 (5.4.1), and WB is the type of the builder's mapping
+ *   below; with another type, such as WC, which does not look into the
+ *   caches, the walker may read bytes older than the builder's writes.
+ *   Where that cannot be held, the pool is written back from the caches
+ *   (CLFLUSH or WBINVD) after build and before the release to VMRUN.
  * - Regions are split where the MTRR type changes: with MTRRs of different
  *   types inside one large page the type there is undefined (7.7.4), and a
  *   2-MByte leaf is only emitted inside one region. Adjacent regions with
@@ -112,8 +119,10 @@ typedef struct {
  * - NULL pointers: INVALID_ARGUMENT.
  * - capability: lapisid_svm_capability_check, else UNSUPPORTED.
  * - ledger: lapisid_page_ledger_audit's status if not OK; AUDIT_REQUIRED if
- *   it is not an SVM ledger or its width is not the capability's effective
- *   width (the C-bit rule of page_ownership.h depends on that equality).
+ *   it is not an SVM ledger, its width is not the capability's effective
+ *   width (the C-bit rule of page_ownership.h depends on that equality), or
+ *   its LP count is not the capability's (every LP the ledger can name was
+ *   checked by the gate).
  * - regions: 1..LAPISID_NPT_MAX_REGIONS, each page aligned with nonzero
  *   size, strictly ascending and pairwise disjoint (adjacent allowed),
  *   ending at or below 2^address_bits, where address_bits is the smallest
@@ -138,8 +147,9 @@ lapisid_status lapisid_npt_space_required_tables(
  * Builds the space into the pool and describes it in *space. Besides the
  * common inputs:
  * - pool_capacity is 1..LAPISID_NPT_MAX_POOL_TABLES. Pool entries have
- *   nonzero page-aligned table pointers and page-aligned physical
- *   addresses, both strictly ascending (INVALID_ARGUMENT otherwise).
+ *   nonzero page-aligned table pointers and nonzero page-aligned physical
+ *   addresses, both strictly ascending (INVALID_ARGUMENT otherwise). The
+ *   root's address is N_CR3, which the VMCB refuses as 0.
  * - No pool table page overlaps the pool array, the regions, *space,
  *   *ledger, the ledger's records or *capability, and *space overlaps none
  *   of those either (INVALID_ARGUMENT).
@@ -164,20 +174,28 @@ lapisid_status lapisid_npt_space_build(
  * pool table after them to be zero. Also re-checks the description: the
  * fields build wrote, the regions and ranges under build's rules, and the
  * pool order and placement inside the protected ranges. INVALID_ARGUMENT
- * for NULL, an unbuilt or malformed description; AUDIT_REQUIRED for any
- * other mismatch. Reads only; executes no flush. */
+ * for NULL, an unbuilt or malformed description (a root at PA 0
+ * included); AUDIT_REQUIRED for any other mismatch. Reads only; executes
+ * no flush. */
 lapisid_status lapisid_npt_space_audit(const lapisid_npt_space *space);
 
-/* Walks the tables the way the nested walker reads them, not the audit's
- * model, for exactly one access type: OK with the system physical address
- * of the page holding guest_physical_address in *system_physical_address.
- * Not present, denied (WRITE without R/W, EXECUTE with NX) and any entry
- * that is not one build writes, including a set reserved, ignored or
- * available bit, return AUDIT_REQUIRED with the output unchanged; so does
- * a table address that is not a pool table in use. INVALID_ARGUMENT for
- * NULL, an unbuilt or malformed description, an unaligned address or one
- * at or above 2^48, or another access value. Trusts the pool array as
- * audited. */
+/* Translates one page through the tables level by level, not through the
+ * audit's model, for exactly one access type: OK with the system physical
+ * address of the page holding guest_physical_address in
+ * *system_physical_address. It decodes only the entry formats build
+ * writes. Not present, denied (WRITE without R/W, EXECUTE with NX) and any
+ * other entry, including a set reserved, ignored or available bit, return
+ * AUDIT_REQUIRED with the output unchanged; so does a table address that is
+ * not a pool table in use. So, with the pool array as audited, it never
+ * reports access the nested walker would not give, but it is stricter than
+ * the walker: the hardware also follows entries with A clear, D unlike R/W,
+ * G, AVL or available bits set, other table flags, and a 2-MByte leaf with
+ * PS clear, which it reads as a table entry, taking the block's first page
+ * of guest memory for a page table. A refusal here does not mean the
+ * hardware would refuse the entry; only the audit decides whether the
+ * tables are build's. INVALID_ARGUMENT for NULL, an unbuilt or malformed
+ * description, an unaligned address or one at or above 2^48, or another
+ * access value. Trusts the pool array as audited. */
 lapisid_status lapisid_npt_space_lookup(const lapisid_npt_space *space,
     uint64_t guest_physical_address, lapisid_memory_access access,
     uint64_t *system_physical_address);
@@ -188,10 +206,10 @@ lapisid_status lapisid_npt_space_lookup(const lapisid_npt_space *space,
  * the space passes lapisid_npt_space_audit and the ledger
  * lapisid_page_ledger_audit (their status otherwise); and AUDIT_REQUIRED
  * unless the ledger is SVM, both widths equal the capability's effective
- * width, the space's address_bits follow build's rule for capability, the
- * protected ranges equal the ledger's in the same order, and the pool is
- * exactly the ledger's table pages (lapisid_page_ledger_check_table_pool).
- * Reads only.
+ * width, the ledger's LP count is the capability's, the space's
+ * address_bits follow build's rule for capability, the protected ranges
+ * equal the ledger's in the same order, and the pool is exactly the
+ * ledger's table pages (lapisid_page_ledger_check_table_pool). Reads only.
  */
 lapisid_status lapisid_npt_space_check_binding(
     const lapisid_npt_space *space, const lapisid_svm_capability *capability,
