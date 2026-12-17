@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware dan parser MADT
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT dan topologi profil v2
 
-Status 2026-12-16, ditambah §9, §10 dan §11 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §12 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -11,7 +11,7 @@ Status 2026-12-16, ditambah §9, §10 dan §11 pada 2026-12-17: **host-side saja
 
 ## 2. Gate kapabilitas SVM (`src/vmm/svm/svm_capability.{h,c}`)
 
-`lapisid_svm_capability_evaluate()` menilai capture setiap LP sebelum ada alokasi. Fungsi ini tidak menjalankan CPUID/RDMSR/WRMSR dan tidak pernah menulis VM_CR, SVM_KEY, SYSCFG atau EFER. Pemeriksaan pertama yang gagal menentukan status dan alasan. `UNSUPPORTED` berarti prosesor atau konfigurasinya tidak dapat dipakai. `AUDIT_REQUIRED` berarti keadaan tidak dikenal, ada pemilik SVM lain, capture tidak mencakup setiap LP tepat satu kali, atau topologi tidak diterima LapisID (ApicIdSize 0 dengan NC di atas 0, lihat bawah).
+`lapisid_svm_capability_evaluate()` menilai capture setiap LP sebelum ada alokasi. Fungsi ini tidak menjalankan CPUID/RDMSR/WRMSR dan tidak pernah menulis VM_CR, SVM_KEY, SYSCFG atau EFER. Pemeriksaan pertama yang gagal menentukan status dan alasan. `UNSUPPORTED` berarti prosesor atau konfigurasinya tidak dapat dipakai. `AUDIT_REQUIRED` berarti keadaan tidak dikenal, ada pemilik SVM lain, capture tidak mencakup setiap LP tepat satu kali, topologi tidak diterima LapisID (ApicIdSize 0 dengan NC di atas 0, lihat bawah), atau topologi berbeda dari profil (§12).
 
 | Kelompok | Aturan | Hasil bila gagal |
 |---|---|---|
@@ -23,6 +23,7 @@ Status 2026-12-16, ditambah §9, §10 dan §11 pada 2026-12-17: **host-side saja
 | Fitur | NP, NRIPS, NASID ≥ 2, lebar alamat 1..52, C-bit di atau di atas lebar efektif | `UNSUPPORTED` / `AUDIT` |
 | Keseragaman | Fn8000_0000/0001/0008/000A/001F, VM_CR dan SYSCFG sama dengan LP 0, kecuali SYSCFG bit 19 (relaksasi dari PPR Model 51h, belum diverifikasi untuk Model 21h) | `LP_NOT_UNIFORM` |
 | Himpunan LP | x2APIC ID unik dan byte rendahnya sama dengan initial APIC ID. Topologi mengikuti Vol. 3 Table E-5 dan E.5.2 (lihat bawah) | `AUDIT`, `LP_SET_INVALID` |
+| Topologi profil (v2) | Jumlah LP yang di-capture dan Fn8000_0008_ECX (32 bit) sama dengan `topology` profil (§12) | `AUDIT`, `TOPOLOGY_MISMATCH` |
 
 Topologi, dengan NC = Fn8000_0008_ECX[7:0] dan ApicIdSize = Fn8000_0008_ECX[15:12]:
 
@@ -30,7 +31,7 @@ Topologi, dengan NC = Fn8000_0008_ECX[7:0] dan ApicIdSize = Fn8000_0008_ECX[15:1
 - HTT set berarti NC ≥ 1 dan LogicalProcessorCount (Fn0000_0001_EBX[23:16]) = NC+1. Karena Fn0000_0001 terikat ke profil, NC ikut terikat ke model referensi.
 - Bit x2APIC ID di atas ApicIdSize bit terendah menamai package, dan setiap package yang muncul harus berisi tepat NC+1 LP yang di-capture. Karena x2APIC ID unik, satu package berisi paling banyak 2^ApicIdSize LP, sehingga ApicIdSize yang terlalu kecil untuk NC+1 ditolak.
 - ApicIdSize 0 memilih metode legacy. Menurut Vol. 3 E.4.7 dan E.5.2, MNLP-nya NC+1 (prosesor legacy single/dual-core), tetapi metode itu tidak menamai bit package di x2APIC ID. Gate sengaja tidak menebak batas package tersebut: setiap LP diperlakukan sebagai package tersendiri, sehingga hanya NC 0 (HTT clear) yang lolos. Ini pilihan fail-closed yang lebih ketat dari E.5.2. Prosesor legacy dengan NC di atas 0 ditolak `AUDIT_REQUIRED`/`LP_SET_INVALID` walaupun capture-nya lengkap. Model lab memakai ApicIdSize 4, jadi tidak terdampak. Sebelum review ketiga, ApicIdSize 0 hanya menuntut jumlah LP kelipatan NC+1.
-- Batas yang tersisa: ApicIdSize dan jumlah package tidak terikat ke profil. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware sehingga package yang masing-masing kurang LP tergabung menjadi satu, tetap lolos. Lihat §7.
+- Aturan himpunan LP di atas hanya melihat capture. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware sehingga package yang masing-masing kurang LP tergabung menjadi satu, lolos dari aturan itu. Sejak 2026-12-17, langkah berikutnya menolak keduanya: jumlah LP dan Fn8000_0008_ECX harus sama dengan topologi profil v2 (§12). Topologi itu belum dibawa bundle bertanda tangan (§7).
 - Lab: NC 15, ApicIdSize 4, LogicalProcessorCount 16, x2APIC ID 0..15, satu package lengkap.
 
 Hasil gate (`lapisid_svm_capability`) saat ini hanya dipakai `vmcb.c` (`lapisid_vmcb_initialize_control()` dan `lapisid_vmcb_check_control()`). Isinya: jumlah LP, revisi SVM (8 bit), NASID, flag Fn8000_000A, lebar fisik, lebar efektif (dikurangi PhysAddrReduction bila `SYSCFG.MemEncryptionModeEn` diset), lebar guest, C-bit, dan TLB_CONTROL setelah perubahan NPT (`03h` dengan FlushByAsid, selain itu `01h`). Ledger dan builder NPT tidak menerima capability. Lebar ledger diberikan pemanggil dan wajib sama dengan lebar efektif gate (§4, §7), sedangkan builder memakai batas tetap 2^48.
@@ -189,7 +190,7 @@ Rekomendasi untuk milestone lab pertama: **B**. Pilihan ini tidak menambah inter
 - Pemeriksaan lebar mengandalkan SYSCFG yang tidak berubah setelah gate. Bila tulisan guest ke SYSCFG tidak di-intercept, guest dapat menyalakan SME atau SME-MK. Akibatnya alamat yang sudah diterima dapat menjadi alias lewat C-bit (bila C-bit berada di bawah lebar fisik) atau lewat field EncrKeyID. MSRPM yang dibangun meng-intercept setiap RDMSR/WRMSR begitu launch memakainya, dan tulis ke SYSCFG termasuk lantai (§8.4). Model lab tidak terdampak: C-bit 51 berada di atas lebar fisik 48, dan Fn8000_0023_EAX bernilai 0 (MemHmk 0, SME-MK tidak didukung; diukur user-mode di PC pemilik, 2026-12-16).
 - Pemeriksaan lebar menolak setiap leaf NPT dengan C-bit 1, sehingga memori guest belum dapat dipetakan terenkripsi dengan host key. Desain B (§9) mempertahankan aturan ini: setiap region harus berakhir di bawah lebar efektif, sehingga tidak ada leaf dengan C-bit 1. Bila guest kelak memerlukan memori terenkripsi host key, itu perubahan desain tersendiri.
 - Ikatan builder–ledger mengandaikan alamat virtual dan fisik setiap tabel menunjuk halaman yang sama, dan harus diperiksa ulang tepat sebelum publikasi (§4). Keduanya kewajiban pemanggil. Scrubbing halaman saat klaim dan release juga tugas pemanggil dan belum ada.
-- Topologi (GATE4-01): ApicIdSize dan jumlah package tidak terikat ke profil. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware, tetap lolos. CPUID saja tidak dapat menutupnya. Pilihannya: (a) platform layer mencocokkan capture dengan enumerasi LP firmware (MP services/MADT) dan menolak selisih, dan/atau (b) format profil v2 mengikat Fn8000_0008_ECX dan jumlah LP ke model lab. Pilihan (b) mengubah format bundle bertanda tangan (`docs/16`). **Keputusan pemilik (2026-12-16):** keduanya, dimulai dari (a), yaitu pencocokan dengan daftar LP firmware, lalu (b) profil v2. **Pilihan (a), host-side (2026-12-17, §10):** `lapisid_svm_firmware_lp_match` menolak kedua kasus itu bila daftar MP services dari firmware menyebut prosesor yang tidak di-capture, atau MADT menyebutnya enabled atau Online Capable. Prosesor yang tidak disebut kedua daftar dengan cara itu tidak terdeteksi (§10.4). Platform layer yang menyalin daftar itu belum ada (parser MADT host-side ada sejak 2026-12-17, §11), dan ApicIdSize baru terikat ke model lewat (b).
+- Topologi (GATE4-01): dengan profil v1, ApicIdSize dan jumlah package tidak terikat ke profil. Capture yang kehilangan satu package utuh, atau yang melaporkan ApicIdSize lebih besar dari hardware, lolos. CPUID saja tidak dapat menutupnya. Pilihannya: (a) platform layer mencocokkan capture dengan enumerasi LP firmware (MP services/MADT) dan menolak selisih, dan/atau (b) format profil v2 mengikat Fn8000_0008_ECX dan jumlah LP ke model lab. Pilihan (b) mengubah format bundle bertanda tangan (`docs/16`). **Keputusan pemilik (2026-12-16):** keduanya, dimulai dari (a), yaitu pencocokan dengan daftar LP firmware, lalu (b) profil v2. **Pilihan (a), host-side (2026-12-17, §10):** `lapisid_svm_firmware_lp_match` menolak kedua kasus itu bila daftar MP services dari firmware menyebut prosesor yang tidak di-capture, atau MADT menyebutnya enabled atau Online Capable. Prosesor yang tidak disebut kedua daftar dengan cara itu tidak terdeteksi (§10.4). Platform layer yang menyalin daftar itu belum ada (parser MADT host-side ada sejak 2026-12-17, §11). **Pilihan (b), sisi C (2026-12-17, §12):** struct profil memuat jumlah LP dan Fn8000_0008_ECX platform referensi, dan gate menolak capture yang berbeda (`TOPOLOGY_MISMATCH`), sehingga kedua kasus itu ditolak tanpa bergantung pada daftar firmware. Format bundle bertanda tangan masih v1 dan belum membawa topologi (`docs/16`), dan belum ada decoder runtime. Ikatan ke platform yang ditandatangani pemilik baru lengkap setelah format v2 dan profil lab yang ditandatangani ulang.
 - Record ledger yang ditulis ulang tetap well-formed tidak terdeteksi (§4). Record harus berada di range terlindungi sebagai `HYPERVISOR_IMAGE`.
 - Belum ada intercept #AC/#DB. Tanpanya, guest dapat memicu loop exception mikrokode (kelas CVE-2015-5307/8104). Ini harus dirancang bersama encoder injeksi `#GP(0)`.
 - Struktur host di luar range ledger tidak terlindungi. Pemeriksaan bahwa semua halaman LapisID ada di range dan diklaim adalah tugas loader dan belum ada.
@@ -643,7 +644,7 @@ Setiap kegagalan dengan grup tidak NULL dicatat ke grup terhadap LP pertama yang
 
 ## 10. GATE4-01 (a) — pencocokan capture dengan daftar LP firmware (`src/vmm/svm/firmware_lp_match.{h,c}`)
 
-Status 2026-12-17: **host-side saja.** `lapisid_svm_firmware_lp_match` adalah fungsi murni. Ia membandingkan capture yang sudah diterima gate dengan dua daftar LP milik firmware. Belum ada platform layer yang menyalin daftar itu di UEFI, dan belum ada pemanggil di loader. Parser MADT host-side ada di §11. Profil v2 bertanda tangan (GATE4-01 (b)) belum dikerjakan.
+Status 2026-12-17: **host-side saja.** `lapisid_svm_firmware_lp_match` adalah fungsi murni. Ia membandingkan capture yang sudah diterima gate dengan dua daftar LP milik firmware. Belum ada platform layer yang menyalin daftar itu di UEFI, dan belum ada pemanggil di loader. Parser MADT host-side ada di §11. Topologi profil v2 (GATE4-01 (b)) diikat gate sejak 2026-12-17 (§12); format bundle v2 belum ada.
 
 ### 10.1 Celah yang ditutup
 
@@ -652,7 +653,7 @@ Gate (§2) hanya melihat apa yang dilaporkan LP yang di-capture. Ada dua celah y
 - satu package utuh tidak di-capture;
 - ApicIdSize lebih besar dari hardware, sehingga dua package yang masing-masing kehilangan LP tampak sebagai satu package utuh.
 
-Kedua kasus itu sekarang ada di test. Gate tetap meloloskannya, dan pencocokan menolaknya selama salah satu daftar firmware menyebut prosesor yang hilang (§10.4).
+Kedua kasus itu ada di test. Aturan himpunan LP gate meloloskannya. Sejak profil v2 (§12), gate menolaknya bila profil menyatakan topologi platform sebenarnya. Bila profil dibuat dari capture yang sama salahnya, gate lolos, dan pencocokan menolaknya selama salah satu daftar firmware menyebut prosesor yang hilang (§10.4). Test memaku kedua jalur.
 
 Daftar firmware dapat menutup celah itu:
 
@@ -701,7 +702,7 @@ Pemanggil memberi capture yang diterima gate (dengan jumlah yang sama), salinan 
 Yang tidak dibuktikan:
 
 - **Prosesor yang dihilangkan kedua daftar sekaligus.** Test memaku bahwa dua daftar yang sama-sama setuju dengan capture yang salah tetap lolos. Pencocokan memeriksa capture terhadap firmware, bukan kejujuran firmware.
-- **Bukti independen untuk ApicIdSize.** Pada firmware turunan EDK2, `Location.Package` dihitung BSP dari CPUID-nya sendiri (§10.2): dari shift level leaf 0Bh, dari Fn8000_0008_ECX ApicIdCoreIdSize hanya bila leaf 0Bh tidak ada, dan Package 0 untuk semua LP bila HTT 0. Itu bukan field yang dibaca gate dan langkah 4 (Fn8000_0008_ECX[15:12] LP 0), tetapi keduanya berasal dari CPU yang sama dan dibaca di firmware yang sama. Langkah 4 karena itu cek konsistensi, bukan bukti independen. Untuk lab (satu package, ID 0..0Fh) kedua cara mengelompokkan 16 LP bersama. Dengan HTT 0 dan lebih dari satu LP, EDK2 memberi Package 0 untuk semua LP, dan langkah 4 menolaknya (`PACKAGE_MISMATCH`, dipaku test). ApicIdSize dan jumlah LP baru terikat ke model lab lewat profil v2 (GATE4-01 (b)).
+- **Bukti independen untuk ApicIdSize.** Pada firmware turunan EDK2, `Location.Package` dihitung BSP dari CPUID-nya sendiri (§10.2): dari shift level leaf 0Bh, dari Fn8000_0008_ECX ApicIdCoreIdSize hanya bila leaf 0Bh tidak ada, dan Package 0 untuk semua LP bila HTT 0. Itu bukan field yang dibaca gate dan langkah 4 (Fn8000_0008_ECX[15:12] LP 0), tetapi keduanya berasal dari CPU yang sama dan dibaca di firmware yang sama. Langkah 4 karena itu cek konsistensi, bukan bukti independen. Untuk lab (satu package, ID 0..0Fh) kedua cara mengelompokkan 16 LP bersama. Dengan HTT 0 dan lebih dari satu LP, EDK2 memberi Package 0 untuk semua LP, dan langkah 4 menolaknya (`PACKAGE_MISMATCH`, dipaku test). ApicIdSize dan jumlah LP terikat ke profil di gate sejak profil v2 (§12), bukan di fungsi ini.
 - **Hot-add pada tabel sebelum ACPI 6.3.** Struktur dengan Enabled 0 dan bit 1 0 dilewati. Pada tabel ACPI 6.3 ke atas prosesor itu memang tidak dapat dinyalakan. Pada tabel yang lebih lama bit 1 reserved, sehingga kemampuan hot-add tidak terlihat. Prosesor yang kelak ditambahkan lewat namespace ACPI juga tidak terlihat di MADT. Keduanya hanya ditahan aturan INIT/SIPI runtime (§10.5).
 - **Kebenaran salinan.** Platform layer yang membaca MP services dan menemukan MADT belum ada. Parser MADT ada (§11), tetapi belum ada pemanggil yang memberinya tabel firmware.
 
@@ -723,7 +724,7 @@ Yang tidak dibuktikan:
 - **Test.** `test_svm_firmware_lp_match` dan helper `fw_match_overlaps` memakai daftar sintetis. Komentar fixture dan §10.4 menjelaskan kapan bentuknya sama dengan EDK2. Jumlah `REQUIRE` naik dari 1910 ke 2017, dan fungsi test dari 47 ke 48. Tindak lanjut review menambah kasus (§10.8). Yang diuji:
   - Kasus lolos: model lab (16 LP, ApicIdSize 4) dengan 16 struktur prosesor absen; BSP bukan ProcessorNumber 0; Enabled bersama Online Capable; dua package yang di-capture berselang-seling dengan nomor package firmware 3 dan 1; satu LP per package (ApicIdSize 0); 144 LP dengan ApicIdSize 8; serta 4096 LP dengan 8192 struktur.
   - Setiap langkah §10.3 punya kasus gagal dengan status, alasan, indeks LP dan indeks entri yang tepat, dengan dan tanpa `report`, dan tanpa tulisan ke input. Urutan antar-langkah dan di dalam satu entri MP juga diuji.
-  - Kasus GATE4-01 (gate lolos, pencocokan menolak):
+  - Kasus GATE4-01. Sejak §12, gate menolak keduanya (`TOPOLOGY_MISMATCH`) dengan profil platform sebenarnya. Dengan profil yang dibuat dari capture itu, gate lolos dan pencocokan menolak:
     - satu package dari dua (`MP_COUNT`, lalu `MADT_UNKNOWN` untuk ID 10h);
     - ApicIdSize 5 yang menggabungkan ID 0..7 dan 10h..17h (`MP_COUNT`, `PACKAGE_MISMATCH` dengan package hardware, lalu `MADT_UNKNOWN` untuk ID 8).
   - `report` yang tumpang tindih dengan setiap input, juga melewati batas, ditolak tanpa tulisan. `report` yang berakhir tepat di awal MADT, yang terletak tepat setelah struktur terakhir, atau yang menimpa MADT kosong dianggap tidak tumpang tindih.
@@ -877,3 +878,78 @@ Yang tidak dibuktikan:
 
 - **MADT lab belum dibaca.** Bila firmware lab memuat tipe yang tidak dimodelkan (misalnya tipe OEM) atau struktur dengan panjang revisi baru, launch ditolak sampai diaudit. Pelonggaran per tipe memerlukan audit firmware lab.
 - **Platform layer belum ada.** Belum ada jalur RSDP → XSDT → MADT, checksum RSDP dan XSDT, maupun salinan tabel ke memori milik LapisID.
+
+## 12. GATE4-01 (b) — topologi profil v2 di gate SVM (`src/cpu/reference_profile/`, `src/vmm/svm/svm_capability.{h,c}`)
+
+Status 2026-12-17: **host-side, sisi C saja.** Struct profil in-memory memuat topologi platform referensi, dan gate SVM mengikat capture ke topologi itu. Format bundle bertanda tangan masih v1 (`docs/16`) dan belum membawa topologi. Belum ada decoder runtime yang mengisi struct dari bundle, sehingga topologi saat ini hanya diisi test.
+
+### 12.1 Celah yang ditutup
+
+Aturan himpunan LP (§2) hanya melihat capture. Dua capture lolos dari aturan itu (§7, §10.1):
+
+- satu package utuh tidak di-capture;
+- ApicIdSize lebih besar dari hardware, sehingga dua package yang masing-masing kehilangan LP tampak sebagai satu package utuh.
+
+Pencocokan firmware (§10) menolak keduanya hanya bila salah satu daftar firmware menyebut prosesor yang hilang. Profil v2 mengikat jumlah LP dan Fn8000_0008_ECX ke platform referensi, sehingga gate menolak keduanya tanpa bergantung pada daftar firmware. Sebelumnya test repo memaku bahwa gate meloloskan kedua capture itu. Dengan profil platform sebenarnya, keduanya kini gagal dengan `TOPOLOGY_MISMATCH`.
+
+### 12.2 Field
+
+| Field | Isi | Validasi (`lapisid_reference_profile_validate`) |
+|---|---|---|
+| `topology.logical_processor_count` | Jumlah LP yang dijalankan platform referensi | 1..4096 (`LAPISID_LP_MAX_COUNT`). Nilai lain menghasilkan `INVALID_ARGUMENT`, sama seperti data hilang lainnya |
+| `topology.address_leaf_ecx` | Fn8000_0008_ECX yang dilaporkan setiap LP referensi: NC [7:0], ApicIdSize [15:12], PerfTscSize [17:16], selebihnya reserved (Vol. 3 E.4.7) | Tidak divalidasi di sini. Gate SVM membandingkannya |
+
+Field ini wajib untuk setiap profil, juga untuk backend VMX. Profil tanpa topologi (jumlah 0, seperti data v1) ditolak `validate`. `bind` juga gagal tertutup (policy tidak valid tanpa pointer referensi), dan `capture_matches` mengembalikan `INVALID_ARGUMENT`. Sisi VMX belum menafsirkan topologi.
+
+### 12.3 Aturan (langkah 4 gate)
+
+Setelah aturan himpunan LP, gate menuntut dua hal:
+
+- jumlah LP yang di-capture sama dengan `topology.logical_processor_count`;
+- Fn8000_0008_ECX LP 0 sama dengan `topology.address_leaf_ecx`, pada ke-32 bit. Langkah 2 sudah menuntut leaf itu sama di setiap LP, jadi nilai LP 0 mewakili semua.
+
+Bila gagal, hasilnya `TOPOLOGY_MISMATCH` (23) dengan status `AUDIT_REQUIRED` dan tanpa indeks LP, karena kegagalan itu milik himpunan.
+
+Alasan:
+
+- **Setelah aturan himpunan LP.** Himpunan yang tidak utuh tetap dilaporkan `LP_SET_INVALID`, apa pun profilnya. `TOPOLOGY_MISMATCH` berarti capture konsisten, tetapi tidak sama dengan platform referensi.
+- **NC sudah terikat lebih awal.** LogicalProcessorCount (Fn0000_0001_EBX[23:16]) dibandingkan dengan profil di langkah 2, dan aturan himpunan LP menuntut NC+1 sama dengannya. Capture dengan NC lain karena itu gagal sebelum langkah 4. Langkah 4 menambahkan ApicIdSize, bit lain ECX, dan jumlah LP. Karena setiap package berisi tepat NC+1 LP, jumlah package juga terikat. Bila NC profil bertentangan dengan Fn0000_0001 profil sendiri, atau jumlah LP profil bukan kelipatan NC+1, setiap capture gagal, paling lambat di langkah 4. Profil seperti itu ditolak secara tertutup, sebagai `AUDIT_REQUIRED`, bukan `PROFILE_INVALID`.
+- **`AUDIT_REQUIRED`, bukan `UNSUPPORTED`.** Hardware tidak terbukti tidak dapat dipakai. Capture atau profilnya tidak cocok dan perlu diaudit. Platform yang sengaja dikonfigurasi lain memerlukan profil sendiri yang ditandatangani. Perubahan yang juga mengubah Fn0000_0001, misalnya LogicalProcessorCount, sudah gagal di langkah 2 (`MODEL_MISMATCH`).
+- **32 bit penuh.** PerfTscSize dan bit reserved ikut dibandingkan. Nilai referensi adalah capture dari model yang sama, jadi perbedaan bit mana pun berarti konfigurasi lain atau capture yang salah. Akibatnya, microcode atau firmware yang mengubah bit itu memerlukan profil baru. Ini pilihan fail-closed.
+
+### 12.4 Yang dibuktikan dan yang tidak
+
+`OK` kini juga berarti jumlah LP yang di-capture dan Fn8000_0008_ECX-nya sama dengan profil.
+
+Yang tidak dibuktikan:
+
+- **Asal topologi.** Belum ada bundle v2 dan decoder runtime. Ikatan ke platform yang ditandatangani pemilik baru bermakna setelah topologi ikut ditandatangani dan decoder runtime memvalidasinya.
+- **x2APIC ID dan nomor package.** Profil hanya mengikat jumlah LP dan ECX, bukan ID yang dipakai. ID dicocokkan dengan daftar firmware (§10).
+- **Profil dari platform yang sudah kehilangan LP.** Bila profil dibuat dari capture yang kehilangan LP, gate meloloskan capture yang sama. Pencocokan firmware masih menolaknya bila salah satu daftar menyebut prosesor yang hilang. Profil harus dibuat dari platform referensi yang lengkap (`docs/16` §3).
+
+### 12.5 Bukti
+
+- **Test.** Jumlah `REQUIRE` naik dari 2285 ke 2307, dan fungsi test dari 50 ke 51.
+  - `test_svm_capability_gate_profile_topology` (baru) menguji:
+    - jumlah LP profil 15 dan 17;
+    - setiap bit dari ke-32 bit ECX profil;
+    - jumlah 0 dan 4097 (`PROFILE_INVALID`, `INVALID_ARGUMENT`);
+    - 15 capture, yang menghasilkan `LP_SET_INVALID` lebih dulu;
+    - 4096 LP yang lolos, dan profil 3968 LP yang menolaknya.
+  - `test_reference_profile` menguji jumlah 0 dan 4097 (`INVALID_ARGUMENT`), 4096 dan 1 (`OK`), ECX `FFFF_FFFFh` yang tidak ditafsirkan `validate`, serta `bind` dan `capture_matches` yang gagal tertutup tanpa topologi.
+  - `test_svm_firmware_lp_match` kini menguji kedua kasus GATE4-01 terhadap dua profil (§10.6). Dengan profil platform sebenarnya, gate menolak. Dengan profil yang dibuat dari capture itu, gate lolos dan pencocokan menolak. Kasus ApicIdSize 5 gagal oleh jumlah LP dan ECX, lalu oleh ECX saja.
+  - Fixture `svm_test_profile` memakai topologi lab sintetis (16 LP, ECX 400Fh), dan `svm_test_packages` mengisi topologi profil sesuai capture yang dibangunnya.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_topo.py`, di luar repo. Ada 14 mutan: 11 pada langkah 4 dan 3 pada batas `validate`. Contohnya: jumlah atau ECX tidak diperiksa, ECX 16 bit atau hanya NC dan ApicIdSize, jumlah sebagai batas bawah atau atas, langkah dilewati, status `UNSUPPORTED`, indeks LP 0, urutan sebelum aturan himpunan LP, alasan `LP_SET_INVALID`, jumlah 0 diterima, batas meleset satu, dan batas dihapus. Semuanya mati, dengan verdict identik di Clang 16.0.6 dan GCC 13.2.0. Satu mutan tidak dijalankan karena ekuivalen: membaca ECX LP terakhir alih-alih LP 0. Langkah 2 sudah menyamakan leaf itu di setiap LP.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 12.6 Langkah berikutnya
+
+- **Format bundle v2:**
+  - `schema_version` 2 dengan payload `topology` (`logical_processor_count`, `address_leaf_ecx`);
+  - domain HMAC baru `LAPISID-CPU-REFERENCE-V2\x00`;
+  - bundle v1 ditolak, tanpa downgrade;
+  - validasi jumlah 1..4096 dan, untuk `svm`, konsistensi NC dengan Fn0000_0001 profil (HTT dan LogicalProcessorCount).
+
+  Perubahan ini mencakup schema, `tools/lapisid_reference_profiles.py`, test Python, fixture publik dan `docs/16`.
+- **Pemilik** menandatangani ulang profil lab sebagai v2 setelah format itu tersedia. Agen tidak membaca key maupun bundle.
+- **Sisi VMX** belum menafsirkan topologi.

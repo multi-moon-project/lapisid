@@ -74,7 +74,7 @@ Untuk satu model:
    Jangan membaca file tersebut dengan Read/cat/Get-Content dari sesi AI; key yang masuk konteks model dianggap terekspos dan harus dirotasi. Perintah di atas dijalankan pemilik lokal, bukan agen.
 5. Sign dan verifikasi bundle sebelum menyimpannya sebagai input future trusted profile bundle. Perbandingkan model/backend/microcode/firmware target sebelum dipilih.
 
-Scaffold C di `src/cpu/reference_profile/` bekerja pada struct in-memory yang sudah lengkap dan dibinding ke prosesor; bukan parser JSON/authenticated-runtime decoder. Loader runtime berikutnya harus mengautentikasi bundle melalui trusted provisioning path, memvalidasi kembali model dan length, membentuk immutable per-model table di protected memory, dan menolak seluruh LP yang tidak matching. Jangan membawa string input host atau parser umum ke guest exit hot path.
+Scaffold C di `src/cpu/reference_profile/` bekerja pada struct in-memory yang sudah lengkap dan dibinding ke prosesor; bukan parser JSON/authenticated-runtime decoder. Sejak 2026-12-17, struct itu memuat topologi profil v2: jumlah LP (1..4096, divalidasi) dan Fn8000_0008_ECX, yang diikat gate SVM (`docs/18` §12). Format bundle di §1 masih v1 dan belum membawa field tersebut. Format v2 (schema, domain autentikasi baru, tooling) belum dibuat. Loader runtime berikutnya harus mengautentikasi bundle melalui trusted provisioning path, memvalidasi kembali model dan length, membentuk immutable per-model table di protected memory, dan menolak seluruh LP yang tidak matching. Jangan membawa string input host atau parser umum ke guest exit hot path.
 
 ## 4. Latency policy
 

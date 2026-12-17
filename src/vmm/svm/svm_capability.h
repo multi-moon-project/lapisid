@@ -170,7 +170,13 @@ typedef enum {
      * LPs. With ApicIdSize 0 every LP counts as a package of its own, which
      * is stricter than E.5.2, so a complete legacy set with NC above 0 is
      * refused here as well. */
-    LAPISID_SVM_GATE_LP_SET_INVALID = 22
+    LAPISID_SVM_GATE_LP_SET_INVALID = 22,
+    /* Profile v2: the number of captured LPs, or Fn8000_0008_ECX, differs
+     * from the profile's topology. The captures leave out whole packages of
+     * the reference platform or report another ApicIdSize, the platform is
+     * configured otherwise than the reference and needs a profile of its
+     * own, or the profile's topology contradicts its own Fn0000_0001. */
+    LAPISID_SVM_GATE_TOPOLOGY_MISMATCH = 23
 } lapisid_svm_gate_reason;
 
 typedef struct {
@@ -247,15 +253,23 @@ typedef struct {
  *       none and treats every LP as a package of its own, which is stricter
  *       than E.5.2: it passes only with NC 0 (HTT clear) and also refuses a
  *       complete legacy package of several LPs.
- *    Neither ApicIdSize nor the number of packages is bound to the profile.
- *    So a capture that leaves out a whole package, or one whose ApicIdSize
- *    is larger than the hardware's and merges packages that each miss LPs,
- *    still passes here. lapisid_svm_firmware_lp_match (firmware_lp_match.h)
- *    refuses both whenever the firmware's MP services list names a
- *    processor that the capture lacks, or its MADT names one as enabled or
- *    Online Capable; the platform layer must copy both lists and pass them
- *    to it. A processor that neither list names so is not detected
- *    (docs/18 §10).
+ *    These checks see only the captures. A capture that leaves out a whole
+ *    package, or one whose ApicIdSize is larger than the hardware's and
+ *    merges packages that each miss LPs, passes them.
+ * 4. The profile's topology (profile v2, GATE4-01 (b)): the number of
+ *    captured LPs equals profile->topology.logical_processor_count, and
+ *    Fn8000_0008_ECX, uniform by now, equals
+ *    profile->topology.address_leaf_ecx in all 32 bits. NC is bound
+ *    through Fn0000_0001 already (3a); this binds ApicIdSize, the other
+ *    bits and the LP count, and with 3b the number of packages, to the
+ *    reference: both captures above fail here. A platform configured
+ *    otherwise than the reference needs a profile of its own; a change that
+ *    also alters Fn0000_0001, such as LogicalProcessorCount, fails at step
+ *    2 already. lapisid_svm_firmware_lp_match (firmware_lp_match.h) also
+ *    compares the captures with the firmware's own LP lists. It refuses a
+ *    processor that the MP services list names and the capture lacks, or
+ *    that the MADT names as enabled or Online Capable, even when the
+ *    profile agrees with the captures (docs/18 §10, §12).
  * Reserved CPUID bits are not interpreted. Some hardware sets them; for
  * example, the lab's Family 19h Model 21h part reports Fn8000_000A_EDX bit 11
  * set. They still take part in the uniformity comparison.
@@ -263,8 +277,9 @@ typedef struct {
  * The first failing check, in this order, decides the status and the
  * report. UNSUPPORTED means the processor or its configuration cannot be
  * used. AUDIT_REQUIRED means unknown state, another hypervisor or SVM owner,
- * captures that do not cover the platform's LPs once each, or a topology
- * LapisID does not accept (ApicIdSize 0 with NC above 0).
+ * captures that do not cover the platform's LPs once each, a topology
+ * LapisID does not accept (ApicIdSize 0 with NC above 0), or a topology
+ * other than the profile's.
  * capability is written only on OK, so on failure it is unchanged.
  * report may be NULL. When report is not NULL, it is written on every return,
  * except when it overlaps another argument (the whole capture array, even

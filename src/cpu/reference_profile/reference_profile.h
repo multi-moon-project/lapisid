@@ -1,6 +1,7 @@
 #ifndef LAPISID_REFERENCE_PROFILE_H
 #define LAPISID_REFERENCE_PROFILE_H
 #include "../cpuid_policy/cpuid_policy.h"
+#include "../../vmm/core/lp_state.h"
 
 /* In-memory profile after exact-size bundle validation and authentication.
  * The leaf fields are captures for one exact processor configuration. Arrays
@@ -12,16 +13,30 @@ typedef struct {
     lapisid_backend backend;
 } lapisid_processor_model;
 
+/* Profile v2 (GATE4-01 (b), docs/18 §12): the reference platform as a whole,
+ * signed with the model. logical_processor_count is the number of LPs the
+ * reference platform runs, 1..LAPISID_LP_MAX_COUNT. address_leaf_ecx is CPUID
+ * Fn8000_0008_ECX as every LP of the reference reported it; on AMD it holds
+ * NC in bits 7:0 and ApicIdSize in bits 15:12 (APM Vol. 3 E.4.7, E.5.2).
+ * Only the SVM gate interprets these fields; the VMX side does not yet. */
+typedef struct {
+    uint32_t logical_processor_count;
+    uint32_t address_leaf_ecx;
+} lapisid_reference_topology;
+
 typedef struct {
     lapisid_processor_model model;
     lapisid_cpuid_result leaf0;
     lapisid_cpuid_result leaf1;
     lapisid_cpuid_result interface_responses[LAPISID_CPUID_HV_LEAF_COUNT];
+    lapisid_reference_topology topology;
 } lapisid_cpuid_reference_profile;
 
-/* Rejects unsupported backends and incomplete or still-virtualized captures.
- * The source and authenticity of a bundle are verified by its provisioning
- * layer, not inferred from its register contents. */
+/* Rejects unsupported backends, incomplete or still-virtualized captures,
+ * and a topology of no LP or more than LAPISID_LP_MAX_COUNT LPs
+ * (INVALID_ARGUMENT, like the other missing data). The source and
+ * authenticity of a bundle are verified by its provisioning layer, not
+ * inferred from its register contents. */
 lapisid_status lapisid_reference_profile_validate(
     const lapisid_cpuid_reference_profile *profile);
 

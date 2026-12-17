@@ -958,3 +958,79 @@ Hasil gate di live:
 | `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+## GATE4-01 (b) — topologi profil v2 di gate SVM, sisi C, host-side (2026-12-17)
+
+Potongan pertama GATE4-01 (b), sesuai keputusan pemilik 2026-12-16 ("(a) dulu, lalu (b) profil v2"). Struct profil in-memory kini memuat topologi platform referensi, dan gate SVM mengikat capture ke topologi itu. Format bundle bertanda tangan (schema, tool Python, domain HMAC) tidak diubah di potongan ini.
+
+### Pemeriksaan sebelum perubahan
+
+- **Kode yang dibaca:**
+  - `reference_profile.{h,c}`, dengan pemakai struct profil: hanya `svm_capability.{h,c}` dan `test_native.c`;
+  - urutan langkah dan aturan himpunan LP di `svm_capability.{h,c}`;
+  - fixture `svm_test_*` dan kasus GATE4-01 di `test_svm_firmware_lp_match`;
+  - `tools/lapisid_reference_profiles.py`, schema dan `docs/16`, untuk memastikan format v1 tidak bergantung pada struct C. Belum ada decoder runtime.
+- **Celah yang ditutup.** Test live memaku bahwa gate meloloskan dua capture GATE4-01. Satu capture memuat satu package dari dua (`tests/unit/test_native.c` live, baris 2969–2971). Capture lain memakai ApicIdSize 5 yang menggabungkan ID 0..7 dan 10h..17h (baris 2988–2991). Keduanya hanya ditolak pencocokan firmware bila daftar firmware menyebut LP yang hilang. Ini celah desain yang sudah tercatat di `docs/18` §7, bukan defect kode baru.
+- **Temuan saat menulis dokumen.** Draf komentar kontrak menyebut NC terikat di langkah 4 dan memberi contoh SMT mati. Padahal LogicalProcessorCount (Fn0000_0001_EBX[23:16]) sudah dibandingkan dengan profil di langkah 2, dan langkah 3a mengikat NC padanya. Konfigurasi yang mengubah LogicalProcessorCount karena itu gagal di langkah 2. Komentar `svm_capability.h` dan §12.3 diperbaiki sebelum disalin ke live. Klaim tentang nilai CPUID Model 21h dengan SMT mati tidak dibuat, karena belum diukur.
+
+### Yang diimplementasikan
+
+- **`reference_profile.h`.** Ada struct baru `lapisid_reference_topology` (`logical_processor_count`, `address_leaf_ecx`), dan field `topology` di akhir `lapisid_cpuid_reference_profile`. Header ini kini meng-include `vmm/core/lp_state.h` untuk `LAPISID_LP_MAX_COUNT`.
+- **`reference_profile.c`.** `lapisid_reference_profile_validate` menolak jumlah LP 0 atau di atas 4096 dengan `INVALID_ARGUMENT`, untuk setiap backend. Karena itu `bind` gagal tertutup dan `capture_matches` mengembalikan `INVALID_ARGUMENT` untuk profil tanpa topologi.
+- **`svm_capability.{h,c}`.** Alasan baru `LAPISID_SVM_GATE_TOPOLOGY_MISMATCH = 23`, dengan langkah 4 setelah aturan himpunan LP. Jumlah LP yang di-capture dan Fn8000_0008_ECX LP 0 (ke-32 bit) harus sama dengan topologi profil. Bila tidak, hasilnya `AUDIT_REQUIRED`, tanpa indeks LP. Kontrak header (langkah 3–4, arti `AUDIT_REQUIRED`) diperbarui.
+- **Test.** Jumlah `REQUIRE` naik dari 2285 ke 2307, dan fungsi test dari 50 ke 51. Rinciannya di `docs/18` §12.5:
+  - `test_svm_capability_gate_profile_topology` baru, termasuk 32 bit ECX profil, jumlah 15/17/0/4097, urutan terhadap `LP_SET_INVALID`, dan 4096 LP;
+  - `test_reference_profile` untuk batas validasi dan kegagalan tertutup tanpa topologi;
+  - kedua kasus GATE4-01 di `test_svm_firmware_lp_match`, diuji terhadap profil platform sebenarnya (gate menolak) dan profil yang dibuat dari capture itu (gate lolos, pencocokan menolak);
+  - fixture `svm_test_profile` dan `svm_test_packages` mengisi topologi.
+- **Dokumentasi.**
+  - `docs/18`: judul, status, §2 (tabel dan batas topologi), §7, §10, §10.1, §10.4, §10.6 dan §12 baru;
+  - `docs/02` §2;
+  - `docs/16` §3: struct sudah v2, bundle masih v1;
+  - `CHECKPOINT.md`.
+
+### Bukti
+
+- **Mutasi.** `lapisid-work/round17/mutation/run_mutants_topo.py` menjalankan 14 mutan:
+  - 11 mutan G pada langkah 4: jumlah atau ECX tidak diperiksa, ECX 16 bit, mask NC dan ApicIdSize saja, `>=` dan `<=`, langkah dilewati, `UNSUPPORTED`, indeks LP 0, urutan sebelum aturan himpunan LP, dan alasan `LP_SET_INVALID`;
+  - 3 mutan P pada `validate`: jumlah 0 diterima, `>=` untuk batas, dan batas dihapus.
+
+  Ke-14 mutan mati di Clang 16.0.6 dan GCC 13.2.0, dengan verdict identik, pada pohon staging final (`run10-topo*.txt`). Satu mutan ekuivalen (ECX LP terakhir alih-alih LP 0) tidak dijalankan, karena langkah 2 sudah menyamakan seluruh leaf Fn8000_0008 setiap LP dengan LP 0.
+- **Privasi.** Topologi di test dan dokumen adalah nilai sintetis tingkat model (16 LP, ECX 400Fh, sesuai `docs/18` §1). Tidak ada evidence lab yang dibaca untuk potongan ini.
+
+### Risiko dan belum diimplementasikan
+
+- **Format bundle masih v1.** Topologi belum ditandatangani. Ikatan ke platform yang ditandatangani pemilik baru lengkap setelah format v2 dan profil lab yang ditandatangani ulang. Belum ada decoder runtime.
+- **Profil yang bertentangan dengan dirinya sendiri.** Contohnya NC yang tidak sesuai Fn0000_0001 profil, atau jumlah LP yang bukan kelipatan NC+1. Profil seperti itu tidak ditolak `validate`, tetapi tidak ada capture yang lolos gate dengannya (`AUDIT_REQUIRED`, `docs/18` §12.3). Validasi konsistensi direncanakan di tool format v2.
+- **VMX** belum menafsirkan topologi.
+- **Berikutnya.** Format bundle v2 (`docs/18` §12.6). Region memory map UEFI dan MTRR, keputusan IOIO_PROT (`docs/18` §8.8) dan IOMMU/DMA tetap menunggu.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, setelah perubahan source, test dan dokumen, sebelum penyalinan ke live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Kesepuluh file live lama dicadangkan ke `lapisid-work/live_backup_24` beserta SHA-256-nya, dan pemeriksaan checksum cadangan OK untuk 10 file.
+- `diff -rq` menunjukkan live identik byte dengan staging, di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`. Ketiga run native mencetak baris PASS yang menyebut gate kapabilitas SVM dengan topologi profil v2.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 97 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |

@@ -259,6 +259,17 @@ static int packages_are_whole(const lapisid_svm_lp_capture *captures,
     return 1;
 }
 
+/* Step 4: profile v2 binds the LP count and Fn8000_0008_ECX, which every
+ * LP shares with LP 0 by now, to the signed reference (GATE4-01 (b)). */
+static int topology_matches_profile(
+    const lapisid_cpuid_reference_profile *profile,
+    const lapisid_svm_lp_capture *first, uint32_t logical_processor_count)
+{
+    return logical_processor_count ==
+            profile->topology.logical_processor_count &&
+        first->address_leaf.ecx == profile->topology.address_leaf_ecx;
+}
+
 lapisid_status lapisid_svm_capability_evaluate(
     const lapisid_cpuid_reference_profile *profile,
     const lapisid_svm_lp_capture *captures, uint32_t logical_processor_count,
@@ -324,6 +335,10 @@ lapisid_status lapisid_svm_capability_evaluate(
     if (!thread_count_matches(first) ||
         !packages_are_whole(captures, logical_processor_count))
         return gate_result(report, LAPISID_SVM_GATE_LP_SET_INVALID,
+                           LAPISID_LP_INDEX_UNKNOWN,
+                           LAPISID_STATUS_AUDIT_REQUIRED);
+    if (!topology_matches_profile(profile, first, logical_processor_count))
+        return gate_result(report, LAPISID_SVM_GATE_TOPOLOGY_MISMATCH,
                            LAPISID_LP_INDEX_UNKNOWN,
                            LAPISID_STATUS_AUDIT_REQUIRED);
 

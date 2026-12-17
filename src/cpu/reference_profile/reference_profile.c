@@ -30,7 +30,9 @@ lapisid_status lapisid_reference_profile_validate(
     if (profile->leaf0.eax < 1u ||
         (profile->leaf0.ebx | profile->leaf0.ecx | profile->leaf0.edx) == 0 ||
         profile->model.signature == 0 ||
-        (profile->leaf1.ecx & UINT32_C(0x80000000)) != 0)
+        (profile->leaf1.ecx & UINT32_C(0x80000000)) != 0 ||
+        profile->topology.logical_processor_count == 0 ||
+        profile->topology.logical_processor_count > LAPISID_LP_MAX_COUNT)
         return LAPISID_STATUS_INVALID_ARGUMENT;
     if (reference_vendor_matches(profile, &profile->leaf0) != LAPISID_STATUS_OK ||
         profile->model.signature != profile->leaf1.eax)

@@ -373,6 +373,18 @@ static int test_reference_profile(void)
         ref.interface_responses[i].edx = (uint32_t)(i + 3u);
     }
     REQUIRE(lapisid_reference_profile_validate((const lapisid_cpuid_reference_profile *)0) == LAPISID_STATUS_INVALID_ARGUMENT);
+    /* Profile v2: a topology of 1..LAPISID_LP_MAX_COUNT LPs is required;
+     * Fn8000_0008_ECX is not interpreted for VMX. */
+    REQUIRE(lapisid_reference_profile_validate(&ref) == LAPISID_STATUS_INVALID_ARGUMENT);
+    ref.topology.logical_processor_count = LAPISID_LP_MAX_COUNT + 1u;
+    REQUIRE(lapisid_reference_profile_validate(&ref) == LAPISID_STATUS_INVALID_ARGUMENT);
+    ref.topology.logical_processor_count = LAPISID_LP_MAX_COUNT;
+    REQUIRE(lapisid_reference_profile_validate(&ref) == LAPISID_STATUS_OK);
+    ref.topology.logical_processor_count = 1;
+    ref.topology.address_leaf_ecx = UINT32_MAX;
+    REQUIRE(lapisid_reference_profile_validate(&ref) == LAPISID_STATUS_OK);
+    ref.topology.logical_processor_count = 4;
+    ref.topology.address_leaf_ecx = 0;
     REQUIRE(lapisid_reference_profile_validate(&ref) == LAPISID_STATUS_OK);
     REQUIRE(lapisid_reference_profile_bind(&ref, &policy) == LAPISID_STATUS_OK);
     REQUIRE(policy.remove_hypervisor_present == 1 && policy.use_reference_interface == 1);
@@ -426,6 +438,18 @@ static int test_reference_profile(void)
     invalid = ref;
     invalid.model.vendor_id[0] = 'X';
     REQUIRE(lapisid_reference_profile_validate(&invalid) == LAPISID_STATUS_UNSUPPORTED);
+    /* Without a topology, binding fails closed and the capture matches
+     * nothing. */
+    invalid = ref;
+    invalid.topology.logical_processor_count = 0;
+    policy.remove_hypervisor_present = 1;
+    policy.use_reference_interface = 1;
+    policy.interface_responses = ref.interface_responses;
+    REQUIRE(lapisid_reference_profile_bind(&invalid, &policy) == LAPISID_STATUS_INVALID_ARGUMENT);
+    REQUIRE(policy.remove_hypervisor_present == -1 && policy.use_reference_interface == -1 &&
+            policy.interface_responses == (const lapisid_cpuid_result *)0);
+    REQUIRE(lapisid_reference_capture_matches(&invalid, &ref.leaf0, &ref.leaf1,
+            ref.model.microcode_revision) == LAPISID_STATUS_INVALID_ARGUMENT);
     return 0;
 }
 
@@ -1199,6 +1223,10 @@ static void svm_test_profile(void)
     svm_profile.leaf1.ebx = UINT32_C(0x00100800);
     svm_profile.leaf1.ecx = UINT32_C(0x7ef8320b);
     svm_profile.leaf1.edx = UINT32_C(0x178bfbff);
+    /* Profile v2: sixteen LPs, NC 15 and ApicIdSize 4 (Fn8000_0008_ECX
+     * 400Fh), the lab model. */
+    svm_profile.topology.logical_processor_count = 16;
+    svm_profile.topology.address_leaf_ecx = UINT32_C(0x0000400f);
 }
 
 /* count LPs in packages of threads LPs: Fn8000_0008_ECX holds NC =
@@ -1206,12 +1234,15 @@ static void svm_test_profile(void)
  * states the package as Vol. 3 Table E-5 does: HTT set and
  * LogicalProcessorCount = threads (EBX[23:16]) for two or more threads, HTT
  * clear for one (LogicalProcessorCount is then reserved; 16 is left there).
+ * The profile's topology (v2) is all count LPs with that Fn8000_0008_ECX.
  * LP i has initial APIC ID i & FFh and x2APIC ID i. Before an OS sets
  * CR4.OSXSAVE, leaf 1 ECX lacks bit 27. */
 static void svm_test_packages(uint32_t count, uint32_t threads,
                               uint32_t apic_id_size)
 {
     uint32_t i;
+    svm_profile.topology.logical_processor_count = count;
+    svm_profile.topology.address_leaf_ecx = (apic_id_size << 12) | (threads - 1u);
     if (threads > 1u) {
         svm_profile.leaf1.ebx = ((threads & 0xffu) << 16) | UINT32_C(0x00000800);
         svm_profile.leaf1.edx = UINT32_C(0x178bfbff);
@@ -2426,6 +2457,64 @@ static int test_svm_capability_gate_topology(void)
     return 0;
 }
 
+/* Profile v2 (GATE4-01 (b)): the number of captured LPs and their
+ * Fn8000_0008_ECX equal the profile's topology. Checked after the LP-set
+ * checks, for the set as a whole (no LP index), as AUDIT_REQUIRED. The two
+ * captures the LP-set checks cannot refuse are in
+ * test_svm_firmware_lp_match. */
+static int test_svm_capability_gate_profile_topology(void)
+{
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_svm_gate_reason mismatch = LAPISID_SVM_GATE_TOPOLOGY_MISMATCH;
+    const uint32_t none = LAPISID_LP_INDEX_UNKNOWN;
+    lapisid_svm_capability capability;
+    uint32_t bit;
+
+    svm_test_profile();
+    svm_test_captures(16);
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    REQUIRE(capability.logical_processor_count == 16);
+    /* One LP more or fewer in the profile. */
+    svm_profile.topology.logical_processor_count = 15;
+    REQUIRE(svm_gate_fails(16, audit, mismatch, none) == 0);
+    svm_profile.topology.logical_processor_count = 17;
+    REQUIRE(svm_gate_fails(16, audit, mismatch, none) == 0);
+    svm_profile.topology.logical_processor_count = 16;
+    /* All 32 bits of the profile's Fn8000_0008_ECX: NC, ApicIdSize,
+     * PerfTscSize and the reserved bits. A capture with another NC fails
+     * at step 2 or 3 already (NC goes with Fn0000_0001); a profile whose NC
+     * contradicts its own Fn0000_0001 fails here. */
+    for (bit = 0; bit < 32u; ++bit) {
+        svm_profile.topology.address_leaf_ecx =
+            UINT32_C(0x0000400f) ^ (UINT32_C(1) << bit);
+        REQUIRE(svm_gate_fails(16, audit, mismatch, none) == 0);
+    }
+    svm_profile.topology.address_leaf_ecx = UINT32_C(0x0000400f);
+    REQUIRE(svm_gate_passes(16, &capability) == 0);
+    /* A profile without a topology, as v1 data would be, or with more LPs
+     * than LapisID supports, is invalid. */
+    svm_profile.topology.logical_processor_count = 0;
+    REQUIRE(svm_gate_fails(16, invalid, LAPISID_SVM_GATE_PROFILE_INVALID,
+                           none) == 0);
+    svm_profile.topology.logical_processor_count = LAPISID_LP_MAX_COUNT + 1u;
+    REQUIRE(svm_gate_fails(16, invalid, LAPISID_SVM_GATE_PROFILE_INVALID,
+                           none) == 0);
+    /* The LP-set checks come first: fifteen LPs of a sixteen-thread package
+     * fail both, and LP_SET_INVALID is reported. */
+    svm_profile.topology.logical_processor_count = 16;
+    REQUIRE(svm_gate_fails(15, audit, LAPISID_SVM_GATE_LP_SET_INVALID,
+                           none) == 0);
+    /* LAPISID_LP_MAX_COUNT LPs in 128-thread packages. */
+    svm_test_captures(LAPISID_LP_MAX_COUNT);
+    REQUIRE(svm_gate_passes(LAPISID_LP_MAX_COUNT, &capability) == 0);
+    svm_profile.topology.logical_processor_count = LAPISID_LP_MAX_COUNT - 128u;
+    REQUIRE(svm_gate_fails(LAPISID_LP_MAX_COUNT, audit, mismatch, none) == 0);
+    svm_test_profile();
+    svm_test_captures(16);
+    return 0;
+}
+
 /* GATE4-01 (a). Synthetic firmware lists: MP services entry i is capture i,
  * enabled and healthy, entry 0 the BSP, and Location.Package the x2APIC ID
  * above ApicIdSize. That is EDK2's package whenever its leaf-0Bh shift
@@ -2961,13 +3050,18 @@ static int test_svm_firmware_lp_match(void)
     REQUIRE(fw_match_expect(16, 16, audit,
             LAPISID_FIRMWARE_LP_PACKAGE_MISMATCH, 8, 8) == 0);
 
-    /* GATE4-01, what the gate cannot see. The platform has two 16-thread
-     * packages, IDs 0..0Fh and 10h..1Fh, with ApicIdSize 4. A capture of
-     * package 0 alone passes the gate; the MP services count 32, and with
-     * an MP list that agrees with the capture, the MADT names ID 10h, which
-     * no capture reports. */
+    /* GATE4-01. The platform has two 16-thread packages, IDs 0..0Fh and
+     * 10h..1Fh, with ApicIdSize 4. A capture of package 0 alone passes the
+     * gate's LP-set checks, and profile v2 refuses it against the platform's
+     * profile (32 LPs). Against a profile made from that partial capture,
+     * which the gate cannot catch, the gate passes and the firmware lists
+     * refuse it: the MP services count 32, and with an MP list that agrees
+     * with the capture, the MADT names ID 10h, which no capture reports. */
     svm_test_packages(32, 16, 4);
     fw_test_lists(32);
+    REQUIRE(svm_gate_fails(16, audit, LAPISID_SVM_GATE_TOPOLOGY_MISMATCH,
+                           none) == 0);
+    svm_profile.topology.logical_processor_count = 16;
     REQUIRE(svm_gate_passes(16, &capability) == 0);
     REQUIRE(fw_match_expect(16, 32, audit, LAPISID_FIRMWARE_LP_MP_COUNT, none,
                             none) == 0);
@@ -2981,13 +3075,24 @@ static int test_svm_firmware_lp_match(void)
     REQUIRE(fw_match_expect(16, 32, unsupported,
             LAPISID_FIRMWARE_LP_MP_DISABLED, none, 16) == 0);
     /* ApicIdSize 5 instead of 4 makes IDs 0..7 and 10h..17h one package of
-     * sixteen, which the gate accepts. The MP services count 32 (the other
-     * sixteen, IDs 8..0Fh and 18h..1Fh, enabled and healthy); an MP list of
-     * the sixteen with the hardware's packages groups them otherwise; and
-     * with packages that agree with the capture, the MADT names ID 8. */
+     * sixteen, which the gate's LP-set checks accept. Profile v2 refuses it
+     * against the platform's profile by the LP count and by
+     * Fn8000_0008_ECX, and by Fn8000_0008_ECX alone. Against a profile made
+     * from that capture: the MP services count 32 (the other sixteen, IDs
+     * 8..0Fh and 18h..1Fh, enabled and healthy); an MP list of the sixteen
+     * with the hardware's packages groups them otherwise; and with packages
+     * that agree with the capture, the MADT names ID 8. */
     svm_test_packages(16, 16, 5);
     for (i = 8; i < 16u; ++i)
         svm_test_move_lp(i, i + 8u);
+    svm_profile.topology.logical_processor_count = 32;
+    svm_profile.topology.address_leaf_ecx = UINT32_C(0x0000400f);
+    REQUIRE(svm_gate_fails(16, audit, LAPISID_SVM_GATE_TOPOLOGY_MISMATCH,
+                           none) == 0);
+    svm_profile.topology.logical_processor_count = 16;
+    REQUIRE(svm_gate_fails(16, audit, LAPISID_SVM_GATE_TOPOLOGY_MISMATCH,
+                           none) == 0);
+    svm_profile.topology.address_leaf_ecx = UINT32_C(0x0000500f);
     REQUIRE(svm_gate_passes(16, &capability) == 0);
     fw_test_lists(16);
     for (i = 16; i < 32u; ++i) {
@@ -3009,13 +3114,15 @@ static int test_svm_firmware_lp_match(void)
     fw_test_lists(16);
     REQUIRE(fw_match_ok(16) == 0);
     /* One LP per package with ProcessorNumber 1 disabled: the captures, of
-     * ProcessorNumbers 0, 2 and 3, pass the gate, and the disabled entry is
+     * ProcessorNumbers 0, 2 and 3, pass the gate with a profile made on
+     * that platform, which runs three LPs, and the disabled entry is
      * refused before any entry is compared with a capture. */
     svm_test_packages(4, 1, 0);
     fw_test_lists(4);
     fw_processors[1].status_flag = 0;
     svm_test_move_lp(1, 2);
     svm_test_move_lp(2, 3);
+    svm_profile.topology.logical_processor_count = 3;
     REQUIRE(svm_gate_passes(3, &capability) == 0);
     REQUIRE(fw_match_expect(3, 4, unsupported,
             LAPISID_FIRMWARE_LP_MP_DISABLED, none, 1) == 0);
@@ -9189,6 +9296,7 @@ int main(void)
     REQUIRE(test_svm_capability_gate_lab_model() == 0);
     REQUIRE(test_svm_capability_gate_rules() == 0);
     REQUIRE(test_svm_capability_gate_topology() == 0);
+    REQUIRE(test_svm_capability_gate_profile_topology() == 0);
     REQUIRE(test_svm_firmware_lp_match() == 0);
     REQUIRE(test_madt_parse_table() == 0);
     REQUIRE(test_madt_parse_structures() == 0);
@@ -9215,6 +9323,6 @@ int main(void)
     REQUIRE(test_vmcb_check_launch() == 0);
     REQUIRE(test_latency_policy() == 0);
     REQUIRE(test_uefi_exit_status() == 0);
-    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate, MADT parser (synthetic tables) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published), latency statistics/budget and UEFI exit status (not hardware activation)");
+    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser (synthetic tables) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published), latency statistics/budget and UEFI exit status (not hardware activation)");
     return 0;
 }
