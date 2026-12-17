@@ -329,6 +329,8 @@ lapisid_status lapisid_vmcb_check_launch(
     lapisid_firmware_lp_report firmware_report;
     lapisid_mtrr_map map;
     lapisid_mtrr_map_report map_report;
+    lapisid_memory_zones zones;
+    lapisid_memory_zones_report zones_report;
     lapisid_status status;
     uint32_t i;
     uint32_t j;
@@ -347,7 +349,10 @@ lapisid_status lapisid_vmcb_check_launch(
         evidence->svm_captures == (const lapisid_svm_lp_capture *)0 ||
         evidence->mtrr_captures == (const lapisid_mtrr_lp_capture *)0 ||
         evidence->processors == (const lapisid_firmware_processor *)0 ||
-        evidence->madt_processors == (const lapisid_madt_processor *)0)
+        evidence->madt_processors == (const lapisid_madt_processor *)0 ||
+        evidence->descriptors == (const lapisid_memory_descriptor *)0 ||
+        (evidence->device_cuts == (const lapisid_npt_device_cut *)0 &&
+         evidence->device_cut_count != 0))
         return launch_refused(group, unknown,
                               LAPISID_STATUS_INVALID_ARGUMENT);
     if (!capability_is_usable(capability))
@@ -387,8 +392,8 @@ lapisid_status lapisid_vmcb_check_launch(
         return launch_refused(group, unknown,
                               LAPISID_STATUS_AUDIT_REQUIRED);
     /* The platform evidence, recomputed from the captures rather than
-     * trusted: the gate's capability, the firmware's LP lists, and the
-     * memory type map. */
+     * trusted: the gate's capability, the firmware's LP lists, the memory
+     * type map and the memory zones. */
     status = lapisid_svm_capability_evaluate(evidence->profile,
         evidence->svm_captures, logical_processor_count, &derived,
         &gate_report);
@@ -410,10 +415,24 @@ lapisid_status lapisid_vmcb_check_launch(
     if (status != LAPISID_STATUS_OK)
         return launch_refused(group, map_report.logical_processor_index,
                               status);
+    status = lapisid_memory_zones_build(capability, evidence->svm_captures,
+        evidence->mtrr_captures, logical_processor_count, &zones,
+        &zones_report);
+    if (status != LAPISID_STATUS_OK)
+        return launch_refused(group, zones_report.logical_processor_index,
+                              status);
     /* The tables the LPs will publish against that map and the PAT they
-     * will hold, then the APIC mode the runtime handles. */
+     * will hold, then against the memory map the bytes they reach, then
+     * the APIC mode the runtime handles. The memory map is the platform's,
+     * not one LP's. */
     status = lapisid_npt_regions_check(capability, &map, host_pat,
                                        space->regions, space->region_count);
+    if (status != LAPISID_STATUS_OK)
+        return launch_refused(group, unknown, status);
+    status = lapisid_npt_sources_check(capability, &zones, &map, ledger,
+        evidence->descriptors, evidence->descriptor_count,
+        evidence->device_cuts, evidence->device_cut_count, space->regions,
+        space->region_count, (lapisid_npt_sources_report *)0);
     if (status != LAPISID_STATUS_OK)
         return launch_refused(group, unknown, status);
     if (map.x2apic_mode != 1u)

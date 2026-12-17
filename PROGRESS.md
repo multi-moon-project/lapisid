@@ -1909,3 +1909,81 @@ Hasil gate di live:
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
 | `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## Langkah 4 (desain B) — pengikatan zona dan pengklasifikasi memory map ke launch (2026-12-17)
+
+Potongan ini menyelesaikan langkah 3 urutan host-side `docs/18` §16.7 sampai ke keputusan launch. `lapisid_vmcb_check_launch` kini membangun zona DRAM/MMIO dari capture dan memeriksa bahwa region space memetakan tepat byte yang diklasifikasikan present oleh memory map UEFI. Tidak ada yang menunggu pemilik. Keputusan desainnya (L1–L5) didelegasikan pemilik dan dicatat dengan alasannya di `docs/18` §20.3. Rincian di `docs/18` §20.
+
+### Pemeriksaan sebelum perubahan
+
+- **Kode yang dibaca:** `vmcb.{h,c}` (kontrak dan isi `lapisid_vmcb_check_launch`), `memory_zones.{h,c}`, `npt_sources.{h,c}`, `npt_regions.h`, `npt_space.h`, serta fixture launch, zona dan memory map di `test_native.c`.
+- **Celah yang ditemukan.** `check_launch` memeriksa tipe memori dan indeks PAT setiap region, tetapi tidak memeriksa byte mana yang dipetakan dan dengan izin apa. Daftar region fixture launch lama sendiri memetakan LEGACY R|X, MMIO R|W termasuk halaman TIS dan sisa rentang interupsi, serta 256 MiB MMIO di atas TOP_MEM2, dan lolos launch, padahal pengklasifikasi §19 menolaknya (`docs/18` §20.1).
+
+### Yang diimplementasikan
+
+- **`src/vmm/svm/vmcb.h`.** Bukti launch (`lapisid_svm_launch_evidence`, kini 72 byte) mendapat memory map (`descriptors`, `descriptor_count`) dan potongan perangkat (`device_cuts`, `device_cut_count`). Kontrak langkah 2, 9 dan 10 serta catatan stack diperbarui.
+- **`src/vmm/svm/vmcb.c`.** Langkah 2 menolak `descriptors` NULL dan `device_cuts` NULL dengan jumlah bukan nol (`INVALID_ARGUMENT`, sebelum grup). Langkah 9 membangun zona sesudah peta MTRR; penolakannya dicatat terhadap LP yang dinamai laporannya. Langkah 10 menjalankan `lapisid_npt_sources_check` sesudah `lapisid_npt_regions_check`; penolakannya dicatat terhadap LP tidak dikenal.
+- **`src/vmm/svm/npt_sources.h`.** Komentar: launch kini memanggil pemeriksaan ini (langkah 9 dan 10).
+- **`src/vmm/svm/npt_regions.h`.** Komentar: range sumber berasal dari pengklasifikasi dan diperiksa launch, bukan pilihan platform layer (review D2).
+- **`tests/unit/test_native.c`.** Fixture launch diturunkan ulang dari fixture memory map §19.8 (17 region, 26 tabel), range B ledger pindah ke deskriptor Reserved fixture, kapasitas array tabel NPT test naik ke 32, dan kasus baru untuk NULL, varian 5–9, bukti memory map, zona dan urutan (`docs/18` §20.4, §20.5).
+- **Dokumen.** `docs/18`: judul, status, §20 baru, serta amandemen R12, §13.6, §15.2, §15.4, §15.5, §16.7, §17 dan §19. `CHECKPOINT.md`: butir selesai dan butir berikutnya.
+
+### Review
+
+Review dijalankan dengan tiga sudut pandang: kode dan kontrak, kecukupan test, dan desain. Setiap sudut pandang memiliki verifikator adversarial. Hasilnya sembilan temuan, semuanya terkonfirmasi, dan tidak ada cacat kode.
+
+- **Test (T1, T2).** Dua celah, keduanya direproduksi lewat mutan yang bertahan pada test lama di Clang dan GCC:
+  - `descriptors` NULL hanya diuji dengan jumlah 24, sehingga penolakan yang hanya berlaku untuk jumlah bukan nol lolos (T1). Kini kasus `descriptors` NULL dengan jumlah 0 ada di kedua loop NULL;
+  - tidak ada test yang memaku bahwa jumlah memory map dan potongan ditolak di langkah 10, bukan di langkah 2 (T2). Kini ketiga jumlah yang salah (tanpa deskriptor, satu deskriptor terlalu banyak, satu potongan terlalu banyak) diuji sesudah penolakan region check dan sesudah penolakan zona.
+- **Kontrak (C2, D1).** `check_launch` belum dapat menolak platform dengan tabel TPM2 (E4) atau IVRS, karena bukti belum membawa tabel ACPI selain prosesor MADT, dan kontraknya tidak menyebutnya. Kini kontrak `vmcb.h` langkah 10 menyatakan bahwa potongan perangkat diterima apa adanya dan bahwa pemanggil wajib menolak platform seperti itu sampai penolakannya ada. Penolakan itu menjadi potongan berikutnya.
+- **Teks.** Angka stack target MSVC di `vmcb.h` (C1); rujukan langkah di `npt_sources.h` (C4); `npt_regions.h` yang masih menyebut range sumber sebagai keputusan platform layer (D2); serta `docs/18` §13.6, §15.4, §15.5 dan §17 yang masih menyatakan keadaan sebelum §20 (C3, D3).
+
+### Bukti
+
+- **Test.** Jumlah `REQUIRE` naik dari 3194 ke 3249. Test Python tetap 188.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_binding.py`, di luar repo, dengan 27 mutan atas baris pengikatan di `vmcb.c`: 22 sebelum review (B01–B22) dan 5 dari review (B23–B27). Alat ini mencatat seluruh rantai `REQUIRE` yang gagal. Prediksi setiap kelompok ditulis sebelum run-nya (`run24-binding-predictions.txt`).
+  - Run 24, 22 mutan pada test sebelum review: verdict Clang 16.0.6 dan GCC 13.2.0 identik, 21 mati (`run24-binding.txt`, `run24-binding-gcc.txt`).
+  - Run 24b, kelima mutan review pada test sebelum review (salinan `oldtests24`, berkas test-nya diperiksa sama dengan versi potongan B): kelimanya bertahan di Clang dan GCC (`run24b-binding-oldtests*.txt`). Jadi kedua celah review nyata.
+  - Run 24b, ke-27 mutan pada test akhir: verdict Clang dan GCC identik, 26 mati oleh `REQUIRE` yang gagal, tanpa timeout atau crash (`run24b-binding.txt`, `run24b-binding-gcc.txt`). Satu-satunya yang bertahan, B21 (status zona dipaksa `AUDIT_REQUIRED`), diprediksi ekuivalen.
+  - Tiga mutan mati di kasus yang lebih awal daripada kasus yang diprediksi: B05, B18 dan, dengan test baru, B17 (`run24-binding-analysis.txt`).
+- **Stack**, -O1 x86-64. Frame `check_launch` 2416 byte (GCC) dan 2376 (Clang, juga target MSVC). Rantai terdalam tetap 5896 byte lewat `lapisid_mtrr_map_build`; lewat `lapisid_npt_sources_check` 3688 (GCC) dan 3400 (Clang). Tidak ada frame yang mencapai 4 KiB, dan gate msvc-target lulus.
+- **Privasi.** Semua nilai di test sintetis. Tidak ada evidence lab yang dibaca untuk potongan ini.
+
+### Risiko dan belum diimplementasikan
+
+- Platform layer yang mengisi bukti belum ada: `GetMemoryMap`, RDMSR TOP_MEM/TOP_MEM2/IORR per LP, dan potongan perangkat dari TPM2, _CRS dan IVRS.
+- Launch belum menolak platform dengan tabel TPM2 (E4) atau IVRS yang mendeskripsikan IOMMU, karena bukti belum membawa tabel ACPI selain prosesor MADT. Sampai penolakan itu ada, pemanggil wajib menolaknya (`vmcb.h` langkah 10). Itu potongan berikutnya. Aturan (g) `docs/18` §16.3 (EXTD = 1 tanpa IVRS) juga belum diterapkan; ia menunggu catatan platform yang mencatat validasi native.
+- HIGH_MMIO, CONFIG dan PORT_ALIAS belum ada. Sampai ketiganya ada, launch menolak deskriptor MMIO di atas TOP_MEM2 di luar lubang HyperTransport, dan LOW_MMIO hanya READ.
+- Test memakai dua LP.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Kedelapan file live lama yang berubah dicadangkan ke `lapisid-work/live_backup_36` beserta SHA-256-nya. Checksum itu diperiksa terhadap cadangan dan terhadap live sebelum penyalinan, dan hasilnya OK untuk 8 file.
+- Kedelapan file potongan ini disalin. `diff -rq` (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |

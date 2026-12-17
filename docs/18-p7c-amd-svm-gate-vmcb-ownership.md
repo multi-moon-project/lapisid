@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), serta pengklasifikasi memory map UEFI
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), serta pengklasifikasi memory map UEFI dan pengikatannya ke launch
 
-Status 2026-12-16, ditambah §9 sampai §19 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §20 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -1165,7 +1165,7 @@ Yang tidak dibuktikan:
 - Muat PAT host yang diberikan ke build region di setiap LP sebelum VMRUN pertama, dengan PA0 = WB (§9.5). PAT itu tidak diubah selama LP mana pun dapat menjalankan guest.
 - Tulisan guest ke MTRR, SYSCFG, TOP_MEM2, IORR dan APIC_BASE tetap di-intercept (lantai §8.4). Perubahan tipe atau halaman APIC setelah build membatalkan peta dan daftar region, sedangkan NPT desain B tidak berubah setelah launch (§9.4 langkah 5). Handler tulisan itu belum ada (§13.7).
 - Jalankan lagi `lapisid_npt_regions_check` tepat sebelum publikasi. Sejak §14, `check_launch` menjalankannya sendiri atas region space dengan PAT host yang diberikan pemanggil, dan sejak §15 dengan peta yang dibangunnya sendiri. Pemanggil tetap wajib memuat PAT yang sama itu di setiap LP.
-- Siapkan stack yang cukup. Di target UEFI (Clang `-O1`, `x86_64-pc-windows-msvc`), frame `lapisid_mtrr_map_build` 2568 byte dan frame `compute_runs` di bawahnya 952 byte, jadi sekitar 3,5 KiB untuk build peta. Frame setiap fungsi build region di bawah 256 byte. Untuk `check_launch`, yang sejak §15 membangun peta di dalam frame-nya sendiri, total yang terukur 5816 byte (§15.5).
+- Siapkan stack yang cukup. Di target UEFI (Clang `-O1`, `x86_64-pc-windows-msvc`), frame `lapisid_mtrr_map_build` 2568 byte dan frame `compute_runs` di bawahnya 952 byte, jadi sekitar 3,5 KiB untuk build peta. Frame setiap fungsi build region di bawah 256 byte. Untuk `check_launch`, yang sejak §15 membangun peta di dalam frame-nya sendiri, total yang terukur 5816 byte (§15.5), dan 5896 byte sejak zona ikut dibangun di sana (§20.5).
 
 ### 13.7 Keputusan pemilik
 
@@ -1302,13 +1302,13 @@ Jadi pemanggil yang memakai capability dari capture lama, atau melewatkan pencoc
 
 ### 15.2 API dan urutan
 
-`lapisid_svm_launch_evidence` (`vmcb.h`) berisi pointer ke profil referensi, capture SVM, capture MTRR, daftar MP services dan struktur prosesor MADT, ditambah jumlah entri kedua daftar firmware. Ukurannya 48 byte tanpa padding; test mengunci ukuran itu. Entri i kedua array capture adalah LP i, yang di-capture di ProcessorNumber i firmware, dan setiap array berisi sejumlah LP grup.
+`lapisid_svm_launch_evidence` (`vmcb.h`) berisi pointer ke profil referensi, capture SVM, capture MTRR, daftar MP services dan struktur prosesor MADT, ditambah jumlah entri kedua daftar firmware. Sejak §20 ia juga membawa memory map UEFI dan potongan perangkat beserta jumlahnya, sehingga ukurannya 72 byte tanpa padding; test mengunci ukuran itu. Entri i kedua array capture adalah LP i, yang di-capture di ProcessorNumber i firmware, dan setiap array berisi sejumlah LP grup.
 
 `check_launch` memakainya dalam tiga langkah baru antara jumlah LP ledger (langkah 6) dan region (kini langkah 10), seperti di §9.4:
 
 - **Langkah 7.** Gate dijalankan ulang atas profil dan capture SVM. Bila gagal, statusnya dikembalikan dan dicatat ke LP yang disebut report gate. Lalu capability hasil gate harus sama dengan capability argumen di setiap field (`AUDIT_REQUIRED`, tanpa LP). Perbandingannya per field, bukan per byte, karena isi padding tidak ditentukan.
 - **Langkah 8.** Capture yang sama dicocokkan dengan kedua daftar firmware (`lapisid_svm_firmware_lp_match`). Status dan LP diambil dari report-nya.
-- **Langkah 9.** Peta MTRR dibangun dari capability, SYSCFG capture SVM yang sama dan capture MTRR (`lapisid_mtrr_map_build`). Status dan LP diambil dari report-nya. Peta inilah yang diperiksa di langkah 10 dan 11.
+- **Langkah 9.** Peta MTRR dibangun dari capability, SYSCFG capture SVM yang sama dan capture MTRR (`lapisid_mtrr_map_build`). Status dan LP diambil dari report-nya. Peta inilah yang diperiksa di langkah 10 dan 11. Sejak §20 langkah ini juga membangun zona DRAM/MMIO dari capture yang sama.
 
 Alasan urutannya:
 
@@ -1346,9 +1346,11 @@ Yang tidak dibuktikan:
 - Capture i diambil di ProcessorNumber i (§10.5), dan setiap array berisi sejumlah LP grup.
 - Daftar MADT berisi setiap struktur tipe 0 dan 9 menurut urutan tabel, seperti hasil `lapisid_madt_parse`.
 - Profil adalah profil v2 terautentikasi yang sama dengan profil gate pertama.
-- Siapkan stack menurut §15.5.
+- Siapkan stack menurut §20.5. Angka §15.5 diukur sebelum §20.
 
 ### 15.5 Stack
+
+Angka di bagian ini diukur sebelum §20. Sejak zona ikut dibangun di frame yang sama, frame `check_launch` 80 byte lebih besar dan rantai terdalamnya 5896 byte; angka terbarunya di §20.5.
 
 Peta MTRR (2080 byte) kini berada di frame `check_launch`. Pengukuran memakai `-O1` x86-64 dan `-fstack-usage`. Untuk GCC, rantai panggilan diambil dari `-fcallgraph-info=su`; untuk Clang, dari instruksi call di assembly. Rekursi `walk_table` dihitung empat level:
 
@@ -1543,7 +1545,7 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
   - **Bentuk range.** Range dibentuk selaras halaman. Potongan dan pemeriksaan cakupan membulatkan alamat MMIO keluar ke 4 KiB.
   - **Prioritas tumpang tindih**, dari yang tertinggi: potongan, CONFIG/PORT_ALIAS, RAM/FIRMWARE_DATA, LEGACY, lalu LOW_MMIO/HIGH_MMIO. Deskriptor bertipe RAM atau NVS di zona MMIO ditolak, tidak diselesaikan.
   - **Keluaran.** Hasilnya entri `lapisid_npt_source_range` yang naik dan disjoint, paling banyak 1024. Entri itu lalu melewati `lapisid_npt_regions_build`, `lapisid_npt_space_required_tables` (paling banyak 65.536), build dan audit.
-  - **Launch.** `check_launch` sudah menjalankan ulang `lapisid_npt_regions_check` dan mewajibkan x2APIC. Pemeriksaan range sumber (`lapisid_npt_sources_check`) ditambahkan pada potongan pengikatan (§19.7). Pencocokan catatan dan pemeriksaan izin CONFIG/PORT_ALIAS ditambahkan kelak.
+  - **Launch.** `check_launch` menjalankan ulang `lapisid_npt_regions_check`, lalu `lapisid_npt_sources_check` atas memory map dan potongan perangkat dari bukti platform (§20), dan mewajibkan x2APIC. Pencocokan catatan dan pemeriksaan izin CONFIG/PORT_ALIAS ditambahkan kelak.
 - **R13 Penolakan.** Statusnya `AUDIT_REQUIRED`, kecuali disebut lain.
   - **Register zona:** MtrrVarDramEn = 0; register zona atau ECAM yang tidak seragam; IORR dengan V = 1; MCFG di luar jendela MmioCfgBaseAddr yang menyala.
   - **Memory map:**
@@ -1836,7 +1838,7 @@ Langkah 1 sampai 3 tidak menunggu pemilik.
 
 1. **Capture register zona.** Tambahkan TOP_MEM dan IORR, lalu periksa MtrrVarDramEn, keseragaman dan IORR V = 0, dan tetapkan batas zona DRAM/MMIO (R2 per LP, R3). C001_0058h menunggu PPR 56214. Selesai host-side di §17.
 2. **Lantai MSRPM untuk baca MTRR** (D3 R5). Selesai di §17.7.
-3. **Pengklasifikasi memory map.** Memory map dipetakan menjadi range sumber untuk RAM, FIRMWARE_DATA, LEGACY dan LOW_MMIO, ditambah potongan yang tidak bergantung pada catatan platform. Penolakan memory map R13 termasuk di sini. Selesai host-side di §19; pengikatannya ke launch di §19.7.
+3. **Pengklasifikasi memory map.** Memory map dipetakan menjadi range sumber untuk RAM, FIRMWARE_DATA, LEGACY dan LOW_MMIO, ditambah potongan yang tidak bergantung pada catatan platform. Penolakan memory map R13 termasuk di sini. Selesai host-side di §19; pengikatannya ke launch di §20.
 4. **Format catatan platform dan pencocokannya.** Data nyatanya butuh tindakan pemilik 2–4, tetapi formatnya dapat diuji dengan data sintetis.
 5. **CONFIG dan PORT_ALIAS**, setelah PPR 56214 diperiksa. §8.8 sudah diputuskan (A, §18), jadi keduanya hanya READ.
 6. **Handler bayangan MTRR (D3).** Butuh EVENTINJ #GP(0) di `check_control` dan jalur fatal runtime.
@@ -1864,7 +1866,7 @@ Langkah 1 sampai 3 tidak menunggu pemilik.
 
 ## 17. Langkah 4 (desain B) — zona DRAM/MMIO dan lantai baca MTRR (`src/vmm/svm/memory_zones.{h,c}`, `src/vmm/svm/permission_maps.h`)
 
-Bagian ini mengerjakan langkah 1 dan 2 dari §16.7. Semuanya host-side. Tidak ada RDMSR atau WRMSR, tidak ada NPT yang dipublikasikan, dan zona belum diikat ke `check_launch`. Pengikatan itu menunggu pengklasifikasi memory map (langkah 3), karena zona sendiri tidak menghasilkan region NPT.
+Bagian ini mengerjakan langkah 1 dan 2 dari §16.7. Semuanya host-side. Tidak ada RDMSR atau WRMSR, dan tidak ada NPT yang dipublikasikan. Zona baru diikat ke `check_launch` di §20, bersama pengklasifikasi memory map (langkah 3), karena zona sendiri tidak menghasilkan region NPT.
 
 ### 17.1 Celah yang ditutup
 
@@ -1944,7 +1946,7 @@ Yang tidak dibuktikan:
 - **Routing fixed range di bawah 1 MiB** (RdMem/WrMem) tidak dimodelkan. R6 memetakan seluruh 1 MiB pertama sebagai satu kelas, apa pun routing-nya.
 - **TOP_MEM 0 diterima.** Seluruh [0, 4 GiB) menjadi MMIO. Pengklasifikasi (langkah 3) wajib menolak deskriptor RAM di zona MMIO (R13).
 - **Cakupan instance MSR.** Belum diketahui apakah TOP_MEM, TOP_MEM2 dan IORR per core atau per thread di Model 21h (§16.8). Capture tetap diambil per LP.
-- **Launch.** Zona belum diperiksa `check_launch`.
+- **Launch.** Pada tahap ini zona belum diperiksa `check_launch`. Sejak §20, `check_launch` membangun zona dari capture (langkah 9) dan memakainya untuk memeriksa region terhadap memory map (langkah 10).
 
 ### 17.9 Kewajiban platform layer dan runtime
 
@@ -1980,7 +1982,7 @@ Yang tidak dibuktikan:
 - **Platform layer belum ada.** Belum ada yang membaca TOP_MEM, TOP_MEM2, IORR dan SYSCFG di setiap LP.
 - **PPR 56214** belum diperiksa: C001_0058h dan cakupan instance MSR.
 - **Test memakai dua LP**, seperti di §13.9.
-- **Zona belum di launch.** Pengikatannya menunggu pengklasifikasi memory map.
+- **Zona di launch** — selesai di §20, bersama pengklasifikasi memory map.
 
 ## 18. Keputusan pemilik 2026-12-17 (E1–E4) dan IOIO_PROT di baseline (`src/vmm/svm/vmcb.{h,c}`)
 
@@ -2131,7 +2133,7 @@ Pemilik menjalankan `python tools/lapisid_lab_reference.py` dari root repo live 
 
 ## 19. Langkah 4 (desain B) — pengklasifikasi memory map UEFI (`src/vmm/svm/npt_sources.{h,c}`)
 
-Status 2026-12-17: **host-side saja.** Bagian ini mengerjakan langkah 3 §16.7. Tidak ada `GetMemoryMap`, pembacaan tabel ACPI, RDMSR atau NPT yang dipublikasikan, dan pengklasifikasi belum diikat ke `check_launch` (§19.7). Keputusan desainnya didelegasikan pemilik (§14.1) dan dicatat dengan analisisnya di §19.3. Tidak ada yang memerlukan tindakan pemilik.
+Status 2026-12-17: **host-side saja.** Bagian ini mengerjakan langkah 3 §16.7. Tidak ada `GetMemoryMap`, pembacaan tabel ACPI, RDMSR atau NPT yang dipublikasikan. Pengikatannya ke `check_launch` ada di §20. Keputusan desainnya didelegasikan pemilik (§14.1) dan dicatat dengan analisisnya di §19.3. Tidak ada yang memerlukan tindakan pemilik.
 
 ### 19.1 Celah yang ditutup
 
@@ -2225,7 +2227,7 @@ Yang tidak dibuktikan:
 - **Reserved milik LapisID dan milik firmware.** Langkah 8 tidak dapat membedakan keduanya. Platform layer hanya menyerahkan range miliknya sendiri.
 - **Pembaca TPM2, _CRS dan IVRS** belum ada, begitu pula penolakan perangkat R13. Sampai handler TPM dan tahap IOMMU ada, launch wajib menolak platform dengan tabel TPM2 (E4) atau dengan IVRS yang mendeskripsikan IOMMU, apa pun potongan yang diberikan.
 - **HIGH_MMIO (R8), CONFIG (R9) dan PORT_ALIAS (R10)** belum dibangun. R9 kelak wajib menolak jendela ECAM yang menyentuh zona DRAM.
-- **Launch.** `check_launch` belum memanggil `lapisid_npt_sources_check` (§19.7).
+- **Launch.** Sejak §20, `check_launch` menjalankan `lapisid_npt_sources_check`. Platform layer yang mengisi buktinya dari firmware belum ada.
 
 ### 19.6 Kewajiban platform layer
 
@@ -2235,11 +2237,9 @@ Yang tidak dibuktikan:
 - Turunkan potongan perangkat dari control area CRB, register CMD/RSP-nya, setiap memori _CRS perangkat TPM, dan setiap basis IVHD dengan ukuran 512 KiB (K1).
 - Tolak TPM2, dan IVRS yang mendeskripsikan IOMMU, sampai handler-nya ada (§16.5, E4).
 
-### 19.7 Rencana pengikatan `check_launch`
+### 19.7 Pengikatan `check_launch`
 
-- `lapisid_svm_launch_evidence` (`vmcb.h`, 48 byte) mendapat pointer dan jumlah deskriptor, serta pointer dan jumlah potongan perangkat.
-- `check_launch` membangun zona dengan `lapisid_memory_zones_build` dari capture gate SVM dan capture MTRR. Setelah langkah 10 (`lapisid_npt_regions_check`), ia menjalankan `lapisid_npt_sources_check` atas `space->regions`.
-- Frame stack yang diukur, GCC 13.2.0 lalu Clang 16.0.6: build 800 dan 792 byte, check 832 dan 776 byte, `check_launch` 2336 dan 2296 byte. Setelah pengikatan, frame dan rantai terdalam diukur ulang terhadap batas 4 KiB per frame (`__chkstk`) di target MSVC.
+Selesai host-side di §20. Bukti launch membawa memory map dan potongan perangkat. `check_launch` membangun zona dari capture, lalu menjalankan `lapisid_npt_sources_check` atas `space->regions` sesudah `lapisid_npt_regions_check`.
 
 ### 19.8 Bukti
 
@@ -2266,3 +2266,74 @@ Yang tidak dibuktikan:
 - **Deskriptor nol halaman.** Linux memangkasnya sebagai FW_BUG dan memakai sisa peta, sedangkan LapisID menolak seluruh peta (`DESCRIPTOR_MALFORMED`). Lebih ketat, tetapi sesuai spesifikasi.
 - **LOW_MMIO hanya READ.** Windows menulis MMIO di bawah 4 GiB, misalnya IOAPIC dan BAR PCI 32-bit. Jadi boot lab pertama membutuhkan R9 dan R10 agar sisa zona dapat R\|W, serta R8 untuk BAR 64-bit.
 - **Test memakai dua LP**, seperti §13.9 dan §17.11.
+
+## 20. Langkah 4 (desain B) — pengikatan zona dan pengklasifikasi memory map ke launch (`src/vmm/svm/vmcb.{h,c}`)
+
+Status 2026-12-17: **host-side saja.** Bagian ini menyelesaikan langkah 3 §16.7 sampai ke launch (§19.7). Tidak ada `GetMemoryMap`, RDMSR atau NPT yang dipublikasikan. Keputusan desainnya didelegasikan pemilik (§14.1) dan dicatat di §20.3. Tidak ada yang memerlukan tindakan pemilik.
+
+### 20.1 Celah yang ditutup
+
+Sebelumnya `check_launch` memeriksa tipe memori dan indeks PAT setiap region (`lapisid_npt_regions_check`), tetapi tidak memeriksa byte mana yang dipetakan region dan dengan izin apa. Fixture launch lama sendiri contohnya. Daftar regionnya, dari fixture MTRR, memetakan LEGACY R|X, MMIO R|W termasuk halaman TIS dan sisa rentang interupsi, serta 256 MiB MMIO di atas TOP_MEM2. Daftar itu lolos launch, padahal pengklasifikasi §19 menolaknya.
+
+Sekarang tabel yang dipublikasikan setiap LP hanya mencapai byte yang diklasifikasikan present:
+
+- langkah 6 (`lapisid_npt_space_check_binding`) mengaudit setiap entri tabel dari `space->regions` dan ledger;
+- langkah 10 (`lapisid_npt_sources_check`) memeriksa bahwa `space->regions` memuat tepat byte yang present menurut memory map, zona, peta MTRR, ledger dan potongan perangkat, dengan izin dan flag audit kelasnya.
+
+### 20.2 Perubahan
+
+- **Bukti** (`lapisid_svm_launch_evidence`, 72 byte tanpa padding) mendapat `descriptors`, `device_cuts`, `descriptor_count` dan `device_cut_count`. Deskriptornya memory map UEFI yang sudah diurutkan, dan potongan perangkatnya range yang diturunkan platform layer (§19.2, §19.6). `device_cuts` boleh NULL hanya bila jumlahnya 0.
+- **Langkah 2.** `descriptors` NULL, atau `device_cuts` NULL dengan jumlah bukan nol, ditolak `INVALID_ARGUMENT` sebelum grup diperiksa.
+- **Langkah 9.** Sesudah peta MTRR, zona DRAM/MMIO dibangun dari capture yang sama (`lapisid_memory_zones_build`). Penolakannya dicatat terhadap LP yang dinamai laporannya.
+- **Langkah 10.** Sesudah `lapisid_npt_regions_check`, `lapisid_npt_sources_check` dijalankan atas `space->regions` dengan zona dan peta itu, ledger, serta memory map dan potongan perangkat dari bukti. Penolakannya dicatat terhadap `LAPISID_LP_INDEX_UNKNOWN`.
+- Nomor langkah tidak berubah, karena §16.3 merujuk "langkah 11" (x2APIC).
+
+### 20.3 Keputusan delegasi (L1–L5)
+
+| ID | Keputusan | Alasan |
+|---|---|---|
+| L1 | Zona dibangun di `check_launch` dari capture, bukan diterima sebagai hasil | Sama seperti capability dan peta MTRR (§15): bukti dihitung ulang, bukan dipercaya. Biayanya 40 byte frame untuk zona dan laporannya |
+| L2 | Urutan: peta MTRR, zona, `regions_check`, `sources_check`, x2APIC, lalu VMCB per LP | Peta lebih dulu, agar penolakan capture yang sudah diuji tetap berasal dari pemeriksaan yang sama. Zona sebelum region karena penolakannya per LP. `regions_check` sebelum `sources_check` mengikuti §19.7, dan keduanya hanya membaca region. x2APIC (`UNSUPPORTED`, penolakan konfigurasi) tetap sesudah pemeriksaan integritas, agar bukti yang rusak tidak tertutup penolakan konfigurasi |
+| L3 | Penolakan `sources_check` dicatat terhadap LP tidak dikenal | Memory map dan potongan perangkat diambil sekali untuk platform, bukan per LP |
+| L4 | `descriptors` NULL, dan `device_cuts` NULL dengan jumlah bukan nol, ditolak di langkah 2 | Sama seperti array bukti lain, argumen yang rusak ditolak sebelum grup dibaca. `device_cuts` NULL dengan jumlah 0 sah, sesuai kontrak `npt_sources.h` |
+| L5 | Laporan `sources_check` tidak diteruskan | Catatan kegagalan grup hanya memuat LP dan status. Alasan dan indeksnya dapat diperoleh dengan menjalankan ulang pemeriksaan yang deterministik itu atas bukti yang sama |
+
+### 20.4 Fixture test launch
+
+- Space launch kini diturunkan dari fixture memory map §19.8 (24 deskriptor) lewat `lapisid_npt_sources_build`, lalu `lapisid_npt_regions_build` dengan PAT launch. Hasilnya 17 region, sama dengan region yang diharapkan test §19, dan 26 tabel menurut `lapisid_npt_space_required_tables`.
+- Zona yang dibangun dari capture launch sama dengan zona fixture memory map: TOP_MEM D0000000h dan TOP_MEM2 17 GiB.
+- Range B ledger pindah dari 64 GiB ke 8 GiB, ke deskriptor Reserved fixture, karena range ledger di luar zona DRAM ditolak (K8). Ledger dan pool mendapat 28 halaman tabel. Dua sisanya untuk varian yang memetakan lebih banyak.
+- Kapasitas array tabel NPT test naik dari 24 ke 32 (`NPT_TEST_POOL_CAPACITY`). Test NPT lain tetap memakai 24 tabel.
+- Varian 1–4, yang ditolak `regions_check`, dipetakan ulang ke daftar baru. Varian 5–8 lolos `regions_check` tetapi ditolak `sources_check`: RAM tanpa izin eksekusi, firmware data di bawah TOP_MEM dihilangkan, halaman TIS dipetakan, dan 256 MiB MMIO dari TOP_MEM2 dipetakan. Varian 9 mengklasifikasikan memory map dengan halaman I/O APIC sebagai potongan perangkat.
+
+### 20.5 Bukti
+
+- **Test.** `REQUIRE` naik dari 3194 ke 3249. Yang diuji:
+  - positif: launch dengan memory map fixture; dengan `device_cuts` NULL dan jumlah 0; space varian 9 dengan potongan I/O APIC di bukti; dan jalur SME (lebar efektif 43);
+  - NULL: `descriptors` (juga dengan jumlah 0), dan `device_cuts` dengan jumlah 1, untuk grup VMX (sebelum grup) dan grup SVM;
+  - region: varian 5–8, dengan alasan `REGIONS_MISMATCH` dan indeksnya dipaku lewat pemanggilan langsung; space varian 9 tanpa potongan di bukti, dan space fixture dengan potongan di bukti;
+  - bukti memory map: sembilan perubahan, dari deskriptor yang dijadikan UnusableMemory sampai 17 potongan, masing-masing dengan alasan dan indeks klasifikasinya;
+  - zona: empat penolakan per LP (TOP_MEM tidak seragam, IORR valid, TOP_MEM di atas 4 GiB, MtrrVarDramEn mati) dan dua zona yang diterima tetapi tidak cocok dengan memory map (TOP_MEM E0000000h dan FF000000h);
+  - urutan: tujuh pasangan, yaitu peta sebelum zona, daftar firmware sebelum zona, zona sebelum PAT dan sebelum memory map, PAT sebelum memory map, serta memory map sebelum x2APIC dan sebelum VMCB. Ditambah jumlah yang ditolak pemeriksaan memory map (tanpa deskriptor, satu deskriptor terlalu banyak, satu potongan terlalu banyak), masing-masing sesudah penolakan region check dan sesudah penolakan zona, sehingga jumlah itu terbukti tidak ditolak di langkah 2.
+- **Stack**, -O1 x86-64:
+  - frame `check_launch` 2416 byte (GCC 13.2) dan 2376 (Clang 16, juga target MSVC), naik 80 byte;
+  - rantai terdalam tetap lewat `lapisid_mtrr_map_build`, 5896 byte;
+  - lewat `lapisid_npt_sources_check` 3688 (GCC), 3400 (Clang) dan 3416 (MSVC); lewat `lapisid_memory_zones_build` 2552 dan 2512;
+  - tidak ada frame yang mencapai 4 KiB. Alatnya `lapisid-work/round17/stack/measure.sh`.
+- **Review.** Tiga sudut pandang (kode dan kontrak, kecukupan test, desain), masing-masing dengan verifikator adversarial. Hasilnya sembilan temuan, semuanya terkonfirmasi, tanpa cacat kode:
+  - dua celah test, keduanya direproduksi lewat mutan yang bertahan pada test lama. `descriptors` NULL hanya diuji dengan jumlah 24 (T1), dan tidak ada test yang memaku bahwa jumlah memory map dan potongan ditolak di langkah 10, bukan di langkah 2 (T2). Keduanya ditutup dengan test di atas;
+  - `check_launch` belum dapat menolak platform dengan tabel TPM2 (E4) atau IVRS, dan kontraknya tidak menyebutnya (C2, D1). Kini kontrak `vmcb.h` langkah 10 menyatakannya, dan penolakannya menjadi potongan berikutnya (§20.6);
+  - teks: angka stack target MSVC (C1), rujukan langkah di `npt_sources.h` (C4), `npt_regions.h` yang masih menyebut range sumber sebagai keputusan platform layer (D2), serta §13.6, §15.4, §15.5 dan §17 yang masih menyatakan keadaan sebelum §20 (C3, D3).
+- **Uji mutasi** (`lapisid-work/round17/mutation/run24-binding-*` dan `run24b-binding-*`). Ada 27 mutan pada baris pengikatan di `vmcb.c`: 22 sebelum review dan 5 dari review. Prediksi setiap kelompok ditulis sebelum run-nya.
+  - Hasil Clang 16 dan GCC 13 sama: 26 mati oleh `REQUIRE` yang gagal, tanpa timeout atau crash.
+  - Satu bertahan, yaitu B21 (status zona dipaksa `AUDIT_REQUIRED`). Mutan ini sudah diprediksi ekuivalen, karena pada langkah 9 `lapisid_memory_zones_build` hanya bisa mengembalikan `OK` atau `AUDIT_REQUIRED`.
+  - Kelima mutan review (B23–B27) bertahan pada test sebelum review di kedua compiler, dan mati pada test baru. Jadi kedua celah T1 dan T2 nyata dan sudah ditutup.
+  - Dua mutan mati di kasus yang lebih awal daripada kasus yang diprediksi: B05 di kasus `device_cuts` NULL dengan jumlah 0, dan B18 di kasus xAPIC. Dengan test baru, B17 mati di pasangan jumlah varian 1, lebih awal daripada di loop urutan.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 20.6 Yang belum
+
+- **Platform layer** yang mengisi bukti dari firmware: `GetMemoryMap`, RDMSR TOP_MEM/TOP_MEM2/IORR per LP, serta potongan perangkat dari TPM2, _CRS dan IVRS.
+- **Penolakan TPM2 dan IVRS.** Launch belum menolak platform dengan tabel TPM2 (E4) atau IVRS yang mendeskripsikan IOMMU (§19.5), karena bukti belum membawa tabel ACPI selain prosesor MADT. Sampai penolakan itu ada, pemanggil wajib menolak platform seperti itu sebelum melepas LP mana pun (`vmcb.h` langkah 10). Penolakannya potongan berikutnya.
+- **HIGH_MMIO, CONFIG dan PORT_ALIAS** (§19.5). Sampai ketiganya ada, launch menolak deskriptor MMIO di atas TOP_MEM2 di luar lubang HyperTransport, dan LOW_MMIO hanya READ.
+- **Test memakai dua LP**, seperti §19.9.

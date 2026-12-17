@@ -6626,9 +6626,11 @@ static const lapisid_npt_region npt_region_list[NPT_TEST_REGIONS] = {
     {UINT64_C(0xffffffe00000), UINT64_C(0x00200000), 3, 0, 0, {0, 0, 0, 0, 0}}
 };
 
-static lapisid_translation_table npt_tables[NPT_TEST_TABLES];
-static lapisid_translation_table npt_tables_before[NPT_TEST_TABLES];
-static lapisid_table_location npt_pool[NPT_TEST_TABLES];
+/* Room for the launch test's pool (LAUNCH_TEST_POOL), the largest. */
+#define NPT_TEST_POOL_CAPACITY 32u
+static lapisid_translation_table npt_tables[NPT_TEST_POOL_CAPACITY];
+static lapisid_translation_table npt_tables_before[NPT_TEST_POOL_CAPACITY];
+static lapisid_table_location npt_pool[NPT_TEST_POOL_CAPACITY];
 static lapisid_npt_region npt_regions[LAPISID_NPT_MAX_REGIONS + 1u];
 static lapisid_page_record npt_records[NPT_TEST_RECORDS];
 static lapisid_page_record npt_other_records[NPT_TEST_RECORDS];
@@ -6691,7 +6693,7 @@ static lapisid_status npt_ledger_setup(lapisid_page_ledger *ledger,
 static void npt_pool_setup(void)
 {
     uint32_t i;
-    for (i = 0; i < NPT_TEST_TABLES; ++i) {
+    for (i = 0; i < NPT_TEST_POOL_CAPACITY; ++i) {
         npt_pool[i].table = &npt_tables[i];
         npt_pool[i].physical_address = NPT_TEST_POOL_PA + UINT64_C(0x1000) * i;
     }
@@ -8722,15 +8724,22 @@ static lapisid_lp_state launch_many_states[LAPISID_LP_MAX_COUNT + 1u];
 static lapisid_page_record launch_records_before[NPT_TEST_RECORDS];
 static unsigned char launch_ledger_before[sizeof(lapisid_page_ledger)];
 static uint8_t launch_policy = 0x5a;
-/* The launch fixture's host PAT (docs/18 section 13) and its region count,
- * MTRR_TEST_REGIONS of the MTRR fixture further below. */
-#define MTRR_LAUNCH_REGIONS 11u
+/* The launch fixture's host PAT (docs/18 section 13); the region count and
+ * the descriptor count of the memory map fixture further below
+ * (SOURCES_TEST_REGIONS, SOURCES_TEST_DESCRIPTORS); the tables its space
+ * takes; and the table pages of the launch ledger and pool, two more than
+ * that for the variants that map more. */
 static const uint64_t launch_pat = LAPISID_NPT_HOST_PAT_EXAMPLE;
-/* The launch evidence (vmcb.h), kept apart from the gate, MTRR and
- * firmware fixtures' globals, which later cases change: the profile, the
- * SVM captures of the capability and of the legacy capability (FlushByAsid
- * clear), the MTRR captures, and both firmware lists with room for one
- * entry more. */
+#define LAUNCH_TEST_REGIONS 17u
+#define LAUNCH_TEST_DESCRIPTORS 24u
+#define LAUNCH_TEST_TABLES 26u
+#define LAUNCH_TEST_POOL 28u
+/* The launch evidence (vmcb.h), kept apart from the gate, MTRR, firmware
+ * and memory map fixtures' globals, which later cases change: the
+ * profile, the SVM captures of the capability and of the legacy capability
+ * (FlushByAsid clear), the MTRR captures, both firmware lists with room for
+ * one entry more, the memory map with room to spare, and room for one
+ * device cut more than npt_sources.h takes. */
 typedef struct {
     lapisid_cpuid_reference_profile profile;
     lapisid_svm_lp_capture svm[2];
@@ -8738,6 +8747,8 @@ typedef struct {
     lapisid_mtrr_lp_capture mtrr[2];
     lapisid_firmware_processor mp[3];
     lapisid_madt_processor madt[3];
+    lapisid_memory_descriptor map[LAUNCH_TEST_DESCRIPTORS + 8u];
+    lapisid_npt_device_cut cuts[LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS + 1u];
 } launch_platform;
 static launch_platform launch_data;
 static launch_platform launch_data_good;
@@ -8745,11 +8756,12 @@ static launch_platform launch_data_before;
 static lapisid_svm_launch_evidence launch_evidence;
 static lapisid_svm_launch_evidence launch_legacy_evidence;
 static lapisid_svm_launch_evidence launch_evidences_before[2];
-/* The map the launch check builds from that evidence, as the fixture
- * expects it. */
+/* The map and the zones the launch check builds from that evidence, as
+ * the fixture expects them. */
 static lapisid_mtrr_map launch_map;
+static lapisid_memory_zones launch_zones;
 
-/* Back to the evidence as the fixture made it. */
+/* Back to the evidence as the fixture made it: no device cut. */
 static void launch_evidence_reset(void)
 {
     memcpy(&launch_data, &launch_data_good, sizeof(launch_data));
@@ -8758,15 +8770,19 @@ static void launch_evidence_reset(void)
     launch_evidence.mtrr_captures = launch_data.mtrr;
     launch_evidence.processors = launch_data.mp;
     launch_evidence.madt_processors = launch_data.madt;
+    launch_evidence.descriptors = launch_data.map;
+    launch_evidence.device_cuts = launch_data.cuts;
     launch_evidence.processor_count = 2;
     launch_evidence.madt_processor_count = 2;
+    launch_evidence.descriptor_count = LAUNCH_TEST_DESCRIPTORS;
+    launch_evidence.device_cut_count = 0;
     launch_legacy_evidence = launch_evidence;
     launch_legacy_evidence.svm_captures = launch_data.svm_legacy;
 }
 
-/* Defined after the MTRR fixtures, which they use: the launch test's
- * evidence, its space, built from the MTRR fixture's region list, and
- * both. */
+/* Defined after the MTRR and memory map fixtures, which they use: the
+ * launch test's evidence, its space, built from the region list the memory
+ * map fixture gives, and both. */
 static int launch_evidence_fixture(uint32_t encryption, uint32_t x2apic,
                                    lapisid_svm_capability *capability,
                                    lapisid_svm_capability *legacy);
@@ -8931,6 +8947,47 @@ static int launch_rolls_back(lapisid_lp_group *group, uint32_t reported_mask)
     return 0;
 }
 
+/* lapisid_npt_sources_check on the inputs the launch check gives it: the
+ * zones built from the evidence's captures, the fixture's map, the ledger,
+ * the evidence's memory map and device cuts and the space's regions. It
+ * returns status with reason and index. */
+static int launch_sources_are(const lapisid_svm_capability *capability,
+                              lapisid_status status,
+                              lapisid_npt_sources_reason reason,
+                              uint32_t index)
+{
+    lapisid_memory_zones zones;
+    lapisid_memory_zones_report zones_report;
+    lapisid_npt_sources_report report;
+    REQUIRE(lapisid_memory_zones_build(capability,
+            launch_evidence.svm_captures, launch_evidence.mtrr_captures, 2,
+            &zones, &zones_report) == LAPISID_STATUS_OK);
+    report.reason = (lapisid_npt_sources_reason)99;
+    report.index = UINT32_C(0x1234);
+    REQUIRE(lapisid_npt_sources_check(capability, &zones, &launch_map,
+            &npt_ledger, launch_evidence.descriptors,
+            launch_evidence.descriptor_count, launch_evidence.device_cuts,
+            launch_evidence.device_cut_count, npt_test_space.regions,
+            npt_test_space.region_count, &report) == status);
+    REQUIRE(report.reason == reason && report.index == index);
+    return 0;
+}
+
+/* lapisid_memory_zones_build on the evidence's captures refuses them with
+ * reason against lp. */
+static int launch_zones_refuse(const lapisid_svm_capability *capability,
+                               lapisid_memory_zones_reason reason,
+                               uint32_t lp)
+{
+    lapisid_memory_zones zones;
+    lapisid_memory_zones_report report;
+    REQUIRE(lapisid_memory_zones_build(capability,
+            launch_evidence.svm_captures, launch_evidence.mtrr_captures, 2,
+            &zones, &report) == LAPISID_STATUS_AUDIT_REQUIRED);
+    REQUIRE(report.reason == reason && report.logical_processor_index == lp);
+    return 0;
+}
+
 static int test_vmcb_check_launch(void)
 {
     static const uint8_t wrong_flush[3] = {0x00, 0x01, 0x07};
@@ -8957,17 +9014,20 @@ static int test_vmcb_check_launch(void)
     uint64_t saved;
     uint32_t lp;
     uint32_t i;
-    /* The evidence record as vmcb.h states it: five pointers and two
+    /* The evidence record as vmcb.h states it: seven pointers and four
      * counts, no padding. */
     REQUIRE(sizeof(lapisid_svm_launch_evidence) ==
-            5u * sizeof(void *) + 2u * sizeof(uint32_t) &&
-            sizeof(lapisid_svm_launch_evidence) == 48);
-    /* The evidence of two LPs, both in x2APIC mode, the space of the MTRR
-     * fixture's regions and the example host PAT (PA0 WB, PA1 WC). */
+            7u * sizeof(void *) + 4u * sizeof(uint32_t) &&
+            sizeof(lapisid_svm_launch_evidence) == 72);
+    /* The evidence of two LPs, both in x2APIC mode, with the memory map
+     * fixture and no device cut; the space of the regions that map gives;
+     * the example host PAT (PA0 WB, PA1 WC). */
     REQUIRE(launch_space_fixture(0, 1, &capability, &legacy) == 0);
     REQUIRE(npt_test_space.root_pa == NPT_TEST_POOL_PA &&
-            npt_test_space.region_count == MTRR_LAUNCH_REGIONS &&
+            npt_test_space.region_count == LAUNCH_TEST_REGIONS &&
             launch_map.x2apic_mode == 1);
+    REQUIRE(launch_sources_are(&capability, ok, LAPISID_NPT_SOURCES_OK,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
     memcpy(&start_map, &launch_map, sizeof(start_map));
 
     /* Both LPs prepared from one space with the lab capability: OK without
@@ -9044,11 +9104,13 @@ static int test_vmcb_check_launch(void)
                 invalid, unknown) == 0);
         REQUIRE(launch_rolls_back(&group, 3u) == 0);
     }
-    /* NULL evidence, and each NULL array in it, is refused with the other
-     * arguments, before the group: here a VMX group, which step 4 would
-     * refuse with AUDIT_REQUIRED. With an SVM group the gate, the firmware
-     * match or the map build would refuse the array with the same status. */
-    for (i = 0; i < 6u; ++i) {
+    /* NULL evidence, and each NULL array in it, the memory map with a
+     * count of 0 and device cuts with a count of 1 included, is refused
+     * with the other arguments, before the group: here a VMX group, which
+     * step 4 would refuse with AUDIT_REQUIRED. With an SVM group the gate,
+     * the firmware match, the map build or the memory map check would
+     * refuse the array with the same status. */
+    for (i = 0; i < 9u; ++i) {
         memcpy(&holes, &launch_evidence, sizeof(holes));
         switch (i) {
         case 0: break;
@@ -9056,8 +9118,17 @@ static int test_vmcb_check_launch(void)
         case 2: holes.svm_captures = (const lapisid_svm_lp_capture *)0; break;
         case 3: holes.mtrr_captures = (const lapisid_mtrr_lp_capture *)0; break;
         case 4: holes.processors = (const lapisid_firmware_processor *)0; break;
-        default:
+        case 5:
             holes.madt_processors = (const lapisid_madt_processor *)0;
+            break;
+        case 6: holes.descriptors = (const lapisid_memory_descriptor *)0; break;
+        case 7:
+            holes.descriptors = (const lapisid_memory_descriptor *)0;
+            holes.descriptor_count = 0;
+            break;
+        default:
+            holes.device_cuts = (const lapisid_npt_device_cut *)0;
+            holes.device_cut_count = 1;
             break;
         }
         REQUIRE(launch_group(&group, LAPISID_BACKEND_VMX,
@@ -9068,16 +9139,26 @@ static int test_vmcb_check_launch(void)
                 unknown) == 0);
         REQUIRE(launch_rolls_back(&group, 3u) == 0);
     }
-    /* Each array NULL with an SVM group: the same refusal. */
-    for (i = 1; i < 6u; ++i) {
+    /* Each array NULL with an SVM group: the same refusal. NULL device
+     * cuts with a count of 0 are no array, and launch. */
+    for (i = 1; i < 9u; ++i) {
         memcpy(&holes, &launch_evidence, sizeof(holes));
         switch (i) {
         case 1: holes.profile = (const lapisid_cpuid_reference_profile *)0; break;
         case 2: holes.svm_captures = (const lapisid_svm_lp_capture *)0; break;
         case 3: holes.mtrr_captures = (const lapisid_mtrr_lp_capture *)0; break;
         case 4: holes.processors = (const lapisid_firmware_processor *)0; break;
-        default:
+        case 5:
             holes.madt_processors = (const lapisid_madt_processor *)0;
+            break;
+        case 6: holes.descriptors = (const lapisid_memory_descriptor *)0; break;
+        case 7:
+            holes.descriptors = (const lapisid_memory_descriptor *)0;
+            holes.descriptor_count = 0;
+            break;
+        default:
+            holes.device_cuts = (const lapisid_npt_device_cut *)0;
+            holes.device_cut_count = 1;
             break;
         }
         REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
@@ -9086,6 +9167,11 @@ static int test_vmcb_check_launch(void)
                 unknown) == 0);
         REQUIRE(launch_rolls_back(&group, 3u) == 0);
     }
+    memcpy(&holes, &launch_evidence, sizeof(holes));
+    holes.device_cuts = (const lapisid_npt_device_cut *)0;
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect_with(&capability, &npt_ledger, &npt_test_space,
+            &holes, launch_pat, layouts, vmcbs, 2, &group, ok, 0) == 0);
     /* The LP count limit: at LAPISID_LP_MAX_COUNT the check goes on and
      * finds LP 2 missing; one more is refused before any LP record. */
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
@@ -9455,20 +9541,221 @@ static int test_vmcb_check_launch(void)
         }
     }
     /* Region lists that lapisid_npt_space_build accepts and the region
-     * check refuses: the frame buffer's WC and UC pieces as one region,
-     * the local APIC page mapped, the WC piece at PAT index 0 (host WB),
-     * and the last region, UC memory, at PAT index 1 (host WC). */
+     * check refuses: the low MMIO's WC and UC pieces as one region, the
+     * local APIC page mapped, the WC piece at PAT index 0 (host WB), and
+     * the UC piece at PAT index 1 (host WC). The first three are refused
+     * the same with a count the memory map check refuses (no descriptor,
+     * one descriptor too many, one device cut too many): the region check
+     * comes first, and nothing reads the arrays at those counts. */
     for (i = 1; i < 5u; ++i) {
         REQUIRE(launch_space_fixture(i, 1, &capability, &legacy) == 0);
         REQUIRE(lapisid_npt_space_check_binding(&npt_test_space, &capability,
                 &npt_ledger) == ok);
+        REQUIRE(lapisid_npt_regions_check(&capability, &launch_map,
+                launch_pat, npt_test_space.regions,
+                npt_test_space.region_count) == audit);
         REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
         REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
                 layouts, vmcbs, 2, &group, audit, unknown) == 0);
         REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        if (i == 4u)
+            continue;
+        if (i == 1u)
+            launch_evidence.descriptor_count = 0;
+        else if (i == 2u)
+            launch_evidence.descriptor_count =
+                LAPISID_NPT_SOURCES_MAX_DESCRIPTORS + 1u;
+        else
+            launch_evidence.device_cut_count =
+                LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS + 1u;
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, audit, unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
+    /* Region lists that pass the region check and that the memory map does
+     * not give (docs/18 section 19), each refused for no LP: a RAM region
+     * without execute (region 7), the firmware data below TOP_MEM left out
+     * (none holds its first byte, 10 regions below it), the TIS pages
+     * mapped (region 12) and the MMIO zone above TOP_MEM2 mapped (region
+     * 17). */
+    {
+        static const uint32_t mismatch[4] = {7, 10, 12, 17};
+        for (i = 5; i < 9u; ++i) {
+            REQUIRE(launch_space_fixture(i, 1, &capability, &legacy) == 0);
+            REQUIRE(lapisid_npt_space_check_binding(&npt_test_space,
+                    &capability, &npt_ledger) == ok);
+            REQUIRE(lapisid_npt_regions_check(&capability, &launch_map,
+                    launch_pat, npt_test_space.regions,
+                    npt_test_space.region_count) == ok);
+            REQUIRE(launch_sources_are(&capability, audit,
+                    LAPISID_NPT_SOURCES_REGIONS_MISMATCH,
+                    mismatch[i - 5u]) == 0);
+            REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+            REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                    layouts, vmcbs, 2, &group, audit, unknown) == 0);
+            REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        }
+    }
+    /* The device cuts reach the check: the space built with the I/O APIC
+     * page cut out launches with that cut in the evidence and is refused
+     * without it (region 13 holds the page's successor, 12 below it), and
+     * the fixture's space is refused with it (region 12 holds the page). */
+    REQUIRE(launch_space_fixture(9, 1, &capability, &legacy) == 0);
+    launch_data.cuts[0].base = UINT64_C(0xfec00000);
+    launch_data.cuts[0].size = UINT64_C(0x1000);
+    launch_evidence.device_cut_count = 1;
+    REQUIRE(launch_sources_are(&capability, ok, LAPISID_NPT_SOURCES_OK,
+            LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, ok, 0) == 0);
+    launch_evidence.device_cut_count = 0;
+    REQUIRE(launch_sources_are(&capability, audit,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 13) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    REQUIRE(launch_space_fixture(0, 1, &capability, &legacy) == 0);
+    launch_data.cuts[0].base = UINT64_C(0xfec00000);
+    launch_data.cuts[0].size = UINT64_C(0x1000);
+    launch_evidence.device_cut_count = 1;
+    REQUIRE(launch_sources_are(&capability, audit,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH, 12) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_evidence_reset();
+    /* The memory map and the device cuts in the evidence, against the
+     * fixture's space, each refused for no LP with the classifier's status:
+     * a ConventionalMemory descriptor made UnusableMemory (its bytes cut
+     * out, region 7), the first two descriptors swapped (descriptor 1
+     * overlaps), no descriptor, the last descriptor left out (its bytes
+     * undescribed, region 16), ledger range B's descriptor made
+     * ConventionalMemory (descriptor 22), a device cut in ledger range A,
+     * one over conventional memory (descriptor 3), one of size 0, and one
+     * device cut more than the classifier takes. */
+    {
+        static const lapisid_status map_status[9] = {
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_STATUS_INVALID_ARGUMENT, LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_STATUS_AUDIT_REQUIRED,
+            LAPISID_STATUS_AUDIT_REQUIRED, LAPISID_STATUS_INVALID_ARGUMENT,
+            LAPISID_STATUS_INVALID_ARGUMENT
+        };
+        static const lapisid_npt_sources_reason map_reason[9] = {
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH,
+            LAPISID_NPT_SOURCES_DESCRIPTOR_OVERLAP,
+            LAPISID_NPT_SOURCES_INVALID_ARGUMENT,
+            LAPISID_NPT_SOURCES_REGIONS_MISMATCH,
+            LAPISID_NPT_SOURCES_RAM_CUT,
+            LAPISID_NPT_SOURCES_DEVICE_IN_LEDGER,
+            LAPISID_NPT_SOURCES_RAM_CUT,
+            LAPISID_NPT_SOURCES_DEVICE_CUT_MALFORMED,
+            LAPISID_NPT_SOURCES_INVALID_ARGUMENT
+        };
+        static const uint32_t map_index[9] = {
+            7, 1, LAPISID_NPT_SOURCES_INDEX_NONE, 16, 22, 0, 3, 0,
+            LAPISID_NPT_SOURCES_INDEX_NONE
+        };
+        lapisid_memory_descriptor first;
+        for (i = 0; i < 9u; ++i) {
+            switch (i) {
+            case 0: launch_data.map[7].type = LAPISID_EFI_UNUSABLE_MEMORY; break;
+            case 1:
+                first = launch_data.map[0];
+                launch_data.map[0] = launch_data.map[1];
+                launch_data.map[1] = first;
+                break;
+            case 2: launch_evidence.descriptor_count = 0; break;
+            case 3:
+                launch_evidence.descriptor_count = LAUNCH_TEST_DESCRIPTORS - 1u;
+                break;
+            case 4:
+                launch_data.map[22].type = LAPISID_EFI_CONVENTIONAL_MEMORY;
+                break;
+            case 5:
+            case 6:
+            case 7:
+                launch_data.cuts[0].base = i == 5u ? UINT64_C(0x08000000) :
+                    i == 6u ? UINT64_C(0x00100000) : UINT64_C(0xfec00000);
+                launch_data.cuts[0].size = i == 7u ? 0 : UINT64_C(0x1000);
+                launch_evidence.device_cut_count = 1;
+                break;
+            default:
+                for (lp = 0; lp <= LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS; ++lp) {
+                    launch_data.cuts[lp].base = UINT64_C(0xfec00000);
+                    launch_data.cuts[lp].size = UINT64_C(0x1000);
+                }
+                launch_evidence.device_cut_count =
+                    LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS + 1u;
+                break;
+            }
+            REQUIRE(launch_sources_are(&capability, map_status[i],
+                    map_reason[i], map_index[i]) == 0);
+            REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+            REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                    layouts, vmcbs, 2, &group, map_status[i], unknown) == 0);
+            REQUIRE(launch_rolls_back(&group, 3u) == 0);
+            launch_evidence_reset();
+        }
+    }
+    /* The zones, built from the same captures as the map, after it: LP 1's
+     * TOP_MEM not LP 0's and LP 0's IORR pair 0 valid (each that LP's
+     * fault), TOP_MEM above 4 GBytes on both LPs and SYSCFG without
+     * MtrrVarDramEn on both LPs (LP 0, the first to fail). Then zones the
+     * build accepts and the memory map does not fit, for no LP: TOP_MEM
+     * E0000000h on both LPs leaves the low MMIO's first 256 MBytes
+     * undescribed DRAM (region 11), and FF000000h puts the platform MMIO
+     * block in the DRAM zone. */
+    {
+        static const lapisid_memory_zones_reason zones_reason[4] = {
+            LAPISID_MEMORY_ZONES_NOT_UNIFORM,
+            LAPISID_MEMORY_ZONES_IORR_ENABLED,
+            LAPISID_MEMORY_ZONES_TOP_MEM_INVALID,
+            LAPISID_MEMORY_ZONES_TOP_MEM_DISABLED
+        };
+        for (i = 0; i < 6u; ++i) {
+            switch (i) {
+            case 0: launch_data.mtrr[1].top_mem = UINT64_C(0xc0000000); break;
+            case 1:
+                launch_data.mtrr[0].iorr_mask[0] |= LAPISID_IORR_MASK_VALID;
+                break;
+            case 3:
+                for (lp = 0; lp < 2u; ++lp)
+                    launch_data.svm[lp].syscfg &=
+                        ~LAPISID_SYSCFG_MTRR_VAR_DRAM_EN;
+                break;
+            default:
+                for (lp = 0; lp < 2u; ++lp)
+                    launch_data.mtrr[lp].top_mem = i == 2u ?
+                        UINT64_C(0x100800000) : i == 4u ?
+                        UINT64_C(0xe0000000) : UINT64_C(0xff000000);
+                break;
+            }
+            if (i < 4u)
+                REQUIRE(launch_zones_refuse(&capability, zones_reason[i],
+                        i == 0 ? 1u : 0u) == 0);
+            else
+                REQUIRE(launch_sources_are(&capability, audit, i == 4u ?
+                        LAPISID_NPT_SOURCES_REGIONS_MISMATCH :
+                        LAPISID_NPT_SOURCES_PLATFORM_MMIO_IN_DRAM, i == 4u ?
+                        11u : LAPISID_NPT_SOURCES_INDEX_NONE) == 0);
+            REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+            REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                    layouts, vmcbs, 2, &group, audit,
+                    i == 0 ? 1u : i < 4u ? 0u : unknown) == 0);
+            REQUIRE(launch_rolls_back(&group, 3u) == 0);
+            launch_evidence_reset();
+        }
     }
     /* Both LPs in xAPIC mode: UNSUPPORTED, after the region check (a bad
-     * host PAT is still INVALID_ARGUMENT) and before any LP's VMCB. */
+     * host PAT is still INVALID_ARGUMENT) and the memory map check (a
+     * descriptor made UnusableMemory is still AUDIT_REQUIRED), and before
+     * any LP's VMCB. */
     REQUIRE(launch_space_fixture(0, 0, &capability, &legacy) == 0);
     REQUIRE(launch_map.x2apic_mode == 0);
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
@@ -9480,6 +9767,12 @@ static int test_vmcb_check_launch(void)
             &launch_evidence, UINT64_C(0x0007040600070100), layouts, vmcbs, 2,
             &group, invalid, unknown) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_data.map[7].type = LAPISID_EFI_UNUSABLE_MEMORY;
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_evidence_reset();
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
     launch_vmcbs[0].bytes[0x00e] ^= 0x04;
     REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
@@ -9564,6 +9857,81 @@ static int test_vmcb_check_launch(void)
             vmcbs, 2, &group, audit, 1) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
     launch_evidence_reset();
+    /* The order of the zones and the memory map, each pair judged as its
+     * earlier check: the MTRR captures before the zones (LP 1's MTRRdefType
+     * with an MBZ bit and LP 0's IORR pair 0 valid: LP 1), the firmware
+     * lists before the zones (MP entry 1 disabled: UNSUPPORTED), the zones
+     * before the host PAT (LP 0's valid IORR pair and PA0 UC: LP 0) and
+     * before the memory map (LP 1's TOP_MEM and the first two descriptors
+     * swapped: LP 1), the host PAT before the memory map (PA0 UC and a
+     * descriptor made UnusableMemory: INVALID_ARGUMENT), and the memory map
+     * before LP 0's changed VMCB (no LP). Then the zones before the counts
+     * of the memory map and the device cuts, which the memory map check
+     * refuses, not step 2 (LP 1's TOP_MEM with no descriptor, one
+     * descriptor too many or one device cut too many: LP 1). Nothing reads
+     * the arrays at those counts. */
+    for (i = 0; i < 9u; ++i) {
+        uint64_t pat = launch_pat;
+        lapisid_status status = audit;
+        uint32_t failed = unknown;
+        lapisid_memory_descriptor first;
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        switch (i) {
+        case 0:
+            launch_data.mtrr[1].mtrr_def_type |= UINT64_C(1) << 12;
+            launch_data.mtrr[0].iorr_mask[0] |= LAPISID_IORR_MASK_VALID;
+            failed = 1;
+            break;
+        case 1:
+            launch_data.mp[1].status_flag = 0;
+            launch_data.mtrr[0].iorr_mask[0] |= LAPISID_IORR_MASK_VALID;
+            status = unsupported;
+            break;
+        case 2:
+            launch_data.mtrr[0].iorr_mask[0] |= LAPISID_IORR_MASK_VALID;
+            pat = UINT64_C(0x0007040600070100);
+            failed = 0;
+            break;
+        case 3:
+            launch_data.mtrr[1].top_mem = UINT64_C(0xc0000000);
+            first = launch_data.map[0];
+            launch_data.map[0] = launch_data.map[1];
+            launch_data.map[1] = first;
+            failed = 1;
+            break;
+        case 4:
+            launch_data.map[7].type = LAPISID_EFI_UNUSABLE_MEMORY;
+            pat = UINT64_C(0x0007040600070100);
+            status = invalid;
+            break;
+        case 5:
+            launch_data.map[7].type = LAPISID_EFI_UNUSABLE_MEMORY;
+            launch_vmcbs[0].bytes[0x00e] ^= 0x04;
+            break;
+        case 6:
+            launch_data.mtrr[1].top_mem = UINT64_C(0xc0000000);
+            launch_evidence.descriptor_count = 0;
+            failed = 1;
+            break;
+        case 7:
+            launch_data.mtrr[1].top_mem = UINT64_C(0xc0000000);
+            launch_evidence.descriptor_count =
+                LAPISID_NPT_SOURCES_MAX_DESCRIPTORS + 1u;
+            failed = 1;
+            break;
+        default:
+            launch_data.mtrr[1].top_mem = UINT64_C(0xc0000000);
+            launch_evidence.device_cut_count =
+                LAPISID_NPT_SOURCES_MAX_DEVICE_CUTS + 1u;
+            failed = 1;
+            break;
+        }
+        REQUIRE(launch_expect_with(&capability, &npt_ledger, &npt_test_space,
+                &launch_evidence, pat, layouts, vmcbs, 2, &group, status,
+                failed) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
 
     /* Each LP's VMCB: missing, the same page as a lower LP's, a changed
      * intercept or N_CR3, a layout the control check refuses, N_CR3 of
@@ -10000,103 +10368,6 @@ static int mtrr_fixed_layout(const lapisid_svm_capability *capability)
         }
     }
     return 0;
-}
-
-/* The launch test's evidence (test_vmcb_check_launch), made from one
- * capture set and kept in launch_data_good: the gate fixture's profile
- * and two-LP captures of the lab model with the MTRR fixture's SYSCFG,
- * plus MemEncryptionModEn when encryption is 1; the same captures with
- * FlushByAsid clear; the MTRR fixture's captures, with APIC_BASE.EXTD set
- * on both LPs when x2apic is 1; and the firmware fixture's MP services
- * list and MADT for those captures. capability and legacy are what the
- * gate gives for the captures and for the FlushByAsid ones (first flush
- * 03h and 01h), and launch_map is the map lapisid_mtrr_map_build gives
- * for them. launch_data and both evidence records are reset to it. */
-static int launch_evidence_fixture(uint32_t encryption, uint32_t x2apic,
-                                   lapisid_svm_capability *capability,
-                                   lapisid_svm_capability *legacy)
-{
-    const uint64_t syscfg = MTRR_TEST_SYSCFG | (encryption != 0 ?
-        LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN : UINT64_C(0));
-    REQUIRE(npt_gate_capability(2, 0, syscfg, capability) == 0);
-    REQUIRE(capability->npt_change_tlb_control == 0x03 &&
-            capability->physical_address_bits == 48 &&
-            capability->guest_physical_address_bits == 48);
-    mtrr_reset();
-    if (x2apic != 0) {
-        mtrr_captures[0].apic_base |= LAPISID_APIC_BASE_EXTD;
-        mtrr_captures[1].apic_base |= LAPISID_APIC_BASE_EXTD;
-    }
-    REQUIRE(mtrr_build_is(capability, mtrr_runs_fixture, MTRR_TEST_RUNS,
-            MTRR_TEST_APIC, x2apic) == 0);
-    memcpy(&launch_map, &mtrr_test_map, sizeof(launch_map));
-    fw_test_lists(2);
-    REQUIRE(fw_madt_count == 2);
-    memset(&launch_data_good, 0, sizeof(launch_data_good));
-    memcpy(&launch_data_good.profile, &svm_profile, sizeof(svm_profile));
-    memcpy(launch_data_good.svm, svm_captures, sizeof(launch_data_good.svm));
-    memcpy(launch_data_good.mtrr, mtrr_captures,
-           sizeof(launch_data_good.mtrr));
-    memcpy(launch_data_good.mp, fw_processors, sizeof(launch_data_good.mp));
-    memcpy(launch_data_good.madt, fw_madt, sizeof(launch_data_good.madt));
-    svm_captures[0].svm_leaf.edx &= ~LAPISID_SVM_EDX_FLUSH_BY_ASID;
-    svm_captures[1].svm_leaf.edx &= ~LAPISID_SVM_EDX_FLUSH_BY_ASID;
-    REQUIRE(svm_gate_passes(2, legacy) == 0);
-    REQUIRE(legacy->npt_change_tlb_control == 0x01);
-    memcpy(launch_data_good.svm_legacy, svm_captures,
-           sizeof(launch_data_good.svm_legacy));
-    launch_evidence_reset();
-    return 0;
-}
-
-/* An SVM ledger for two LPs at the capability's effective width with
- * MTRR_TEST_TABLES table pages, a stale pool, and the space built for
- * capability from the MTRR fixture's region list, which variant changes
- * into one that lapisid_npt_space_build accepts but
- * lapisid_npt_regions_check refuses: 1 joins the frame buffer's WC and UC
- * pieces (two MTRR types), 2 joins the pieces around the local APIC page
- * (the page mapped), 3 gives the WC piece PAT index 0 (host WB), 4 gives
- * the last region, UC memory, PAT index 1 (host WC). */
-static int launch_space_build(uint32_t variant,
-                              const lapisid_svm_capability *capability)
-{
-    uint32_t count = MTRR_TEST_REGIONS;
-    REQUIRE(npt_ledger_setup(&npt_ledger, npt_records, LAPISID_BACKEND_SVM,
-            capability->effective_physical_address_bits, MTRR_TEST_TABLES) ==
-            LAPISID_STATUS_OK);
-    npt_pool_setup();
-    memset(npt_regions, 0, sizeof(npt_regions));
-    memcpy(npt_regions, mtrr_expected_regions, sizeof(mtrr_expected_regions));
-    if (variant == 1u || variant == 2u) {
-        const uint32_t first = variant == 1u ? 5u : 7u;
-        npt_regions[first].size += npt_regions[first + 1u].size +
-            (npt_regions[first + 1u].base -
-             (npt_regions[first].base + npt_regions[first].size));
-        memmove(&npt_regions[first + 1u], &npt_regions[first + 2u],
-                sizeof(npt_regions[0]) * (MTRR_TEST_REGIONS - first - 2u));
-        memset(&npt_regions[MTRR_TEST_REGIONS - 1u], 0, sizeof(npt_regions[0]));
-        count = MTRR_TEST_REGIONS - 1u;
-    } else if (variant == 3u) {
-        npt_regions[5].pat_index = 0;
-    } else if (variant == 4u) {
-        npt_regions[MTRR_TEST_REGIONS - 1u].pat_index = 1;
-    }
-    REQUIRE(lapisid_npt_space_build(capability, &npt_ledger, npt_regions,
-            count, npt_pool, MTRR_TEST_TABLES, &npt_test_space) ==
-            LAPISID_STATUS_OK);
-    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == LAPISID_STATUS_OK);
-    return 0;
-}
-
-/* Both: the evidence with the fixture's SYSCFG (no memory encryption, so
- * effective width 48) and the space of variant for its capability. */
-static int launch_space_fixture(uint32_t variant, uint32_t x2apic,
-                                lapisid_svm_capability *capability,
-                                lapisid_svm_capability *legacy)
-{
-    REQUIRE(launch_evidence_fixture(0, x2apic, capability, legacy) == 0);
-    REQUIRE(capability->effective_physical_address_bits == 48);
-    return launch_space_build(variant, capability);
 }
 
 static int test_mtrr_map_build(void)
@@ -12371,6 +12642,165 @@ static int sources_setup(void)
     memset(sources_cuts, 0, sizeof(sources_cuts));
     sources_cut_count = 0;
     return 0;
+}
+
+/* The launch test's evidence (test_vmcb_check_launch), made from one
+ * capture set and kept in launch_data_good: the gate fixture's profile
+ * and two-LP captures of the lab model with the MTRR fixture's SYSCFG,
+ * plus MemEncryptionModEn when encryption is 1; the same captures with
+ * FlushByAsid clear; the MTRR fixture's captures, with APIC_BASE.EXTD set
+ * on both LPs when x2apic is 1; the firmware fixture's MP services list
+ * and MADT for those captures; and the memory map fixture, with no device
+ * cut. capability and legacy are what the gate gives for the captures and
+ * for the FlushByAsid ones (first flush 03h and 01h). launch_map and
+ * launch_zones are the map lapisid_mtrr_map_build and the zones
+ * lapisid_memory_zones_build give for them, the zones the memory map
+ * fixture was written for. launch_data and both evidence records are reset
+ * to it. */
+static int launch_evidence_fixture(uint32_t encryption, uint32_t x2apic,
+                                   lapisid_svm_capability *capability,
+                                   lapisid_svm_capability *legacy)
+{
+    const uint64_t syscfg = MTRR_TEST_SYSCFG | (encryption != 0 ?
+        LAPISID_SYSCFG_MEM_ENCRYPTION_MODE_EN : UINT64_C(0));
+    lapisid_memory_zones zones;
+    lapisid_memory_zones_report report;
+    REQUIRE(LAUNCH_TEST_DESCRIPTORS == SOURCES_TEST_DESCRIPTORS &&
+            LAUNCH_TEST_REGIONS == SOURCES_TEST_REGIONS);
+    REQUIRE(npt_gate_capability(2, 0, syscfg, capability) == 0);
+    REQUIRE(capability->npt_change_tlb_control == 0x03 &&
+            capability->physical_address_bits == 48 &&
+            capability->guest_physical_address_bits == 48);
+    mtrr_reset();
+    if (x2apic != 0) {
+        mtrr_captures[0].apic_base |= LAPISID_APIC_BASE_EXTD;
+        mtrr_captures[1].apic_base |= LAPISID_APIC_BASE_EXTD;
+    }
+    REQUIRE(mtrr_build_is(capability, mtrr_runs_fixture, MTRR_TEST_RUNS,
+            MTRR_TEST_APIC, x2apic) == 0);
+    memcpy(&launch_map, &mtrr_test_map, sizeof(launch_map));
+    REQUIRE(lapisid_memory_zones_build(capability, svm_captures,
+            mtrr_captures, 2, &launch_zones, &report) == LAPISID_STATUS_OK);
+    zones_set(&zones, ZONES_TEST_TOP_MEM, ZONES_TEST_TOP_MEM2, 48);
+    REQUIRE(memcmp(&launch_zones, &zones, sizeof(zones)) == 0);
+    fw_test_lists(2);
+    REQUIRE(fw_madt_count == 2);
+    memset(&launch_data_good, 0, sizeof(launch_data_good));
+    memcpy(&launch_data_good.profile, &svm_profile, sizeof(svm_profile));
+    memcpy(launch_data_good.svm, svm_captures, sizeof(launch_data_good.svm));
+    memcpy(launch_data_good.mtrr, mtrr_captures,
+           sizeof(launch_data_good.mtrr));
+    memcpy(launch_data_good.mp, fw_processors, sizeof(launch_data_good.mp));
+    memcpy(launch_data_good.madt, fw_madt, sizeof(launch_data_good.madt));
+    memcpy(launch_data_good.map, sources_map_fixture,
+           sizeof(sources_map_fixture));
+    svm_captures[0].svm_leaf.edx &= ~LAPISID_SVM_EDX_FLUSH_BY_ASID;
+    svm_captures[1].svm_leaf.edx &= ~LAPISID_SVM_EDX_FLUSH_BY_ASID;
+    REQUIRE(svm_gate_passes(2, legacy) == 0);
+    REQUIRE(legacy->npt_change_tlb_control == 0x01);
+    memcpy(launch_data_good.svm_legacy, svm_captures,
+           sizeof(launch_data_good.svm_legacy));
+    launch_evidence_reset();
+    return 0;
+}
+
+/* An SVM ledger for two LPs at the capability's effective width, with
+ * range B at 8 GBytes, where the memory map fixture reserves it, and
+ * LAUNCH_TEST_POOL table pages; a stale pool; and the space built for
+ * capability from the region list of the memory map fixture
+ * (lapisid_npt_sources_build for the fixture's zones and map, then
+ * lapisid_npt_regions_build with the launch PAT: LAUNCH_TEST_TABLES
+ * tables), which variant changes. Into a list that lapisid_npt_space_build
+ * accepts but lapisid_npt_regions_check refuses: 1 joins the low MMIO's WC
+ * and UC pieces (two MTRR types), 2 joins the pieces around the interrupt
+ * range (the local APIC page mapped), 3 gives the WC piece PAT index 0
+ * (host WB), 4 the UC piece PAT index 1 (host WC). Into one that the region
+ * check accepts but lapisid_npt_sources_check refuses: 5 takes execute
+ * from RAM region 7 (READ|WRITE, not audited), 6 leaves out the firmware
+ * data below TOP_MEM, 7 joins the UC pieces around the TIS pages (the pages
+ * mapped), 8 maps 256 MBytes of the MMIO zone from TOP_MEM2 on (UC, READ).
+ * 9 classifies the memory map with the I/O APIC page as a device cut. */
+static int launch_space_build(uint32_t variant,
+                              const lapisid_svm_capability *capability)
+{
+    static const lapisid_npt_device_cut ioapic = {
+        UINT64_C(0xfec00000), UINT64_C(0x1000)
+    };
+    lapisid_npt_sources_report report;
+    uint32_t sources = 0;
+    uint32_t count = 0;
+    uint32_t tables = 0;
+    REQUIRE(npt_ledger_setup_ranges(&npt_ledger, npt_records,
+            LAPISID_BACKEND_SVM, capability->effective_physical_address_bits,
+            LAUNCH_TEST_POOL, SOURCES_LEDGER_B, SOURCES_LEDGER_B_SIZE) ==
+            LAPISID_STATUS_OK);
+    npt_pool_setup();
+    REQUIRE(lapisid_npt_sources_build(capability, &launch_zones, &launch_map,
+            &npt_ledger, sources_map_fixture, SOURCES_TEST_DESCRIPTORS,
+            &ioapic, variant == 9u ? 1u : 0u, sources_out,
+            SOURCES_OUT_CAPACITY, &sources, &report) == LAPISID_STATUS_OK);
+    memset(npt_regions, 0, sizeof(npt_regions));
+    REQUIRE(lapisid_npt_regions_build(capability, &launch_map, launch_pat,
+            sources_out, sources, npt_regions, LAPISID_NPT_MAX_REGIONS,
+            &count) == LAPISID_STATUS_OK);
+    if (variant != 9u) {
+        REQUIRE(sources == SOURCES_TEST_RANGES &&
+                count == LAUNCH_TEST_REGIONS &&
+                memcmp(npt_regions, sources_expected_regions,
+                       sizeof(sources_expected_regions)) == 0);
+    } else {
+        /* The UC low MMIO piece split around the page. */
+        REQUIRE(count == LAUNCH_TEST_REGIONS + 1u &&
+                npt_regions[12].base == UINT64_C(0xd8000000) &&
+                npt_regions[12].size == UINT64_C(0x26c00000) &&
+                npt_regions[13].base == UINT64_C(0xfec01000) &&
+                npt_regions[13].size == UINT64_C(0x0013f000));
+    }
+    REQUIRE(lapisid_npt_space_required_tables(capability, &npt_ledger,
+            npt_regions, count, &tables) == LAPISID_STATUS_OK &&
+            tables == LAUNCH_TEST_TABLES);
+    if (variant == 1u || variant == 2u || variant == 7u) {
+        const uint32_t first = variant == 1u ? 11u : variant == 2u ? 13u : 12u;
+        npt_regions[first].size = npt_regions[first + 1u].base +
+            npt_regions[first + 1u].size - npt_regions[first].base;
+        memmove(&npt_regions[first + 1u], &npt_regions[first + 2u],
+                sizeof(npt_regions[0]) * (count - first - 2u));
+        memset(&npt_regions[count - 1u], 0, sizeof(npt_regions[0]));
+        --count;
+    } else if (variant == 3u) {
+        npt_regions[11].pat_index = 0;
+    } else if (variant == 4u) {
+        npt_regions[12].pat_index = 1;
+    } else if (variant == 5u) {
+        npt_regions[7].permissions = 3;
+        npt_regions[7].writable_executable_audited = 0;
+    } else if (variant == 6u) {
+        memmove(&npt_regions[10], &npt_regions[11],
+                sizeof(npt_regions[0]) * (count - 11u));
+        memset(&npt_regions[count - 1u], 0, sizeof(npt_regions[0]));
+        --count;
+    } else if (variant == 8u) {
+        npt_regions[count].base = ZONES_TEST_TOP_MEM2;
+        npt_regions[count].size = UINT64_C(0x10000000);
+        npt_regions[count].permissions = 1;
+        ++count;
+    }
+    REQUIRE(lapisid_npt_space_build(capability, &npt_ledger, npt_regions,
+            count, npt_pool, LAUNCH_TEST_POOL, &npt_test_space) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+/* Both: the evidence with the fixture's SYSCFG (no memory encryption, so
+ * effective width 48) and the space of variant for its capability. */
+static int launch_space_fixture(uint32_t variant, uint32_t x2apic,
+                                lapisid_svm_capability *capability,
+                                lapisid_svm_capability *legacy)
+{
+    REQUIRE(launch_evidence_fixture(0, x2apic, capability, legacy) == 0);
+    REQUIRE(capability->effective_physical_address_bits == 48);
+    return launch_space_build(variant, capability);
 }
 
 static int sources_bytes_are(const void *data, size_t size, unsigned char value)

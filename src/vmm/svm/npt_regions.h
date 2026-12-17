@@ -36,10 +36,13 @@
  * The page is cut out whatever the APIC mode, because the guest may later
  * switch the mode.
  *
- * What the guest may reach (the source ranges) is the platform layer's
- * policy decision: the UEFI memory map lists RAM and some MMIO, but not,
- * for example, PCI BARs. docs/18 section 13 states the open owner
- * decision. These functions only form regions from the ranges given.
+ * What the guest may reach (the source ranges) is not the platform
+ * layer's choice: the ranges come from lapisid_npt_sources_build
+ * (npt_sources.h, docs/18 sections 16.2 and 19), and
+ * lapisid_vmcb_check_launch step 10 refuses a region list that maps other
+ * bytes or gives other permissions (docs/18 section 20). The platform
+ * layer supplies only the captures, the memory map and the device cuts.
+ * These functions only form regions from the ranges given.
  */
 
 /* One range the guest may reach, before splitting. 24 bytes, no padding. */
