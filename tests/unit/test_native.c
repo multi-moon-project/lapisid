@@ -2958,21 +2958,21 @@ static int test_vmcb_control_check(void)
 
 /* SVM MSR and I/O permission maps. Offsets, bits and MSR numbers are
  * literals from APM Vol. 2 rev. 3.46 Table 15-8 and section 15.10.1, not
- * the header macros. Each map sits between guard bytes: 4096 in front,
- * which keeps the map's 4096 alignment, and 64 behind. The 5Ah guards of
- * the first map of each kind show a write outside the map, and a read
- * outside it that changes check's answer. The FFh guards of the second
+ * the header macros. Each map sits between two 4096-byte guards, which
+ * keep the map's 4096 alignment and leave no padding in the box. The 5Ah
+ * guards of the first map of each kind show a write within 4096 bytes
+ * outside the map, and a read there that changes check's answer. The FFh guards of the second
  * show an initialize that reads outside its map and skips work on FFh;
  * other reads outside the map by initialize do not show. */
 static struct {
     uint8_t front[4096];
     lapisid_svm_msrpm map;
-    uint8_t guard[64];
+    uint8_t guard[4096];
 } msrpm_box, msrpm_other;
 static struct {
     uint8_t front[4096];
     lapisid_svm_iopm map;
-    uint8_t guard[64];
+    uint8_t guard[4096];
 } iopm_box, iopm_other;
 static uint8_t map_snapshot[0x3000];
 static uint8_t msrpm_seen[0x2000];
@@ -3012,12 +3012,12 @@ static int msrpm_builds(uint8_t junk)
             LAPISID_STATUS_OK);
     REQUIRE(map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff));
     REQUIRE(map_bytes_are(msrpm_box.front, 0, 4096, 0x5a));
-    REQUIRE(map_bytes_are(msrpm_box.guard, 0, 64, 0x5a));
+    REQUIRE(map_bytes_are(msrpm_box.guard, 0, 4096, 0x5a));
     memcpy(map_snapshot, msrpm_box.map.bytes, 0x2000);
     REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) == LAPISID_STATUS_OK);
     REQUIRE(memcmp(map_snapshot, msrpm_box.map.bytes, 0x2000) == 0);
     REQUIRE(map_bytes_are(msrpm_box.front, 0, 4096, 0x5a));
-    REQUIRE(map_bytes_are(msrpm_box.guard, 0, 64, 0x5a));
+    REQUIRE(map_bytes_are(msrpm_box.guard, 0, 4096, 0x5a));
     return 0;
 }
 
@@ -3045,6 +3045,9 @@ static int test_svm_msrpm_image(void)
         0x0000, 0x07ff, 0x0800, 0x0fff, 0x1000, 0x17ff, 0x1800, 0x1fff
     };
     static const uint8_t damage[3] = {0x00, 0x7f, 0xfe};
+    static const uint8_t one_bit_off[9] = {
+        0xfe, 0xfd, 0xfb, 0xf7, 0xef, 0xdf, 0xbf, 0x7f, 0x00
+    };
     uint32_t i;
     uint32_t j;
     uint32_t bad;
@@ -3111,6 +3114,22 @@ static int test_svm_msrpm_image(void)
     REQUIRE(lapisid_svm_msrpm_initialize(&msrpm_box.map) ==
             LAPISID_STATUS_OK);
     REQUIRE(map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff));
+    /* The same damage at every 256-byte block, so a check that compares
+     * exactly only in some region shows. */
+    bad = 0;
+    for (i = 0; i + 0x100u <= 0x2000u; i += 0x100u) {
+        j = (i + 0x108u < 0x2000u) ? i + 0x100u : i - 0x10u;
+        memset(msrpm_box.map.bytes + i, 0, 256);
+        msrpm_box.map.bytes[j] = 0x7f;
+        msrpm_box.map.bytes[j + 8u] = 0x7f;
+        if (lapisid_svm_msrpm_check(&msrpm_box.map) !=
+                LAPISID_STATUS_AUDIT_REQUIRED ||
+            lapisid_svm_msrpm_initialize(&msrpm_box.map) !=
+                LAPISID_STATUS_OK ||
+            !map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff))
+            ++bad;
+    }
+    REQUIRE(bad == 0);
 
     /* Every single bit. */
     for (i = 0; i < 0x2000u * 8u; ++i) {
@@ -3124,13 +3143,13 @@ static int test_svm_msrpm_image(void)
     REQUIRE(map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff));
 
     /* One damaged byte at every position, right after a check passed on
-     * the same map: initialize repairs each, so one that samples bytes or
+     * the same map, each bit cleared in turn: initialize repairs each, so one that samples bytes or
      * trusts an earlier check shows. Counted, then required once. */
     bad = 0;
     for (i = 0; i < 0x2000u; ++i) {
         if (lapisid_svm_msrpm_check(&msrpm_box.map) != LAPISID_STATUS_OK)
             ++bad;
-        msrpm_box.map.bytes[i] = damage[i % 3u];
+        msrpm_box.map.bytes[i] = one_bit_off[i % 9u];
         if (lapisid_svm_msrpm_initialize(&msrpm_box.map) !=
                 LAPISID_STATUS_OK ||
             !map_bytes_are(msrpm_box.map.bytes, 0, 0x2000, 0xff))
@@ -3139,7 +3158,7 @@ static int test_svm_msrpm_image(void)
     REQUIRE(bad == 0);
     REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) == LAPISID_STATUS_OK);
     REQUIRE(map_bytes_are(msrpm_box.front, 0, 4096, 0x5a));
-    REQUIRE(map_bytes_are(msrpm_box.guard, 0, 64, 0x5a));
+    REQUIRE(map_bytes_are(msrpm_box.guard, 0, 4096, 0x5a));
     return 0;
 }
 
@@ -3313,12 +3332,12 @@ static int iopm_builds(uint8_t junk)
     REQUIRE(lapisid_svm_iopm_initialize(&iopm_box.map) == LAPISID_STATUS_OK);
     REQUIRE(map_bytes_are(iopm_box.map.bytes, 0, 0x3000, 0xff));
     REQUIRE(map_bytes_are(iopm_box.front, 0, 4096, 0x5a));
-    REQUIRE(map_bytes_are(iopm_box.guard, 0, 64, 0x5a));
+    REQUIRE(map_bytes_are(iopm_box.guard, 0, 4096, 0x5a));
     memcpy(map_snapshot, iopm_box.map.bytes, 0x3000);
     REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) == LAPISID_STATUS_OK);
     REQUIRE(memcmp(map_snapshot, iopm_box.map.bytes, 0x3000) == 0);
     REQUIRE(map_bytes_are(iopm_box.front, 0, 4096, 0x5a));
-    REQUIRE(map_bytes_are(iopm_box.guard, 0, 64, 0x5a));
+    REQUIRE(map_bytes_are(iopm_box.guard, 0, 4096, 0x5a));
     return 0;
 }
 
@@ -3352,6 +3371,9 @@ static int test_svm_iopm_image(void)
     };
     static const uint32_t edges[5] = {0x0000, 0x1fff, 0x2000, 0x2001, 0x2fff};
     static const uint8_t damage[3] = {0x00, 0x7f, 0xfe};
+    static const uint8_t one_bit_off[9] = {
+        0xfe, 0xfd, 0xfb, 0xf7, 0xef, 0xdf, 0xbf, 0x7f, 0x00
+    };
     uint32_t i;
     uint32_t j;
     uint32_t bad;
@@ -3404,6 +3426,20 @@ static int test_svm_iopm_image(void)
             LAPISID_STATUS_AUDIT_REQUIRED);
     REQUIRE(lapisid_svm_iopm_initialize(&iopm_box.map) == LAPISID_STATUS_OK);
     REQUIRE(map_bytes_are(iopm_box.map.bytes, 0, 0x3000, 0xff));
+    /* The same damage at every 256-byte block. */
+    bad = 0;
+    for (i = 0; i + 0x100u <= 0x3000u; i += 0x100u) {
+        j = (i + 0x108u < 0x3000u) ? i + 0x100u : i - 0x10u;
+        memset(iopm_box.map.bytes + i, 0, 256);
+        iopm_box.map.bytes[j] = 0x7f;
+        iopm_box.map.bytes[j + 8u] = 0x7f;
+        if (lapisid_svm_iopm_check(&iopm_box.map) !=
+                LAPISID_STATUS_AUDIT_REQUIRED ||
+            lapisid_svm_iopm_initialize(&iopm_box.map) != LAPISID_STATUS_OK ||
+            !map_bytes_are(iopm_box.map.bytes, 0, 0x3000, 0xff))
+            ++bad;
+    }
+    REQUIRE(bad == 0);
     /* Damage only where the processor never looks. */
     iopm_box.map.bytes[0x2000] = 0x07;
     REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) ==
@@ -3431,7 +3467,7 @@ static int test_svm_iopm_image(void)
     for (i = 0; i < 0x3000u; ++i) {
         if (lapisid_svm_iopm_check(&iopm_box.map) != LAPISID_STATUS_OK)
             ++bad;
-        iopm_box.map.bytes[i] = damage[i % 3u];
+        iopm_box.map.bytes[i] = one_bit_off[i % 9u];
         if (lapisid_svm_iopm_initialize(&iopm_box.map) != LAPISID_STATUS_OK ||
             !map_bytes_are(iopm_box.map.bytes, 0, 0x3000, 0xff))
             ++bad;
@@ -3439,7 +3475,7 @@ static int test_svm_iopm_image(void)
     REQUIRE(bad == 0);
     REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) == LAPISID_STATUS_OK);
     REQUIRE(map_bytes_are(iopm_box.front, 0, 4096, 0x5a));
-    REQUIRE(map_bytes_are(iopm_box.guard, 0, 64, 0x5a));
+    REQUIRE(map_bytes_are(iopm_box.guard, 0, 4096, 0x5a));
     return 0;
 }
 
@@ -3467,7 +3503,7 @@ static int test_svm_permission_map_arguments(void)
             LAPISID_STATUS_OK);
     REQUIRE(map_bytes_are(msrpm_other.map.bytes, 0, 0x2000, 0xff));
     REQUIRE(map_bytes_are(msrpm_other.front, 0, 4096, 0xff));
-    REQUIRE(map_bytes_are(msrpm_other.guard, 0, 64, 0xff));
+    REQUIRE(map_bytes_are(msrpm_other.guard, 0, 4096, 0xff));
     REQUIRE(msrpm_box.map.bytes[0x0820] == 0xfd);
     REQUIRE(lapisid_svm_msrpm_check(&msrpm_box.map) ==
             LAPISID_STATUS_AUDIT_REQUIRED);
@@ -3489,9 +3525,9 @@ static int test_svm_permission_map_arguments(void)
     REQUIRE(lapisid_svm_msrpm_check(&msrpm_other.map) ==
             LAPISID_STATUS_AUDIT_REQUIRED);
     REQUIRE(map_bytes_are(msrpm_box.front, 0, 4096, 0x5a));
-    REQUIRE(map_bytes_are(msrpm_box.guard, 0, 64, 0x5a));
+    REQUIRE(map_bytes_are(msrpm_box.guard, 0, 4096, 0x5a));
     REQUIRE(map_bytes_are(msrpm_other.front, 0, 4096, 0xff));
-    REQUIRE(map_bytes_are(msrpm_other.guard, 0, 64, 0xff));
+    REQUIRE(map_bytes_are(msrpm_other.guard, 0, 4096, 0xff));
 
     REQUIRE(iopm_builds(0x5a) == 0);
     memset(&iopm_other, 0, sizeof(iopm_other));
@@ -3508,7 +3544,7 @@ static int test_svm_permission_map_arguments(void)
             LAPISID_STATUS_OK);
     REQUIRE(map_bytes_are(iopm_other.map.bytes, 0, 0x3000, 0xff));
     REQUIRE(map_bytes_are(iopm_other.front, 0, 4096, 0xff));
-    REQUIRE(map_bytes_are(iopm_other.guard, 0, 64, 0xff));
+    REQUIRE(map_bytes_are(iopm_other.guard, 0, 4096, 0xff));
     REQUIRE(iopm_box.map.bytes[0x019f] == 0x00);
     REQUIRE(lapisid_svm_iopm_check(&iopm_box.map) ==
             LAPISID_STATUS_AUDIT_REQUIRED);
@@ -3528,9 +3564,9 @@ static int test_svm_permission_map_arguments(void)
     REQUIRE(lapisid_svm_iopm_check(&iopm_other.map) ==
             LAPISID_STATUS_AUDIT_REQUIRED);
     REQUIRE(map_bytes_are(iopm_box.front, 0, 4096, 0x5a));
-    REQUIRE(map_bytes_are(iopm_box.guard, 0, 64, 0x5a));
+    REQUIRE(map_bytes_are(iopm_box.guard, 0, 4096, 0x5a));
     REQUIRE(map_bytes_are(iopm_other.front, 0, 4096, 0xff));
-    REQUIRE(map_bytes_are(iopm_other.guard, 0, 64, 0xff));
+    REQUIRE(map_bytes_are(iopm_other.guard, 0, 4096, 0xff));
     return 0;
 }
 

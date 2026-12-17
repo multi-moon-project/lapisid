@@ -369,18 +369,18 @@ Untuk fault dan nilai:
 
 ### 8.7 Bukti
 
-**Test baru.** Ada enam fungsi baru di `tests/unit/test_native.c`. Jumlah `REQUIRE` naik dari 1109 ke 1285, dan fungsi test dari 33 ke 39.
+**Test baru.** Ada enam fungsi baru di `tests/unit/test_native.c`. Jumlah `REQUIRE` naik dari 1109 ke 1287, dan fungsi test dari 33 ke 39.
 
 - `test_svm_permission_map_layout`: ukuran 2000h/3000h dan alignment 4096, ditulis sebagai literal.
 - `test_svm_msrpm_image` dan `test_svm_iopm_image`:
-  - pemeriksaan pertama dalam proses terjadi sebelum `initialize` mana pun: peta yang setiap byte-nya FFh lolos dan peta 00h ditolak. Urutannya berlawanan untuk kedua jenis peta (MSRPM FFh dulu, IOPM 00h dulu), sehingga `check` yang menolak atau meloloskan panggilan pertamanya, menolak selama belum ada peta yang dibangun, atau membandingkan dengan image yang ditinggalkan `initialize` ikut terlihat;
-  - membangun peta di atas sampah 00h, 5Ah dan FFh, lalu memastikan penjaga 4096 byte sebelum peta dan 64 byte setelahnya tidak berubah;
+  - pemeriksaan pertama dalam proses terjadi sebelum `initialize` mana pun: peta yang setiap byte-nya FFh lolos dan peta 00h ditolak. Urutannya berlawanan untuk kedua jenis peta (MSRPM FFh dulu, IOPM 00h dulu), sehingga `check` yang menolak panggilan MSRPM pertamanya, meloloskan panggilan IOPM pertamanya, menolak selama belum ada peta yang dibangun, atau membandingkan dengan image yang ditinggalkan `initialize` ikut terlihat. `check` yang meloloskan panggilan MSRPM pertamanya tidak dapat dilihat dalam satu proses;
+  - membangun peta di atas sampah 00h, 5Ah dan FFh, lalu memastikan penjaga 4096 byte sebelum dan 4096 byte setelah peta tidak berubah;
   - memastikan `check` menolak sampah, lolos setelah `initialize`, dan tidak menulis apa pun (dibandingkan dengan snapshot);
   - menguji argumen NULL;
   - merusak satu byte di setiap tepi range, vektor reserved dan ekor IOPM, lalu memperbaikinya dengan `initialize`; setiap perbaikan diperiksa byte demi byte;
-  - dua kerusakan yang menjaga checksum. Pertama, 257 byte dan satu bit lagi, sehingga jumlah 8 dan 16 bit isi peta tetap sama. Kedua, 256 byte dan bit 7 di dua byte yang berjarak 8, sehingga jumlah itu dan juga XOR byte serta word 16, 32 dan 64 bit tetap sama;
+  - dua kerusakan yang menjaga checksum. Pertama, 257 byte dan satu bit lagi, sehingga jumlah 8 dan 16 bit isi peta tetap sama. Kedua, 256 byte dan bit 7 di dua byte yang berjarak 8, sehingga jumlah itu dan juga XOR byte serta word 16, 32 dan 64 bit tetap sama. Kerusakan kedua diulang di setiap blok 256 byte peta;
   - menyapu setiap bit tunggal: 10000h bit MSRPM dan 18000h bit IOPM;
-  - merusak satu byte di setiap posisi peta, tepat setelah `check` lolos, lalu memastikan `initialize` memperbaikinya. Jadi `initialize` terbukti memperbaiki kerusakan satu byte di posisi mana pun, juga sesudah pemeriksaan yang lolos. Kerusakan berbentuk lain hanya diuji pada kasus di atas.
+  - merusak satu byte di setiap posisi peta, tepat setelah `check` lolos, lalu memastikan `initialize` memperbaikinya. Nilai kerusakan bergiliran menurut posisi: satu bit dibersihkan (FEh, FDh, ..., 7Fh) atau seluruh byte 00h. Jadi `initialize` terbukti memperbaiki kerusakan satu byte di posisi mana pun, juga sesudah pemeriksaan yang lolos. Kerusakan berbentuk lain hanya diuji pada kasus di atas, dan `check` berbasis hash (CRC dan sejenisnya) hanya tersingkir lewat review kode, bukan test.
 - `test_svm_msrpm_floor`:
   - 70 entri, yaitu lantai, keputusan P3 dan tepi range. Setiap entri dicocokkan dengan locator Table 15-8 lokal, dan setiap bitnya diperiksa wajib;
   - pembersihan sebagian byte bersama tetap ditolak, termasuk pembersihan yang hanya mengenai bit di luar lantai;
@@ -390,7 +390,7 @@ Untuk fault dan nilai:
 - `test_svm_permission_map_arguments`:
   - peta kedua dari setiap jenis yang belum dibangun (semua 00h) ditolak, tepat setelah peta lain dibangun;
   - `check` menilai isi argumennya sendiri: peta yang setiap byte-nya FFh tanpa `initialize` lolos, dan peta yang baik tetap lolos setelah peta yang terakhir dibangun dirusak;
-  - `initialize` tidak menulis di luar argumennya: peta lain serta penjaga 4096 byte sebelum dan 64 byte setelah kedua peta tetap utuh, dan setiap pembangunan ulang diperiksa byte demi byte;
+  - `initialize` tidak menulis di luar argumennya: penjaga 4096 byte sebelum dan 4096 byte setelah kedua peta tetap utuh, setiap pembangunan ulang diperiksa byte demi byte, dan peta lain diperiksa pada byte yang sengaja dirusak serta lewat hasil `check`-nya;
   - penjaga peta kedua bernilai FFh di depan dan di belakang, sehingga `initialize` yang membaca di luar petanya dan melewatkan pengisian ketika menemukan FFh ikut terlihat. Pembacaan di luar peta yang tidak mengubah hasil tidak dapat dilihat test ini.
 - `test_svm_permission_maps_with_vmcb`:
   - V3 bernilai `94440008h` dan basis 040h/048h sesuai;
@@ -399,22 +399,22 @@ Untuk fault dan nilai:
 
 **Implementasi alternatif.** Driver test lanjutan mengganti `REQUIRE` di badan setiap fungsi test terdaftar dengan versi yang mencatat kegagalan lalu lanjut. Helper tetap berhenti pada kegagalan pertamanya dan dihitung sekali di titik panggil. Driver dijalankan dengan header baru, dan hasil Clang 16.0.6 dan GCC 13.2.0 identik:
 
-| Implementasi | Test putaran sebelumnya | Test sekarang |
+| Implementasi | Test sebelum review | Test sekarang |
 |---|---|---|
 | modul baru | 0 gagal | 0 gagal |
-| setiap byte 00h (melewatkan semuanya) | 139 di 3 fungsi | 177 di 4 fungsi |
-| hanya kewajiban `vmcb.h` lama (tulis EFER, SYSCFG, HWCR, VM_CR, VM_HSAVE_PA, SVM_KEY dan ICR x2APIC); IOPM nol | 163.968 di 3 fungsi | 164.031 di 4 fungsi |
-| FFh hanya pada bagian yang dibaca prosesor (vektor reserved dan ekor IOPM 00h) | 28 di 3 fungsi | 76 di 4 fungsi |
-| `initialize` melewatkan pengisian bila byte terakhir FFh | 0 (lolos) | 88 di 4 fungsi |
+| setiap byte 00h (melewatkan semuanya) | 139 di 3 fungsi | 179 di 4 fungsi |
+| hanya kewajiban `vmcb.h` lama (tulis EFER, SYSCFG, HWCR, VM_CR, VM_HSAVE_PA, SVM_KEY dan ICR x2APIC); IOPM nol | 163.968 di 3 fungsi | 164.033 di 4 fungsi |
+| FFh hanya pada bagian yang dibaca prosesor (vektor reserved dan ekor IOPM 00h) | 28 di 3 fungsi | 78 di 4 fungsi |
+| `initialize` melewatkan pengisian bila byte terakhir FFh | 0 (lolos) | 89 di 4 fungsi |
 | `initialize` melewatkan pengisian bila byte setelah ujung FFh | 0 (lolos) | 6 di 1 fungsi |
-| `check` membandingkan jumlah 16 bit | 0 (lolos) | 4 di 2 fungsi |
+| `check` membandingkan jumlah 16 bit | 0 (lolos) | 6 di 2 fungsi |
 | `check` menilai peta yang terakhir dibangun, bukan argumennya | 0 (lolos) | 10 di 3 fungsi |
 | `check` membandingkan dengan image acuan yang diisi `initialize` | 0 (lolos) | 6 di 2 fungsi |
 | `check` juga menolak bila peta yang terakhir dibangun rusak | 0 (lolos) | 2 di 1 fungsi |
-| `initialize` IOPM melewatkan pengisian bila jumlah 16 bit cocok | 0 (lolos) | 1 di 1 fungsi |
+| `initialize` IOPM melewatkan pengisian bila jumlah 16 bit cocok | 0 (lolos) | 2 di 1 fungsi |
 | `check` menolak peta yang tidak dibangun `initialize` | 0 (lolos) | 4 di 3 fungsi |
-| `check` membandingkan jumlah 16 bit dan XOR byte | 0 (lolos) | 2 di 2 fungsi |
-| `check` membandingkan jumlah 16 bit dan XOR word 64 bit | 0 (lolos) | 2 di 2 fungsi |
+| `check` membandingkan jumlah 16 bit dan XOR byte | 0 (lolos) | 4 di 2 fungsi |
+| `check` membandingkan jumlah 16 bit dan XOR word 64 bit | 0 (lolos) | 4 di 2 fungsi |
 | `initialize` melewatkan pengisian bila jumlah 16 bit dan XOR byte cocok | 0 (lolos) | 4 di 2 fungsi |
 | `initialize` juga menulis satu byte sebelum peta | 0 (lolos) | 13 di 4 fungsi |
 | `initialize` juga menulis 64 byte sebelum peta | 0 (lolos) | 13 di 4 fungsi |
@@ -423,7 +423,7 @@ Untuk fault dan nilai:
 | `initialize` MSRPM melewatkan pengisian bila sampel dua byte per 32 byte FFh | 0 (lolos) | 2 di 2 fungsi |
 | `initialize` IOPM melewatkan pengisian bila sampel tiga byte per 32 byte FFh | 0 (lolos) | 2 di 2 fungsi |
 | `initialize` melewatkan pengisian setelah `check` lolos bila byte pertama dan terakhir FFh | 0 (lolos) | 2 di 2 fungsi |
-| `initialize` melewatkan pengisian bila byte lantai dan tepi range FFh | 0 (lolos) | 2 di 2 fungsi |
+| `initialize` melewatkan pengisian bila byte lantai dan tepi range FFh | 0 (lolos) | 4 di 2 fungsi |
 
 Angka besar berasal dari sapuan bit yang menghitung setiap bit. Baris 5–8 adalah implementasi salah dari review adversarial, baris 9–12 dari verifikasi perbaikan, dan sebelas baris terakhir dari verifikasi akhir. Test sebelum review meloloskan kesembilan belasnya, dan kesebelas yang terakhir juga lolos test setelah perbaikan kedua. Menurut akibatnya, implementasi itu terbagi tiga:
 
@@ -471,9 +471,11 @@ Hasil keseluruhan: 495 mati (483 oleh `REQUIRE`, 12 crash pada test NULL), 13 lo
 **Verifikasi akhir.** Tiga verifier lain memeriksa perbaikan kedua. Dari 19 item, 17 tuntas dan 2 sebagian: kalimat SPEC_CTRL di `PROGRESS.md`, serta dua pembangunan ulang yang belum diperiksa dan klaim `initialize` yang terlalu luas. Mereka mencatat 17 hal baru (14 masalah berbeda), dan semuanya ditindaklanjuti:
 
 - **Test (5).** Sebelas implementasi salah lolos test (sebelas baris terakhir tabel): `check` jumlah + XOR, `initialize` yang menulis sebelum peta, `initialize` yang melewatkan pengisian berdasarkan sampel byte atau hasil `check` sebelumnya, dan `check` yang menolak panggilan pertamanya atau menolak selama belum ada peta yang dibangun. Test kini menutup keempat celah itu. Selain itu, kedua pembangunan ulang kini diperiksa byte demi byte, dan kalimat tentang driver lanjutan diperbaiki.
-- **Fakta manual (2).** Jalur emulasi kini juga membersihkan RFLAGS.RF (§3.1.6, §15.5.1). Aturan single-step kini mencatat DebugCtl.BTF dan pengosongan DR6.B3–B0.
+- **Fakta manual (2).** Aturan jalur emulasi (§8.6) kini juga mewajibkan RFLAGS.RF dibersihkan (§3.1.6, §15.5.1). Aturan single-step kini mencatat DebugCtl.BTF dan pengosongan DR6.B3–B0.
 - **Dokumen (4).** Batas hot-plug opsi B, kalimat SPEC_CTRL di `PROGRESS.md`, ringkasan kewajiban IOPM, dan langkah 4 di `CHECKPOINT.md` (desain B, tanpa shootdown runtime).
 - **Skrip pemasangan (2).** Skrip kini membangun ulang dokumen dari sumber mentahnya dan menolak isian kosong. Penulisannya all-or-nothing, dengan pemulihan otomatis dari cadangan bila ada yang gagal.
+
+**Pemeriksaan penutup.** Ke-19 perbaikan di atas dinyatakan tuntas, tanpa cacat kode baru. Sepuluh catatan kecil ditutup: penjaga belakang kini 4096 byte (sebelumnya 64 byte, dengan padding yang tidak diperiksa), sapuan satu byte kini membersihkan setiap bit secara bergiliran, kerusakan yang menjaga checksum digeser ke setiap blok 256 byte, angka tabel dihitung ulang dengan test akhir (Clang dan GCC identik), dan klaim dokumen tentang urutan panggilan pertama, peta lain dan batas hot-plug dipersempit. Dua implementasi salah tambahan dari pemeriksa diuji: yang melewatkan pengisian berdasarkan bit 0, 1 dan 7 gagal; yang selalu meloloskan panggilan `check` pertamanya lolos, sesuai batas satu proses yang disebut di atas.
 - **Memori agen (1).** Catatan izin `lab-output/` diselaraskan: hanya `baseline*.json`, tanpa key dan bundle.
 
 Setelah perbaikan ini, modul baru lolos test sekarang dengan Clang dan GCC, sedangkan ke-51 implementasi salah dan ketiga alternatif desain gagal.
@@ -483,7 +485,7 @@ Setelah perbaikan ini, modul baru lolos test sekarang dengan Clang dan GCC, seda
 **IOIO_PROT mati (risiko lama, tinggi).** Setiap IN, OUT, INS dan OUTS guest mencapai port tanpa exit atau audit, termasuk port konfigurasi PCI CF8h–CFFh (§15.24.5). Tahap IOMMU juga belum ada. Sebelum VMRUN pertama, pemilik memilih salah satu:
 
 - (A) Menyalakan IOIO_PROT (V3 `9C440008h`) dengan handler IOIO, di langkah yang menambah dispatcher exit. Karena IOPM sudah FFh, pilihan ini hanya mengubah satu bit baseline: setiap port menjadi exit, dan aktivasi berhenti sampai ada keputusan per port. Port yang kelak dilewatkan memerlukan audit per kelas, perangkat dan revisi firmware, setelah biaya handler diukur.
-- (B) IOIO_PROT tetap mati. Artinya seluruh ruang port 0..FFFFh, termasuk CF8h–CFFh, dilewatkan untuk semua perangkat, termasuk perangkat yang ditambahkan kelak, dan tidak dapat dibatasi per perangkat. Karena itu B adalah pengecualian eksplisit terhadap aturan fail-closed `CLAUDE.md` ("Perintah yang belum dikenal tetap fail-closed. Passthrough memerlukan audit per kelas, perangkat, dan revisi firmware"), yang hanya dapat diberikan pemilik untuk seluruh platform dan revisi firmware. Bila B dipilih, launch wajib mencocokkan inventaris perangkat dan revisi firmware yang diaudit dengan platform aktual dan menolak bila berbeda, sehingga perangkat yang belum diaudit dan sudah ada saat launch membuat launch gagal. Perangkat yang ditambahkan setelah launch (hot-plug) tidak tercakup pencocokan itu dan tetap mendapat passthrough; B tidak dapat menutup celah ini.
+- (B) IOIO_PROT tetap mati. Artinya seluruh ruang port 0..FFFFh, termasuk CF8h–CFFh, dilewatkan untuk semua perangkat, termasuk perangkat yang ditambahkan kelak, dan tidak dapat dibatasi per perangkat. Karena itu B adalah pengecualian eksplisit terhadap aturan fail-closed `CLAUDE.md` ("Perintah yang belum dikenal tetap fail-closed. Passthrough memerlukan audit per kelas, perangkat, dan revisi firmware"), yang hanya dapat diberikan pemilik untuk seluruh platform dan revisi firmware. Bila B dipilih, launch wajib mencocokkan inventaris perangkat dan revisi firmware yang diaudit dengan platform aktual dan menolak bila berbeda, sehingga perangkat yang belum diaudit dan sudah ada saat launch membuat launch gagal. Perangkat yang ditambahkan setelah launch (hot-plug) tidak tercakup pencocokan itu dan tetap mendapat passthrough; IOIO_PROT mati tidak dapat menutupnya. Bila B dipilih, launch juga harus menolak platform yang dapat menerima perangkat hot-plug (slot hot-plug, USB4/Thunderbolt aktif).
 
 Rekomendasi: A, karena hanya A yang sesuai aturan fail-closed. Akibatnya Windows baru dapat berjalan di bawah LapisID setelah port yang dipakainya diaudit dan handler IOIO diukur.
 
