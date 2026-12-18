@@ -8,6 +8,7 @@
 #include "npt_space.h"
 #include "../ept_npt/translation_builder.h"
 #include "../ept_npt/page_ownership.h"
+#include "../../firmware/acpi/acpi_tables.h"
 
 /* VMCB layout per AMD64 APM Vol. 2 (24593) rev. 3.46 Appendix B. Table B-1
  * gives the control area (offsets 000h..3FFh, unused bytes must be zero);
@@ -387,8 +388,10 @@ lapisid_status lapisid_vmcb_check_npt_ownership(
  * profile (v2) the gate was run with; nothing here checks its MAC. The
  * descriptors are the UEFI memory map, sorted by address, and the device
  * cuts the ranges the platform layer derived, both as npt_sources.h takes
- * them; device_cuts may be NULL only with device_cut_count 0. 72 bytes, no
- * padding.
+ * them; device_cuts may be NULL only with device_cut_count 0. acpi is the
+ * snapshot of the firmware's ACPI tables (acpi_tables.h), and
+ * madt_processors is what lapisid_madt_parse gives for the MADT copy in it.
+ * 80 bytes, no padding.
  */
 typedef struct {
     const lapisid_cpuid_reference_profile *profile;
@@ -398,6 +401,7 @@ typedef struct {
     const lapisid_madt_processor *madt_processors; /* types 0 and 9, in order */
     const lapisid_memory_descriptor *descriptors;  /* GetMemoryMap's */
     const lapisid_npt_device_cut *device_cuts;
+    const lapisid_acpi_snapshot *acpi;             /* acpi_tables.h */
     uint32_t processor_count;
     uint32_t madt_processor_count;
     uint32_t descriptor_count;
@@ -416,10 +420,12 @@ typedef struct {
  * guest; the nested walk takes its PAT indexes from it (npt_regions.h).
  * It returns OK only if, in this order:
  * 1. group is not NULL (INVALID_ARGUMENT, and then nothing is written);
- * 2. no other argument, and no pointer in *evidence but device_cuts, is
- *    NULL, device_cuts is NULL only with device_cut_count 0, and
- *    logical_processor_count is the group's LP count,
- *    1..LAPISID_LP_MAX_COUNT (INVALID_ARGUMENT);
+ * 2. no other argument, no pointer in *evidence but device_cuts, and
+ *    neither array pointer of *evidence->acpi is NULL, device_cuts is NULL
+ *    only with device_cut_count 0, and logical_processor_count is the
+ *    group's LP count, 1..LAPISID_LP_MAX_COUNT (INVALID_ARGUMENT). Beyond
+ *    that, the counts in *evidence and *evidence->acpi are judged by the
+ *    check that reads them;
  * 3. the capability is one the gate could produce (UNSUPPORTED);
  * 4. the group is an SVM group still PREPARING, with states and a policy,
  *    whose translation root is the space's root (AUDIT_REQUIRED);
@@ -439,14 +445,20 @@ typedef struct {
  *    (lapisid_svm_capability_evaluate), passes, and the capability it
  *    gives equals *capability in every field (AUDIT_REQUIRED). So every
  *    LP was prepared with the gate's capability for these captures;
- * 8. the same captures match both firmware LP lists
- *    (lapisid_svm_firmware_lp_match, GATE4-01 (a));
+ * 8. the ACPI snapshot is one RSDP- and XSDT-rooted set of checksummed
+ *    tables with one MADT (lapisid_acpi_snapshot_check), the evidence's
+ *    MADT processors are exactly that MADT's processor structures
+ *    (lapisid_madt_check), and the same captures match both firmware LP
+ *    lists (lapisid_svm_firmware_lp_match, GATE4-01 (a)). The ACPI checks
+ *    come first, so the match judges a list bound to the snapshot's bytes
+ *    (docs/18 section 21);
  * 9. the memory type map built here from the capability, the same SVM
  *    captures (SYSCFG) and the evidence's MTRR captures
  *    (lapisid_mtrr_map_build) exists, and then so do the DRAM and MMIO
  *    zones built from the same captures (lapisid_memory_zones_build). In
  *    steps 7 to 9 the status of the function named is returned, recorded
- *    against the LP its report names;
+ *    against the LP its report names, and against LAPISID_LP_INDEX_UNKNOWN
+ *    for the two ACPI checks of step 8, which judge the platform;
  * 10. the space's regions pass lapisid_npt_regions_check for capability,
  *    that map and host_pat (whose status is returned): PA0 of host_pat is
  *    WB and a WC piece has a WC PA field, and no region holds a byte of the
@@ -461,11 +473,15 @@ typedef struct {
  *    ledger page, device cut, UnusableMemory descriptor, interrupt range,
  *    local APIC page or TIS page, and nothing else the classification
  *    leaves out, such as the MMIO zone from 4 GBytes up. The device cuts
- *    are taken as given: the evidence carries no ACPI table but the MADT's
- *    processors, so this check does not yet refuse a platform with a TPM2
- *    table (owner decision E4) or with an IVRS that describes an IOMMU.
- *    Until it does (docs/18 section 20.6), the caller must refuse such a
- *    platform before releasing any LP;
+ *    are taken as given. Last, the snapshot names no TPM interface table
+ *    ("TPM2", "TCPA") and no IOMMU description ("IVRS", "DMAR", "IORT",
+ *    "RIMT", "IOVT", "VIOT"; UNSUPPORTED). LapisID has no TPM handler
+ *    (owner decision E4) and no IOMMU stage yet, and passes neither through
+ *    (docs/18 R13). The refusal keys on those Signatures only: a TPM or an
+ *    IOMMU that only the ACPI namespace describes, or one under another
+ *    Signature, is not seen here (acpi_tables.h). This refusal of a
+ *    configuration comes after every integrity check of steps 8 to 10, so
+ *    broken evidence is never reported as such a platform;
  * 11. that map records x2APIC mode (APIC_BASE.EXTD, the same on every LP;
  *    UNSUPPORTED otherwise). The INIT obligation above needs every guest
  *    ICR write to reach the runtime: in x2APIC mode that is one intercepted
@@ -488,14 +504,16 @@ typedef struct {
  * marked active any more and the caller rolls back every LP
  * (lapisid_lp_group_rollback). A group that already failed keeps its first
  * failure. Nothing else is written: the VMCBs, ledger, space, tables,
- * regions and evidence are only read. The map (2080 bytes) and the zones
- * (32 bytes) live in this function's frame. Measured at -O1 for x86-64,
- * that frame is 2416 bytes with GCC 13.2 and 2376 with Clang 16 (also for
- * the MSVC target), and the deepest call chain below it, through
- * lapisid_mtrr_map_build, brings the stack to 5896 bytes with either; the
- * chain through lapisid_npt_sources_check reaches 3688 bytes with GCC and
- * 3400 with Clang (3416 for the MSVC target). No frame reaches the 4 KiB
- * at which the MSVC target probes the stack (docs/18 section 20.5). After
+ * regions and evidence are only read. The map (2080 bytes), the zones (32
+ * bytes) and the ACPI inventory (12 bytes) live in this function's frame.
+ * Measured at -O1 for x86-64, that frame is 2432 bytes with GCC 13.2 and
+ * 2392 with Clang 16 (also for the MSVC target), and the deepest call
+ * chain below it, through lapisid_mtrr_map_build, brings the stack to 5912
+ * bytes with either; the chain through lapisid_npt_sources_check reaches
+ * 3704 bytes with GCC and 3416 with Clang (3432 for the MSVC target), and
+ * the chains through the two ACPI checks at most 2728 bytes (docs/18
+ * section 21.7). No frame reaches the 4 KiB at which the MSVC target
+ * probes the stack (docs/18 section 20.5). After
  * OK the caller releases every LP, each with host_pat in its PAT MSR; each
  * LP marks itself active only after its own first VMRUN succeeded, and the
  * runtime writes TLB_CONTROL 00h only after that VMRUN has consumed the

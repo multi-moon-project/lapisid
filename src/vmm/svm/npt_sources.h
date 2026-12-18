@@ -128,15 +128,15 @@
  *   Windows loads there stops the guest at its first instruction fetch.
  *   Step 8 cannot tell LapisID's own ReservedMemoryType allocations from
  *   firmware's either: the platform layer passes only its own;
- * - the TPM2, _CRS and IVRS readers that supply the device cuts, and R13's
- *   device refusals: until the TPM handler and the IOMMU stage exist, launch
- *   must refuse a platform with a TPM2 table (owner decision E4) or with an
- *   IVRS that describes an IOMMU, whatever device cuts this step was given.
+ * - the TPM2, _CRS and IVRS readers that supply the device cuts.
  *
  * Launch binds it: lapisid_vmcb_check_launch builds the zones from the
  * captures and runs lapisid_npt_sources_check on the space's regions with
  * the memory map and device cuts of its evidence before any LP is released
- * (vmcb.h steps 9 and 10, docs/18 section 20).
+ * (vmcb.h steps 9 and 10, docs/18 section 20). R13's device refusals are
+ * launch's too: last in step 10 it refuses a platform whose ACPI snapshot
+ * names a TPM interface table or an IOMMU description, whatever device
+ * cuts this step was given (UNSUPPORTED, docs/18 section 21).
  *
  * The functions only evaluate their inputs: nothing here reads the memory
  * map or an ACPI table from firmware, sorts anything, or executes an MSR

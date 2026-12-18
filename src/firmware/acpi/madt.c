@@ -159,17 +159,93 @@ static void copy_processors(const uint8_t *table, uint32_t length,
     }
 }
 
+/* Step 2 of the order in madt.h: *length is the table's Length on OK. */
+static lapisid_status check_table(const uint8_t *table, size_t available,
+                                  uint32_t *length,
+                                  lapisid_madt_report *report)
+{
+    const uint32_t none = LAPISID_MADT_OFFSET_NONE;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    uint32_t i;
+    uint8_t sum = 0;
+    if (available < LAPISID_MADT_HEADER_SIZE)
+        return parse_result(report, LAPISID_MADT_TABLE_LENGTH, none, audit);
+    if (table[0] != 0x41 || table[1] != 0x50 || table[2] != 0x49 ||
+        table[3] != 0x43) /* "APIC" */
+        return parse_result(report, LAPISID_MADT_SIGNATURE, none, audit);
+    *length = (uint32_t)get_le(&table[MADT_LENGTH], 4u);
+    if (*length < LAPISID_MADT_HEADER_SIZE || *length > available)
+        return parse_result(report, LAPISID_MADT_TABLE_LENGTH, none, audit);
+    for (i = 0; i < *length; ++i)
+        sum = (uint8_t)(sum + table[i]);
+    if (sum != 0)
+        return parse_result(report, LAPISID_MADT_CHECKSUM, none, audit);
+    return LAPISID_STATUS_OK;
+}
+
+lapisid_status lapisid_madt_check(const uint8_t *table, size_t available,
+    const lapisid_madt_processor *processors, uint32_t processor_count,
+    lapisid_madt_report *report)
+{
+    const uint32_t none = LAPISID_MADT_OFFSET_NONE;
+    lapisid_madt_result found;
+    lapisid_status status;
+    uint32_t length = 0;
+    uint32_t offset;
+    uint32_t k = 0;
+
+    if (report != (lapisid_madt_report *)0 &&
+        (overlaps_entries((uintptr_t)report, sizeof(*report), table, 1u,
+                          available) ||
+         overlaps_entries((uintptr_t)report, sizeof(*report), processors,
+                          sizeof(*processors), processor_count)))
+        return LAPISID_STATUS_INVALID_ARGUMENT;
+    if (table == (const uint8_t *)0 ||
+        processors == (const lapisid_madt_processor *)0 ||
+        processor_count > LAPISID_MADT_PROCESSOR_MAX)
+        return parse_result(report, LAPISID_MADT_INVALID_ARGUMENT, none,
+                            LAPISID_STATUS_INVALID_ARGUMENT);
+    status = check_table(table, available, &length, report);
+    if (status != LAPISID_STATUS_OK)
+        return status;
+    status = check_structures(table, length, LAPISID_MADT_PROCESSOR_MAX,
+                              &found, report);
+    if (status != LAPISID_STATUS_OK)
+        return status;
+    /* The structures passed step 3, so each has its type's Length; the
+     * fields are read as copy_processors reads them. */
+    offset = LAPISID_MADT_HEADER_SIZE;
+    while (offset < length) {
+        const uint8_t *structure = &table[offset];
+        const uint32_t type = (uint32_t)structure[STRUCTURE_TYPE];
+        if (is_processor(type)) {
+            const int x2apic = type == LAPISID_MADT_TYPE_LOCAL_X2APIC;
+            const uint32_t id = x2apic ? (uint32_t)get_le(&structure[4], 4u) :
+                (uint32_t)structure[3];
+            const uint32_t flags =
+                (uint32_t)get_le(&structure[x2apic ? 8u : 4u], 4u);
+            if (k == processor_count || processors[k].type != type ||
+                processors[k].apic_id != id || processors[k].flags != flags)
+                return parse_result(report, LAPISID_MADT_PROCESSORS_MISMATCH,
+                                    offset, LAPISID_STATUS_AUDIT_REQUIRED);
+            ++k;
+        }
+        offset += (uint32_t)structure[STRUCTURE_LENGTH];
+    }
+    if (k != processor_count)
+        return parse_result(report, LAPISID_MADT_PROCESSORS_MISMATCH, none,
+                            LAPISID_STATUS_AUDIT_REQUIRED);
+    return parse_result(report, LAPISID_MADT_OK, none, LAPISID_STATUS_OK);
+}
+
 lapisid_status lapisid_madt_parse(const uint8_t *table, size_t available,
     lapisid_madt_processor *processors, uint32_t capacity,
     lapisid_madt_result *result, lapisid_madt_report *report)
 {
     const uint32_t none = LAPISID_MADT_OFFSET_NONE;
-    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
     lapisid_madt_result found;
     lapisid_status status;
-    uint32_t length;
-    uint32_t i;
-    uint8_t sum = 0;
+    uint32_t length = 0;
 
     if (report != (lapisid_madt_report *)0 &&
         (overlaps_entries((uintptr_t)report, sizeof(*report), table, 1u,
@@ -193,19 +269,9 @@ lapisid_status lapisid_madt_parse(const uint8_t *table, size_t available,
         return parse_result(report, LAPISID_MADT_INVALID_ARGUMENT, none,
                             LAPISID_STATUS_INVALID_ARGUMENT);
 
-    if (available < LAPISID_MADT_HEADER_SIZE)
-        return parse_result(report, LAPISID_MADT_TABLE_LENGTH, none, audit);
-    if (table[0] != 0x41 || table[1] != 0x50 || table[2] != 0x49 ||
-        table[3] != 0x43) /* "APIC" */
-        return parse_result(report, LAPISID_MADT_SIGNATURE, none, audit);
-    length = (uint32_t)get_le(&table[MADT_LENGTH], 4u);
-    if (length < LAPISID_MADT_HEADER_SIZE || length > available)
-        return parse_result(report, LAPISID_MADT_TABLE_LENGTH, none, audit);
-    for (i = 0; i < length; ++i)
-        sum = (uint8_t)(sum + table[i]);
-    if (sum != 0)
-        return parse_result(report, LAPISID_MADT_CHECKSUM, none, audit);
-
+    status = check_table(table, available, &length, report);
+    if (status != LAPISID_STATUS_OK)
+        return status;
     status = check_structures(table, length, capacity, &found, report);
     if (status != LAPISID_STATUS_OK)
         return status;

@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), serta pengklasifikasi memory map UEFI dan pengikatannya ke launch
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), pengklasifikasi memory map UEFI dan pengikatannya ke launch, serta snapshot ACPI dan penolakan TPM/IOMMU di launch
 
-Status 2026-12-16, ditambah §9 sampai §20 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §21 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -719,13 +719,13 @@ Yang tidak dibuktikan:
 
 - Panggil `GetNumberOfProcessors` dan pakai `NumberOfProcessors`, yang juga menghitung prosesor disabled. Lalu, dari BSP dan sebelum capture, panggil `GetProcessorInfo` untuk setiap nomor 0..N−1. Entri i adalah ProcessorNumber i, dan capture i diambil di prosesor itu. Prosesor disabled tidak dapat di-capture (`StartupThisAP` mengembalikan `EFI_INVALID_PARAMETER` untuk AP disabled, `MpService.h` §10.2), sehingga platform layer boleh berhenti di situ dengan `UNSUPPORTED`. Fungsi ini sendiri menolak entri disabled apa pun capture-nya.
 - Catat revisi FADT bersama salinan MADT. Arti Online Capable bergantung padanya (§10.2, §10.4), walaupun fungsi ini belum menerimanya.
-- Temukan MADT lewat XSDT dari RSDP di configuration table UEFI, salin byte-nya, lalu parse dengan `lapisid_madt_parse` (§11). Parser menolak:
+- Ambil RSDP dari entri `EFI_ACPI_20_TABLE_GUID` di configuration table UEFI. Salin RSDP, XSDT dan setiap tabel yang dinamai XSDT dalam satu snapshot (§21.6), lalu parse MADT dari salinan itu dengan `lapisid_madt_parse` (§11). Launch memeriksa snapshot itu dan mengikat daftar prosesor ke MADT-nya (§21). Parser menolak:
   - checksum dan panjang header tabel yang salah;
   - struktur yang panjangnya bukan panjang tipenya, panjang di bawah 2, atau struktur yang melewati akhir tabel;
   - tipe yang tidak dimodelkan, termasuk Local SAPIC (07h), GICC (0Bh) dan tipe prosesor atau interrupt controller arsitektur lain;
   - Multiprocessor Wakeup (10h).
   Struktur tipe 0 dan 9 diteruskan ke fungsi ini dalam urutan tabel, dengan ID dan Flags apa adanya.
-- Panggil fungsi ini setelah gate `OK` dengan array capture yang sama, sebelum persiapan VMCB. Saat ini ikatan itu kewajiban pemanggil. Keputusan launch (§9.4) belum menuntut bukti pencocokan.
+- Panggil fungsi ini setelah gate `OK` dengan array capture yang sama, sebelum persiapan VMCB. Sejak §15 launch sendiri menjalankannya di langkah 8, dan sejak §21 sesudah pemeriksaan snapshot ACPI dan pengikatan MADT.
 - **Runtime.** Daftar firmware hanya membuktikan keadaan saat launch. Tulisan ICR guest berisi INIT atau STARTUP tidak boleh mencapai APIC fisik, apa pun destination mode-nya (fisik atau logical), tujuannya (satu APIC ID, himpunan logical, FFh atau FFFF_FFFFh) maupun shorthand-nya (APM Vol. 2 Table 16-4; `vmcb.h`, kewajiban INIT). Pada mode x2APIC, tujuan logical adalah satu cluster berisi hingga 16 ID, dicocokkan lewat LDR yang diturunkan hardware dari x2APIC ID setiap prosesor, termasuk yang tidak di-capture. Satu-satunya INIT yang dikirim runtime adalah INIT miliknya sendiri, dalam mode fisik dan tanpa shorthand, ke ID LP yang di-capture; dengan cara itu LP tersebut menerima INIT guest sebagai #VMEXIT(INIT). IPI NMI dan SMI dari guest, yang juga mengakhiri HLT, juga tidak pernah mencapai ID di luar himpunan capture, dan tidak dikirim dalam bentuk broadcast, logical atau shorthand. Tanpa aturan ini, prosesor yang dihilangkan kedua daftar tetapi ada secara fisik dan sedang diparkir akan berjalan native, di luar LapisID.
 
 ### 10.6 Bukti
@@ -869,7 +869,7 @@ Hasil `OK` menulis `processors[0..processor_count)` dalam urutan tabel, beserta 
 
 Yang tidak dibuktikan:
 
-- **Asal tabel.** Tidak dibuktikan bahwa tabel itu MADT yang diberikan firmware ke OS. Platform layer harus membacanya dari XSDT.
+- **Asal tabel.** Tidak dibuktikan bahwa tabel itu MADT yang diberikan firmware ke OS. Platform layer harus membacanya dari XSDT. Sejak §21 launch memeriksa bahwa MADT itu satu-satunya "APIC" dalam snapshot ACPI berakar RSDP dan XSDT dengan checksum benar, dan bahwa daftar prosesor bukti sama persis dengan strukturnya. Bahwa snapshot itu salinan memori firmware tetap tidak dibuktikan (§21.5).
 - **Kestabilan tabel.** Tidak dibuktikan bahwa OS nanti melihat byte yang sama. Tabel tidak boleh berubah sebelum hand-off ke Windows.
 - **Alamat local APIC.** Alamat dari header atau override dilaporkan tetapi belum dipakai atau dinilai.
 
@@ -886,7 +886,7 @@ Yang tidak dibuktikan:
 ### 11.7 Risiko terbuka
 
 - **MADT lab belum dibaca.** Bila firmware lab memuat tipe yang tidak dimodelkan (misalnya tipe OEM) atau struktur dengan panjang revisi baru, launch ditolak sampai diaudit. Pelonggaran per tipe memerlukan audit firmware lab.
-- **Platform layer belum ada.** Belum ada jalur RSDP → XSDT → MADT, checksum RSDP dan XSDT, maupun salinan tabel ke memori milik LapisID.
+- **Platform layer belum ada.** Belum ada jalur RSDP → XSDT → MADT maupun salinan tabel ke memori milik LapisID. Pemeriksaan checksum RSDP dan XSDT serta pengikatan XSDT → MADT kini ada di sisi host (§21).
 
 ## 12. GATE4-01 (b) — topologi profil v2 (`src/cpu/reference_profile/`, `src/vmm/svm/svm_capability.{h,c}`, `tools/lapisid_reference_profiles.py`)
 
@@ -1302,12 +1302,12 @@ Jadi pemanggil yang memakai capability dari capture lama, atau melewatkan pencoc
 
 ### 15.2 API dan urutan
 
-`lapisid_svm_launch_evidence` (`vmcb.h`) berisi pointer ke profil referensi, capture SVM, capture MTRR, daftar MP services dan struktur prosesor MADT, ditambah jumlah entri kedua daftar firmware. Sejak §20 ia juga membawa memory map UEFI dan potongan perangkat beserta jumlahnya, sehingga ukurannya 72 byte tanpa padding; test mengunci ukuran itu. Entri i kedua array capture adalah LP i, yang di-capture di ProcessorNumber i firmware, dan setiap array berisi sejumlah LP grup.
+`lapisid_svm_launch_evidence` (`vmcb.h`) berisi pointer ke profil referensi, capture SVM, capture MTRR, daftar MP services dan struktur prosesor MADT, ditambah jumlah entri kedua daftar firmware. Sejak §20 ia juga membawa memory map UEFI dan potongan perangkat beserta jumlahnya, dan sejak §21 snapshot ACPI, sehingga ukurannya 80 byte tanpa padding; test mengunci ukuran itu. Entri i kedua array capture adalah LP i, yang di-capture di ProcessorNumber i firmware, dan setiap array berisi sejumlah LP grup.
 
 `check_launch` memakainya dalam tiga langkah baru antara jumlah LP ledger (langkah 6) dan region (kini langkah 10), seperti di §9.4:
 
 - **Langkah 7.** Gate dijalankan ulang atas profil dan capture SVM. Bila gagal, statusnya dikembalikan dan dicatat ke LP yang disebut report gate. Lalu capability hasil gate harus sama dengan capability argumen di setiap field (`AUDIT_REQUIRED`, tanpa LP). Perbandingannya per field, bukan per byte, karena isi padding tidak ditentukan.
-- **Langkah 8.** Capture yang sama dicocokkan dengan kedua daftar firmware (`lapisid_svm_firmware_lp_match`). Status dan LP diambil dari report-nya.
+- **Langkah 8.** Capture yang sama dicocokkan dengan kedua daftar firmware (`lapisid_svm_firmware_lp_match`). Status dan LP diambil dari report-nya. Sejak §21 langkah ini diawali pemeriksaan snapshot ACPI dan pengikatan daftar MADT ke MADT snapshot, keduanya dicatat terhadap LP tidak dikenal.
 - **Langkah 9.** Peta MTRR dibangun dari capability, SYSCFG capture SVM yang sama dan capture MTRR (`lapisid_mtrr_map_build`). Status dan LP diambil dari report-nya. Peta inilah yang diperiksa di langkah 10 dan 11. Sejak §20 langkah ini juga membangun zona DRAM/MMIO dari capture yang sama.
 
 Alasan urutannya:
@@ -1545,7 +1545,7 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
   - **Bentuk range.** Range dibentuk selaras halaman. Potongan dan pemeriksaan cakupan membulatkan alamat MMIO keluar ke 4 KiB.
   - **Prioritas tumpang tindih**, dari yang tertinggi: potongan, CONFIG/PORT_ALIAS, RAM/FIRMWARE_DATA, LEGACY, lalu LOW_MMIO/HIGH_MMIO. Deskriptor bertipe RAM atau NVS di zona MMIO ditolak, tidak diselesaikan.
   - **Keluaran.** Hasilnya entri `lapisid_npt_source_range` yang naik dan disjoint, paling banyak 1024. Entri itu lalu melewati `lapisid_npt_regions_build`, `lapisid_npt_space_required_tables` (paling banyak 65.536), build dan audit.
-  - **Launch.** `check_launch` menjalankan ulang `lapisid_npt_regions_check`, lalu `lapisid_npt_sources_check` atas memory map dan potongan perangkat dari bukti platform (§20), dan mewajibkan x2APIC. Pencocokan catatan dan pemeriksaan izin CONFIG/PORT_ALIAS ditambahkan kelak.
+  - **Launch.** `check_launch` menjalankan ulang `lapisid_npt_regions_check`, lalu `lapisid_npt_sources_check` atas memory map dan potongan perangkat dari bukti platform (§20), menolak tabel perangkat R13 (§21), dan mewajibkan x2APIC. Pencocokan catatan dan pemeriksaan izin CONFIG/PORT_ALIAS ditambahkan kelak.
 - **R13 Penolakan.** Statusnya `AUDIT_REQUIRED`, kecuali disebut lain.
   - **Register zona:** MtrrVarDramEn = 0; register zona atau ECAM yang tidak seragam; IORR dengan V = 1; MCFG di luar jendela MmioCfgBaseAddr yang menyala.
   - **Memory map:**
@@ -1562,9 +1562,10 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
     - tidak ada, tidak bertanda tangan, atau tanpa jendela _CRS;
     - signature XSDT, identitas firmware, daftar sumber non-RAM atau inventaris PCI yang berbeda dari catatan;
     - port Hot-Plug Capable atau host USB4/Thunderbolt yang tidak ada di catatan.
-  - **Perangkat:**
-    - IVRS yang mendeskripsikan IOMMU, sampai tahap IOMMU ada;
-    - TPM2 ada tanpa handler TPM, karena docs/02 §6 melarang passthrough TPM.
+  - **Perangkat** (`UNSUPPORTED`, dicatat terhadap LP tidak dikenal; ditolak `check_launch` di akhir langkah 10 sejak §21):
+    - setiap IVRS, sampai tahap IOMMU ada. Setiap IVRS yang well-formed mendeskripsikan minimal satu IOMMU (48882 §5.2), jadi isinya belum di-parse. DMAR, IORT, RIMT, IOVT dan VIOT juga ditolak, karena mendeskripsikan unit DMA remapping yang tidak dapat dimediasi;
+    - TPM2 atau TCPA tanpa handler TPM, karena docs/02 §6 melarang passthrough TPM;
+    - daftar ini denylist atas signature XSDT. Allowlist menyusul lewat pencocokan signature XSDT persis terhadap catatan platform (di atas).
   - **Ukuran:** lebih dari 1024 region atau 65.536 tabel (`UNSUPPORTED`).
 - **R14 NPF saat runtime.**
   - **Potongan.** Fault di potongan diteruskan ke handler-nya: tulisan CONFIG/PORT_ALIAS ke kebijakan config/port, dan halaman TPM ke handler TPM bila kelak ada.
@@ -1620,9 +1621,9 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
   - MSRPM semua FFh;
   - AVIC Enable dan V_INTR_MASKING bernilai 0;
   - pencocokan daftar LP firmware yang menerima entri MADT tipe 9.
-- **Yang ditambahkan pada potongan pengikatan berikutnya:**
-  - **(g)** Capture dengan EXTD = 1 tetapi tanpa tabel IVRS memberi `AUDIT_REQUIRED`, sampai validasi native atas konfigurasi persis itu tercatat.
-  - **(h)** APIC_BASE setiap LP, tipe entri MADT, serta keberadaan IVRS dan tipe IVHD-nya dicatat sebagai bukti launch.
+- **Yang ditambahkan kemudian:**
+  - **(g)** Capture dengan EXTD = 1 tetapi tanpa tabel IVRS memberi `AUDIT_REQUIRED`, sampai validasi native atas konfigurasi persis itu tercatat. Ditunda ke potongan catatan platform, di langkah 11 sesudah pemeriksaan mode x2APIC (§21.4 J12). Selama launch menolak setiap IVRS (R13), menerapkan (g) sekarang tidak menyisakan satu pun konfigurasi yang dapat diluncurkan, kecuali lewat penanda validasi tanpa autentikasi. Sampai itu, platform x2APIC tanpa IVRS lolos launch (§21.5).
+  - **(h)** Selesai di §21. APIC_BASE setiap LP ada di capture MTRR (langkah 9), tipe entri MADT di byte MADT snapshot ACPI (langkah 8), dan keberadaan IVRS di inventaris snapshot. Tipe IVHD tidak dibaca, karena setiap IVRS ditolak.
 - **Relaksasi §10.7** untuk entri ganda tipe 0/tipe 9 baru diterapkan setelah pemilik meninjau capture x2APIC pertama.
 
 **Aturan runtime.**
@@ -1789,15 +1790,15 @@ AVIC tetap ditolak.
 
 - **IOMMU ada di jalur kritis.** Tiga aturan bertemu di sini:
   - Keputusan 2 mewajibkan IOMMU menyala (panduan AMD, belum diverifikasi untuk AM4).
-  - Keputusan 1 menolak launch selama IVRS mendeskripsikan IOMMU dan tahap IOMMU belum ada.
-  - Aturan (g) menolak x2APIC tanpa IVRS sampai divalidasi.
+  - Keputusan 1 menolak launch selama IVRS mendeskripsikan IOMMU dan tahap IOMMU belum ada. Sejak §21 launch menolak setiap IVRS di akhir langkah 10 (`UNSUPPORTED`).
+  - Aturan (g) menolak x2APIC tanpa IVRS sampai divalidasi. Aturan itu ditunda ke catatan platform (§16.3, §21.4 J12).
 
   Jadi setiap konfigurasi x2APIC ditolak sampai salah satu dari dua hal ini terpenuhi:
   - tahap IOMMU sudah ada, yang memediasi IOMMU milik guest dan memotong ruang registernya (R11);
   - validasi native dengan persetujuan pemilik membuktikan bahwa Windows tetap di x2APIC tanpa interrupt remapping. Hanya dengan validasi itu konfigurasi tanpa IVRS boleh diluncurkan.
 
   Penolakan ini fail-closed, bukan kegagalan diam-diam. Kecuali validasi itu berhasil, tahap IOMMU berada di jalur kritis menuju VMRUN pertama di lab.
-- **TPM.** Launch ditolak selama TPM2 ada tanpa handler TPM.
+- **TPM.** Launch ditolak selama TPM2 atau TCPA ada tanpa handler TPM. Sejak §21 `check_launch` sendiri yang menolaknya (`UNSUPPORTED`).
 - **ECAM dan halaman alias port** mengikuti keputusan §8.8 (pilihan A, 2026-12-17, §18): jendela ECAM dan halaman ACPI MMIO FCH hanya READ, dan tulisan ke keduanya mengikuti kebijakan port yang sama (R9, R10).
 - **Capture bersama.** TOP_MEM, IORR dan C001_0058h diperlukan oleh D1 R2/R3 maupun oleh D3 S2.
 - **Lantai MSRPM.** Baca MTRR masuk lantai (D3 R5).
@@ -1839,10 +1840,10 @@ Langkah 1 sampai 3 tidak menunggu pemilik.
 1. **Capture register zona.** Tambahkan TOP_MEM dan IORR, lalu periksa MtrrVarDramEn, keseragaman dan IORR V = 0, dan tetapkan batas zona DRAM/MMIO (R2 per LP, R3). C001_0058h menunggu PPR 56214. Selesai host-side di §17.
 2. **Lantai MSRPM untuk baca MTRR** (D3 R5). Selesai di §17.7.
 3. **Pengklasifikasi memory map.** Memory map dipetakan menjadi range sumber untuk RAM, FIRMWARE_DATA, LEGACY dan LOW_MMIO, ditambah potongan yang tidak bergantung pada catatan platform. Penolakan memory map R13 termasuk di sini. Selesai host-side di §19; pengikatannya ke launch di §20.
-4. **Format catatan platform dan pencocokannya.** Data nyatanya butuh tindakan pemilik 2–4, tetapi formatnya dapat diuji dengan data sintetis.
+4. **Format catatan platform dan pencocokannya.** Data nyatanya butuh tindakan pemilik 2–4, tetapi formatnya dapat diuji dengan data sintetis. Potongan ini juga membawa aturan (g) (§16.3) dan pencocokan signature XSDT persis (R13). Snapshot ACPI yang akan dicocokkan sudah diperiksa launch sejak §21.
 5. **CONFIG dan PORT_ALIAS**, setelah PPR 56214 diperiksa. §8.8 sudah diputuskan (A, §18), jadi keduanya hanya READ.
 6. **Handler bayangan MTRR (D3).** Butuh EVENTINJ #GP(0) di `check_control` dan jalur fatal runtime.
-7. **Tahap IOMMU**, yang berada di jalur kritis (§16.5).
+7. **Tahap IOMMU**, yang berada di jalur kritis (§16.5). Tahap ini tidak boleh melonggarkan penolakan IOMMU launch (§21) sebelum pencocokan catatan dengan aturan (g) ada.
 
 ### 16.8 Yang belum diverifikasi
 
@@ -2225,7 +2226,7 @@ Yang tidak dibuktikan:
 - **Peta GCD (R2).** Aperture PCI 64-bit ada di peta GCD, bukan di `GetMemoryMap`, jadi lolos langkah ini. Guest berhenti pada akses pertamanya di sana (R14), alih-alih launch menolaknya (R8). Pada sampel AM4 publik dengan 5700X, jendela root 64-bit [10_2000_0000h, 80_0000_0000h) dan BAR 0 GPU di 7C_0000_0000h tidak ada di memory map.
 - **Memori yang belum diuji.** Di snapshot, memori itu ReservedMemoryType, jadi FIRMWARE_DATA. Bila alokasi sesudah snapshot tidak menemukan memori bebas di bawah batasnya, atau mengalokasikan alamat di dalamnya, DXE core menjadikannya ConventionalMemory. Kode yang dimuat Windows di sana menghentikan guest pada fetch pertama. Ini masalah liveness, bukan keamanan.
 - **Reserved milik LapisID dan milik firmware.** Langkah 8 tidak dapat membedakan keduanya. Platform layer hanya menyerahkan range miliknya sendiri.
-- **Pembaca TPM2, _CRS dan IVRS** belum ada, begitu pula penolakan perangkat R13. Sampai handler TPM dan tahap IOMMU ada, launch wajib menolak platform dengan tabel TPM2 (E4) atau dengan IVRS yang mendeskripsikan IOMMU, apa pun potongan yang diberikan.
+- **Pembaca TPM2, _CRS dan IVRS** belum ada. Penolakan perangkat R13 ada sejak §21: `check_launch` menolak platform yang snapshot ACPI-nya menamai tabel TPM atau deskripsi IOMMU, apa pun potongan yang diberikan.
 - **HIGH_MMIO (R8), CONFIG (R9) dan PORT_ALIAS (R10)** belum dibangun. R9 kelak wajib menolak jendela ECAM yang menyentuh zona DRAM.
 - **Launch.** Sejak §20, `check_launch` menjalankan `lapisid_npt_sources_check`. Platform layer yang mengisi buktinya dari firmware belum ada.
 
@@ -2235,7 +2236,7 @@ Yang tidak dibuktikan:
 - Ambil snapshot setelah alokasi terakhir LapisID (R1), dan serahkan hanya range Reserved milik LapisID sebagai ledger.
 - Alokasikan halaman ledger, termasuk salinan image residen, sebagai EfiReservedMemoryType di zona DRAM (K5, K8).
 - Turunkan potongan perangkat dari control area CRB, register CMD/RSP-nya, setiap memori _CRS perangkat TPM, dan setiap basis IVHD dengan ukuran 512 KiB (K1).
-- Tolak TPM2, dan IVRS yang mendeskripsikan IOMMU, sampai handler-nya ada (§16.5, E4).
+- Serahkan snapshot ACPI (§21.6). Penolakan TPM2 dan IVRS kini dilakukan `check_launch` (§21), bukan platform layer.
 
 ### 19.7 Pengikatan `check_launch`
 
@@ -2282,7 +2283,7 @@ Sekarang tabel yang dipublikasikan setiap LP hanya mencapai byte yang diklasifik
 
 ### 20.2 Perubahan
 
-- **Bukti** (`lapisid_svm_launch_evidence`, 72 byte tanpa padding) mendapat `descriptors`, `device_cuts`, `descriptor_count` dan `device_cut_count`. Deskriptornya memory map UEFI yang sudah diurutkan, dan potongan perangkatnya range yang diturunkan platform layer (§19.2, §19.6). `device_cuts` boleh NULL hanya bila jumlahnya 0.
+- **Bukti** (`lapisid_svm_launch_evidence`, 72 byte tanpa padding; 80 sejak §21) mendapat `descriptors`, `device_cuts`, `descriptor_count` dan `device_cut_count`. Deskriptornya memory map UEFI yang sudah diurutkan, dan potongan perangkatnya range yang diturunkan platform layer (§19.2, §19.6). `device_cuts` boleh NULL hanya bila jumlahnya 0.
 - **Langkah 2.** `descriptors` NULL, atau `device_cuts` NULL dengan jumlah bukan nol, ditolak `INVALID_ARGUMENT` sebelum grup diperiksa.
 - **Langkah 9.** Sesudah peta MTRR, zona DRAM/MMIO dibangun dari capture yang sama (`lapisid_memory_zones_build`). Penolakannya dicatat terhadap LP yang dinamai laporannya.
 - **Langkah 10.** Sesudah `lapisid_npt_regions_check`, `lapisid_npt_sources_check` dijalankan atas `space->regions` dengan zona dan peta itu, ledger, serta memory map dan potongan perangkat dari bukti. Penolakannya dicatat terhadap `LAPISID_LP_INDEX_UNKNOWN`.
@@ -2334,6 +2335,151 @@ Sekarang tabel yang dipublikasikan setiap LP hanya mencapai byte yang diklasifik
 ### 20.6 Yang belum
 
 - **Platform layer** yang mengisi bukti dari firmware: `GetMemoryMap`, RDMSR TOP_MEM/TOP_MEM2/IORR per LP, serta potongan perangkat dari TPM2, _CRS dan IVRS.
-- **Penolakan TPM2 dan IVRS.** Launch belum menolak platform dengan tabel TPM2 (E4) atau IVRS yang mendeskripsikan IOMMU (§19.5), karena bukti belum membawa tabel ACPI selain prosesor MADT. Sampai penolakan itu ada, pemanggil wajib menolak platform seperti itu sebelum melepas LP mana pun (`vmcb.h` langkah 10). Penolakannya potongan berikutnya.
+- **Penolakan TPM2 dan IVRS.** Selesai di §21.
 - **HIGH_MMIO, CONFIG dan PORT_ALIAS** (§19.5). Sampai ketiganya ada, launch menolak deskriptor MMIO di atas TOP_MEM2 di luar lubang HyperTransport, dan LOW_MMIO hanya READ.
 - **Test memakai dua LP**, seperti §19.9.
+
+## 21. Langkah 4 (desain B) — snapshot ACPI dan penolakan TPM/IOMMU di launch (`src/firmware/acpi/acpi_tables.{h,c}`, `src/firmware/acpi/madt.{h,c}`, `src/vmm/svm/vmcb.{h,c}`)
+
+Status 2026-12-17: **host-side saja.** Bagian ini menutup butir "Penolakan TPM2 dan IVRS" di §20.6. Tidak ada pembacaan tabel ACPI firmware, RDMSR, atau NPT yang dipublikasikan. Keputusan desainnya didelegasikan pemilik (§14.1) dan dicatat di §21.4. Tidak ada yang memerlukan tindakan pemilik sekarang.
+
+### 21.1 Celah yang ditutup
+
+Sebelumnya `check_launch` tidak melihat tabel ACPI selain daftar prosesor MADT, dan daftar itu pun tidak terikat ke byte tabel mana pun. Kontrak `vmcb.h` langkah 10 menyerahkan penolakan TPM2 dan IVRS kepada pemanggil (§20.6). Akibatnya:
+
+- platform dengan TPM (E4: fTPM tetap menyala, belum ada handler TPM) atau dengan IOMMU yang tidak dimediasi dapat lolos launch bila pemanggil lupa menolaknya;
+- daftar MADT yang dinilai `lapisid_svm_firmware_lp_match` dapat berbeda dari MADT yang kelak dibaca Windows, tanpa ada pemeriksaan yang melihatnya (§11.5 "Asal tabel").
+
+Sekarang `check_launch` sendiri yang menolak:
+
+- snapshot ACPI yang tidak membentuk satu himpunan tabel berakar RSDP dan XSDT, dengan checksum yang benar dan tepat satu MADT;
+- daftar prosesor MADT di bukti yang tidak sama persis dengan struktur prosesor MADT di snapshot itu;
+- platform yang snapshot-nya menamai tabel antarmuka TPM atau deskripsi IOMMU.
+
+### 21.2 Bukti dan API
+
+- **Bukti** (`lapisid_svm_launch_evidence`, kini 80 byte tanpa padding) mendapat pointer `acpi` ke `lapisid_acpi_snapshot`: salinan RSDP (`rsdp`, `rsdp_length`) dan array `lapisid_acpi_table` (`tables`, `table_count`). Record 0 adalah XSDT. Record j adalah tabel yang dinamai entri XSDT bukan-nol ke-j. Setiap record membawa byte salinan, alamat fisik asal salinan, panjang salinan, dan satu word reserved yang harus 0.
+- **`lapisid_acpi_snapshot_check`** (`acpi_tables.{h,c}`, modul baru bergaya `madt.c`) memeriksa snapshot dan, bila `OK`, mengembalikan inventaris `{madt, tpm, iommu}`: indeks MADT, indeks tabel TPM pertama dan indeks deskripsi IOMMU pertama, atau `LAPISID_ACPI_INDEX_NONE`. Laporan opsionalnya memuat alasan (17 nilai) dan indeks tabel.
+- **`lapisid_madt_check`** (`madt.{h,c}`) membuktikan bahwa daftar prosesor bukti sama persis dengan struktur tipe 00h dan 09h MADT itu, berurutan, per field (tipe, ID, flags). Fungsi ini berjalan tanpa buffer: ia memakai langkah 2 dan 3 yang sama dengan `lapisid_madt_parse` (header dan struktur, kapasitas `LAPISID_MADT_PROCESSOR_MAX`), lalu membandingkan sambil berjalan. Alasan baru: `LAPISID_MADT_PROCESSORS_MISMATCH` (11, `AUDIT_REQUIRED`). `lapisid_madt_parse` kini memakai fungsi langkah 2 yang sama (`check_table`), tanpa perubahan perilaku.
+- **Sumber layout:** ACPICA a918446f (`actbl.h`, `acconfig.h`, `tbutils.c`, `utascii.c`, `actbl1-3.h`), AMD 48882 rev 3.10 §5.2, dan TCG ACPI 1.4 rev 15. Spesifikasi ACPI dan UEFI sendiri tidak dapat dibaca (HTTP 403), jadi layout diambil dari ACPICA dan EDK2, seperti `madt.h`.
+
+### 21.3 Urutan
+
+`lapisid_acpi_snapshot_check`, kegagalan pertama menang:
+
+1. laporan yang tumpang tindih dengan input mana pun atau dengan inventaris: `INVALID_ARGUMENT`, tanpa tulisan;
+2. argumen: snapshot, `rsdp`, `tables` atau inventaris NULL; `table_count` 0 atau di atas 257; inventaris yang tumpang tindih dengan input; lalu record tanpa byte atau dengan reserved bukan nol, dengan indeksnya (`INVALID_ARGUMENT`);
+3. RSDP: `rsdp_length` di bawah 20; signature "RSD PTR "; checksum 20 byte; Revision 0 (ACPI 1.0, `UNSUPPORTED`) atau selain 2; `rsdp_length` dan Length tepat 36; checksum 36 byte; Reserved 33–35 nol; XsdtAddress bukan nol dan sama dengan alamat record 0;
+4. XSDT: panjang record minimal 36; signature "XSDT"; Length sama dengan panjang record dan checksum benar; minimal satu entri utuh; paling banyak 256 entri, termasuk entri nol (`UNSUPPORTED`); jumlah entri bukan nol sama dengan `table_count − 1`;
+5. setiap entri bukan nol, berurutan: alamatnya alamat record-nya; panjang minimal 36; signature "FACS" atau "S3PT" ditolak (`TABLE_SIGNATURE`, J16); Length dan checksum; signature valid menurut `AcpiUtValidNameChar`; "APIC" kedua ditolak (`MADT_REPEATED`);
+6. tidak ada "APIC": `MADT_MISSING`.
+
+Semua penolakan selain yang disebut berstatus `AUDIT_REQUIRED`. Inventaris hanya ditulis bila `OK`.
+
+Di `check_launch`, nomor langkah tidak berubah (§20.2):
+
+- **Langkah 2** juga menolak `acpi`, `acpi->rsdp` atau `acpi->tables` yang NULL (`INVALID_ARGUMENT`). Jumlah di snapshot dinilai pemeriksaan yang membacanya, bukan langkah 2 (seperti T2 di §20.5).
+- **Langkah 8** kini diawali `lapisid_acpi_snapshot_check`, lalu `lapisid_madt_check` atas MADT yang ditemukan inventaris, baru kemudian `lapisid_svm_firmware_lp_match`. Kedua pemeriksaan ACPI dicatat terhadap `LAPISID_LP_INDEX_UNKNOWN`, karena menilai platform.
+- **Langkah 10** diakhiri, sesudah `lapisid_npt_sources_check`, dengan penolakan platform yang inventarisnya memuat tabel TPM atau deskripsi IOMMU (`UNSUPPORTED`, LP tidak dikenal).
+
+### 21.4 Keputusan delegasi (J1–J16)
+
+Rancangan dipilih lewat panel tiga desain independen dan penilai (skor 8,4 untuk desain record-ready, dengan cangkokan dari desain minimal dan rule-complete). Prefiks J dipakai karena M sudah dipakai untuk mutan (§9, §11) dan untuk temuan docs/08.
+
+| ID | Keputusan | Alasan |
+|---|---|---|
+| J1 | Bukti membawa snapshot ACPI mentah (RSDP, XSDT, setiap tabel yang dinamainya, dengan alamat asal), dan kode yang diuji host memvalidasinya | Penolakan hanya membaca byte yang dilindungi checksum dan terikat ke XSDT dan RSDP. Daftar signature yang dibuat platform layer tidak terikat ke apa pun. Catatan platform, handler TPM dan tahap IOMMU kelak butuh byte yang sama |
+| J2 | Snapshot dan `madt_check` membuka langkah 8; penolakan perangkat menutup langkah 10; tanpa penomoran ulang | Pemeriksaan integritas mendahului konsumen pertama daftar MADT (L1). Penolakan konfigurasi datang sesudah semua pemeriksaan integritas (L2). Rujukan "langkah 10" dan "langkah 11" tetap berlaku |
+| J3 | Penolakan perangkat `UNSUPPORTED` di LP tidak dikenal; R13 "Perangkat" diubah agar menyebut status itu | Konvensi kode: konfigurasi well-formed yang tidak ditangani LapisID (wakeup mailbox, MP disabled, Online Capable, xAPIC) adalah `UNSUPPORTED`. `AUDIT_REQUIRED` untuk bukti yang bertentangan |
+| J4 | Tolak setiap TPM2, TCPA, IVRS, DMAR, IORT, RIMT, IOVT dan VIOT; IVRS belum di-parse | TCPA juga antarmuka TPM (docs/02 §6). Menurut 48882 §5.2 setiap IVRS yang well-formed mendeskripsikan minimal satu IOMMU. Deskripsi lain mendeskripsikan unit DMA remapping yang juga tidak dapat dimediasi |
+| J5 | Entri XSDT nol dilewati; entri bukan nol ke-j mengikat record j; kapasitas 256 menghitung semua entri | ACPICA melewati entri NULL. Kapasitas membatasi kedua loop |
+| J6 | Hanya RSDP Revision 2 dengan Length 36; Revision 0 `UNSUPPORTED`, lainnya `AUDIT_REQUIRED` | Fail-closed untuk revisi yang tidak dikenal. LapisID hanya membaca XSDT, yang juga dipilih Windows |
+| J7 | Checksum wajib untuk RSDP, XSDT dan setiap tabel | Checksum satu-satunya pelindung byte signature yang dibaca penolakan terhadap salinan yang salah baca. ACPICA hanya memberi peringatan; itu dicatat sebagai risiko liveness |
+| J8 | Aturan bentuk nama `AcpiUtValidNameChar` untuk setiap tabel | Menurunkan peluang header salah baca lolos tanpa terklasifikasi |
+| J9 | Tepat satu "APIC" | MADT ganda membuat pengikatan prosesor ambigu. Tabel perangkat tidak butuh aturan keunikan karena keberadaannya saja sudah ditolak |
+| J10 | `lapisid_madt_check` mengikat daftar ke MADT snapshot secara streaming | Hitung ulang, bukan percaya (L1). Buffer `LAPISID_MADT_PROCESSOR_MAX` entri akan butuh frame 96 KiB |
+| J11 | Inventaris `{madt, tpm, iommu}`, indeks pertama tiap kelas | Bentuk terkecil yang dibutuhkan keputusan, dan indeksnya dapat diperoleh lewat run ulang (L5) |
+| J12 | Aturan (g) ditunda ke potongan catatan platform, di langkah 11 sesudah pemeriksaan mode x2APIC. Aturan (h) dianggap selesai | (g) sekarang akan menyisakan nol konfigurasi yang dapat diluncurkan, atau jalan keluar tanpa autentikasi. (h): APIC_BASE ada di capture MTRR (langkah 9), tipe entri MADT di byte MADT snapshot (langkah 8), keberadaan IVRS di inventaris |
+| J13 | Kewajiban platform layer: RSDP dari entri `EFI_ACPI_20_TABLE_GUID`; salin RSDP dan setiap tabel yang dinamai XSDT dalam satu snapshot, selambat mungkin, ke memori milik LapisID; `madt_processors` dari salinan MADT yang sama | Langkah 8 harus membaca satu himpunan yang beku. Pointer ke memori ACPI firmware dapat berubah oleh callback boot services |
+| J14 | Laporan tidak diteruskan; `check_launch` memberi NULL ke kedua pemeriksaan ACPI | L5: catatan grup hanya memuat LP dan status |
+| J15 | Keputusan ini dicatat sebagai J1–J16 | Menghindari ambiguitas dengan nomor mutan |
+| J16 | FACS dan S3PT yang dinamai XSDT ditolak berdasarkan signature, sesudah pemeriksaan panjang minimal dan sebelum Length dan checksum (`TABLE_SIGNATURE`). Diputuskan sesudah review (§21.7) | Keduanya tabel tanpa checksum: ACPICA memeriksanya tanpa checksum (`utcksum.c` `AcpiUtVerifyChecksum`), dan XSDT tidak menamai keduanya (FADT menamai FACS, FPDT menamai S3PT). Sebelumnya hasilnya bergantung pada jumlah byte salinan: ditolak `TABLE_CHECKSUM`, atau lolos sebagai tabel tanpa kelas bila jumlahnya kebetulan 0 (temuan F2/DG5). Menolak lebih dulu membuat hasilnya deterministik dan tetap fail-closed. Tabel tanpa checksum lain masih bergantung pada jumlah byte-nya, dan kontrak menyebutnya |
+
+Satu penyimpangan dari rancangan penilai, diputuskan saat implementasi: pemeriksaan tumpang tindih menghitung array record dalam `table_count` entri utuh, juga di atas batas 257 (konvensi `madt.c`). Hanya penelusuran byte tabel yang dibatasi ke 257 record pertama, yaitu record yang dibaca pemeriksaan. Jadi laporan di record ke-258 dari hitungan yang terlalu besar ditolak tanpa tulisan, bukan ditulis.
+
+### 21.5 Yang dibuktikan dan yang tidak
+
+`OK` dari `check_launch` kini juga berarti:
+
+- salinan ACPI di bukti membentuk satu himpunan berakar RSDP Revision 2 dan XSDT, dengan checksum benar, nama tabel valid, tanpa FACS atau S3PT, dan tepat satu MADT;
+- daftar prosesor yang dinilai pencocokan daftar firmware sama persis dengan struktur prosesor MADT itu;
+- snapshot tidak menamai TPM2, TCPA, IVRS, DMAR, IORT, RIMT, IOVT atau VIOT.
+
+Yang tidak dibuktikan:
+
+- **Asal salinan.** Tidak dibuktikan bahwa salinan sama dengan memori firmware atau dengan tabel yang kelak dilihat Windows. Tabel yang dipasang sesudah snapshot (misalnya saat ExitBootServices), SSDT yang dimuat AML, tabel yang hanya ada di RSDT, dan perangkat yang hanya dideskripsikan di namespace (misalnya TPM MSFT0101) tidak dinilai. Pengikatan jumlah, alamat, checksum dan nama mengurangi risiko ini, tetapi tidak menghapusnya. Pengikatan ke catatan platform bertanda tangan adalah aturan (g) potongan berikutnya.
+- **Denylist dan namespace.** Penolakan hanya melihat signature tabel yang dinamai XSDT. Tidak terlihat: TPM atau IOMMU yang hanya dideskripsikan namespace ACPI (DSDT atau SSDT, misalnya MSFT0101 atau PNP0C31), yang memakai signature yang tidak didefinisikan ACPICA a918446f, atau yang tabelnya dipasang sesudah snapshot. Kontrak `acpi_tables.h` dan `vmcb.h` langkah 10 kini menyebutnya (temuan DG3). Tabel masa depan dengan signature baru lolos sampai pencocokan signature XSDT persis terhadap catatan platform ada (R13 "Catatan platform").
+- **Isi IVRS dan TPM2.** Tidak di-parse. Setiap kehadiran ditolak.
+- **Aturan (g).** Sampai potongan catatan platform, platform x2APIC tanpa tabel TPM dan tanpa deskripsi IOMMU lolos `check_launch`. Guest yang keluar dari x2APIC kelak dihentikan aturan APIC_BASE runtime; runtime itu belum ada. Begitu (g) ada, kasus `OK` fixture di `test_vmcb_check_launch_acpi` (x2APIC di kedua LP, tanpa deskripsi IOMMU, tanpa catatan validasi native) harus menjadi `AUDIT_REQUIRED`. Komentar test itu kini menyebutnya (temuan F9/DG4).
+
+### 21.6 Kewajiban platform layer
+
+- Ambil RSDP dari entri `EFI_ACPI_20_TABLE_GUID` (8868e871-e4f1-11d3-bc22-0080c73c8881) di configuration table UEFI, bukan dari entri ACPI 1.0.
+- Salin RSDP, XSDT dan setiap tabel yang dinamai entri XSDT bukan nol, sekali dan selambat mungkin (R1), ke memori milik LapisID. Catat alamat fisik asal setiap salinan.
+- Parse `madt_processors` dari salinan MADT yang sama dengan `lapisid_madt_parse`.
+- Jangan mengubah salinan sampai `check_launch` selesai. Apakah salinan disimpan lebih lama, misalnya untuk handler TPM atau tahap IOMMU, belum diputuskan (§21.8).
+
+### 21.7 Bukti
+
+- **Test.** `REQUIRE` naik dari 3249 ke 3498. Yang diuji:
+  - `lapisid_acpi_snapshot_check`: fixture tujuh record (`acpi_test_inputs`) yang dibangun byte demi byte dari layout ACPICA, dengan nama OEM dan creator sintetis. Mencakup entri nol di awal, tengah, akhir dan seluruhnya; 256 entri `OK` dan 257 `UNSUPPORTED`; jumlah record kurang dan lebih; setiap argumen NULL dan setiap record cacat; RSDP (panjang, Revision 0, 1, 3 dan FFh, Length 35, 37, 124h dan 01000024h, setiap byte signature, checksum terpisah, Reserved, XsdtAddress 0 dan bit 0, 32, 63); XSDT (panjang, signature, Length, termasuk Length yang hanya berbeda di byte 5, 6 atau 7, checksum byte terakhir, 36, 43 dan 48 byte); setiap tabel (alamat, panjang, Length, juga di byte tinggi saja, checksum, urutan di dalam tabel dan antar tabel); karakter nama di setiap posisi, termasuk batas setiap rentang dan '!' hanya di posisi 3; "APIC" kedua, tidak ada, pertama dan terakhir; kedelapan signature perangkat di awal dan akhir, dua dari satu kelas, dua kelas sekaligus, near-miss dan signature lain; serta tumpang tindih laporan dan inventaris dengan setiap input, di kedua ujungnya, dan batas penelusuran byte tabel pada hitungan UINT32_MAX (laporan di byte record 256 ditolak tanpa tulisan, di byte record 257 tidak dibaca). Sesudah review juga: lebar 8 byte setiap alamat (entri di 2_0000_0000h dengan dword rendah nol dan di 7FF0_5000h dengan dword tinggi nol, bit 40 dan 63 di byte RSDP dan XSDT sendiri, bukan hanya di record); FACS dan S3PT dengan checksum benar dan rusak, dengan panjang record yang bukan Length-nya, 35 byte, dan near-miss satu byte di setiap posisi; tabel 36 byte yang hanya header (lolos) dan XSDT 36 byte (sampai ke signature); serta urutan yang statusnya sama: record cacat berindeks terendah, Reserved sebelum XsdtAddress, checksum XSDT sebelum entri sebagian, kapasitas sebelum hitungan yang juga salah, dan `rsdp_length` 20 yang tidak membaca byte 20 ke atas;
+  - `lapisid_madt_check`: setiap field setiap entri, satu entri kurang (dengan slot berikutnya benar) dan lebih, urutan tertukar, wakeup dan checksum sebelum daftar, tanpa prosesor, hitungan `LAPISID_MADT_PROCESSOR_MAX` dan satu lebih, NULL, dan tumpang tindih laporan. Selain itu setiap tabel yang ditolak test parser juga ditolak `madt_check` dengan cara yang sama, dan setiap daftar yang diberikan parse `OK` diterima, serta ditolak bila satu entri kurang atau lebih;
+  - launch: fixture snapshot (FACP, MADT dari daftar bukti, HPET); tiga lubang NULL baru (`acpi`, `rsdp`, `tables`), masing-masing untuk grup VMX dan SVM; enam penolakan snapshot; hitungan 0 dengan grup VMX (bukan langkah 2); urutan pemeriksaan capability (langkah 7) sebelum snapshot (revisi SVM berbeda dengan RSDP ACPI 1.0: `AUDIT_REQUIRED`, bukan `UNSUPPORTED`); empat penolakan pengikatan, termasuk struktur tipe 9 di daftar di tempat tipe 0 di MADT dan struktur prosesor absen yang hanya ada di MADT, keduanya lolos pencocokan daftar firmware sendiri; MADT yang dinamai pertama; delapan tabel perangkat dan satu SSDT; enam pasangan urutan; varian space 1–8 dengan TPM2; serta xAPIC dengan TPM2 (urutan keduanya tidak teramati). Kasus daftar firmware 4–6 kini membangun ulang MADT snapshot dari daftar yang diubah.
+- **Stack**, -O1 x86-64:
+  - frame `check_launch` 2432 byte (GCC 13.2) dan 2392 (Clang 16, juga target MSVC), naik 16 byte;
+  - rantai terdalam lewat `lapisid_mtrr_map_build`, 5912 byte;
+  - lewat `lapisid_npt_sources_check` 3704 (GCC), 3416 (Clang) dan 3432 (MSVC);
+  - lewat `lapisid_acpi_snapshot_check` 2680, 2536 dan 2536; lewat `lapisid_madt_check` 2728, 2576 dan 2576;
+  - tidak ada frame yang mencapai 4 KiB.
+- **Review.** Workflow empat dimensi: modul ACPI, `madt_check` dan launch, kecukupan test, dan celah desain. Setiap dimensi diverifikasi secara adversarial. Hasilnya 24 temuan: 22 terkonfirmasi dan 2 dibantah.
+  - Yang dibantah: kata "not read" di kontrak `acpi_tables.h` (modul ACPI F1), yang mengikuti konvensi `madt.h` untuk field header yang dijumlahkan checksum tetapi tidak ditafsirkan; dan DG6, komentar "recomputed rather than trusted" di `vmcb.c`, yang dimaknai `vmcb.h` dengan benar.
+  - Tidak ada temuan yang membuat penolakan TPM/IOMMU dapat dilewati pada input yang sesuai kontrak. Fuzzing diferensial seorang reviewer terhadap model independen yang ditulis dari teks `acpi_tables.h` (sekitar 4,8 juta kasus, 12 seed, GCC -O1 dan Clang -O2) tidak menemukan satu pun selisih status, alasan, indeks, inventaris, atau imutabilitas input.
+  - Diperbaiki di kode: F2/DG5. Hasil untuk FACS bergantung pada jumlah byte salinan, jadi sekarang ditolak lebih dulu (J16).
+  - Diperbaiki di test:
+    - ML-T1/F7: urutan langkah 7 (`capability_equal`) terhadap snapshot tidak teramati. Mutan O1/O1b bertahan di kedua compiler.
+    - Test F1: lebar 8 byte setiap alamat. Delapan mutan bertahan.
+    - Test F8: kasus 0 loop pengikatan tidak dapat mengamati `madt_check`, karena pencocokan daftar firmware sudah menolak bit 31 flags lebih dulu. Probe dengan `madt_check` dihapus dan loop dipotong ke kasus 0: stage lolos sampai pasangan urutan berikutnya, tree mati di kasus 0.
+    - Test F2, F4, F6 dan F10 (tiga urutan yang statusnya sama).
+    - F3 dan F5 sudah ditutup test run 25b.
+  - Diperbaiki di dokumen:
+    - §21 ditulis (ML-D1/DG2) dan R13 diperbarui (ML-D2/DG1);
+    - komentar `npt_sources.h` (ML-C1);
+    - §15.2, §19.5, §19.6, §20.6, CHECKPOINT dan PROGRESS (ML-D3);
+    - komentar aturan (g) di test (ML-D4/F9/DG4);
+    - titik buta namespace di kontrak (DG3).
+- **Uji mutasi** (`lapisid-work/round17/mutation/run25-slicec-*`, `run25b-slicec-*` dan `run26-slicec-*`; prediksi setiap run ditulis sebelum run-nya; analisis di `run25-slicec-analysis.txt`):
+  - Run 25, 107 mutan atas `acpi_tables.c` (A), `madt.c` (D) dan `vmcb.c` (C): verdict Clang 16.0.6 dan GCC 13.2.0 identik. 102 mati, 100 di antaranya oleh `REQUIRE` dan 2 oleh crash dereferensi NULL yang diprediksi (D13, C01), tanpa timeout. Kelima yang bertahan persis yang diprediksi: A29, A29b dan A51 (celah test) serta C11 dan C22 (ekuivalen).
+  - Satu mutan urutan, C21 (penolakan perangkat sesudah loop per-LP), ternyata cacat bentuk karena kesalahan alat: bloknya masuk ke dalam `if` terakhir loop, sehingga setiap launch ditolak di LP 0. Verdict run 25-nya tidak dihitung. C21 dibangun ulang dan mati di kasus yang diprediksi di kedua compiler.
+  - Run 25b: dua mutan baru untuk batas penelusuran byte, A51b (256 record) dan A51c (258), bertahan pada test sebelum penutupan di kedua compiler. Jadi ada lima celah nyata. Test penutupnya (Length yang hanya berbeda di byte 5, 6 atau 7, dan hitungan UINT32_MAX dengan laporan di byte record 256 dan 257) mematikan kelimanya di kedua compiler, di kasus yang diprediksi.
+  - Mutan yang mati di kasus lebih awal daripada yang diprediksi, lewat jalur yang sama: A30a (fixture sendiri memuat "APIC" dan "ASF!"), A28 (kasus XSDT berjalan sebelum kasus tabel), serta D06, D07, D09 dan D15 (pemeriksaan silang `madt_parses_in` berjalan sebelum `test_madt_check`).
+  - Run 26 (review): 27 mutan baru. R01–R16 adalah mutan para reviewer yang dipindahkan ke alat ini, R20–R30 untuk aturan FACS/S3PT.
+    - Pada test lama, R01–R16 bertahan di Clang dan GCC, sesuai prediksi.
+    - Pada test baru, seluruh 136 mutan dijalankan: verdict kedua compiler identik, 134 mati, dan hanya C11 dan C22 yang tersisa.
+    - Setiap mutan R mati di baris yang diprediksi, kecuali R25 (perbandingan tiga byte). R25 sudah mati di pass pertama fixture, karena tabel "FACP" (FADT) fixture berbagi "FAC" dengan "FACS". Mekanismenya sama dengan yang diprediksi (tabrakan prefiks), hanya kasusnya lebih awal.
+    - Probe F8 dijalankan terpisah karena mengubah dua file (§21.7 Review).
+  - Yang tersisa hanya C11 dan C22. C11 ekuivalen karena `madt_check` hanya membaca Length byte, Length sama dengan panjang record sesudah pemeriksaan snapshot, dan launch tidak memberi laporan. C22 ekuivalen karena kedua penolakan berstatus `UNSUPPORTED` di LP tidak dikenal.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 21.8 Yang belum
+
+- **Platform layer** yang mengambil RSDP, menyalin tabel dan mengisi bukti (§21.6).
+- **Catatan platform dan aturan (g)** (§16.7 langkah 4): pencocokan signature XSDT persis, identitas firmware, dan atestasi konfigurasi x2APIC tanpa IOMMU.
+- **Handler TPM** (E4) dan **tahap IOMMU** (§16.5). Tahap IOMMU tidak boleh melonggarkan penolakan IOMMU sebelum pencocokan catatan dengan (g) ada.
+- **Pertanyaan terbuka**, tidak memblokir pekerjaan host-side:
+  - apakah firmware lab tetap menerbitkan IVRS saat IOMMU dimatikan;
+  - apakah XSDT lab lolos aturan ketat ini (Revision 2 dan Length 36, setiap checksum, nama valid, tanpa FACS di XSDT, paling banyak 256 entri). Hanya run koleksi pemilik (§16.6 butir 2) yang dapat menjawabnya sebelum dry run pertama;
+  - bila entri GUID ACPI 1.0 dan 2.0 menunjuk RSDP berbeda, apakah platform layer juga harus menolak;
+  - apakah RSDP Revision di atas 2 tetap `AUDIT_REQUIRED` atau diterima seperti ACPICA;
+  - berapa lama salinan disimpan dan di tipe memori apa;
+  - apa persisnya yang diikat atestasi (g);
+  - apakah BDS vendor lab memberi sinyal ReadyToBoot sebelum memuat boot option, seperti EDK2. Jawabannya membatasi seberapa lambat snapshot dapat diambil.

@@ -30,4 +30,5 @@ CC=${CC:-clang}
     "$ROOT/src/tpm/identity_mediator/tpm_command_policy.c" \
     "$ROOT/src/devices/storage/nvme/request_gate.c" \
     "$ROOT/src/firmware/smbios/smbios_table_builder.c" \
-    "$ROOT/src/firmware/acpi/madt.c"
+    "$ROOT/src/firmware/acpi/madt.c" \
+    "$ROOT/src/firmware/acpi/acpi_tables.c"

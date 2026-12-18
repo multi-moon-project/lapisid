@@ -331,6 +331,8 @@ lapisid_status lapisid_vmcb_check_launch(
     lapisid_mtrr_map_report map_report;
     lapisid_memory_zones zones;
     lapisid_memory_zones_report zones_report;
+    lapisid_acpi_inventory acpi;
+    const lapisid_acpi_table *madt;
     lapisid_status status;
     uint32_t i;
     uint32_t j;
@@ -352,7 +354,10 @@ lapisid_status lapisid_vmcb_check_launch(
         evidence->madt_processors == (const lapisid_madt_processor *)0 ||
         evidence->descriptors == (const lapisid_memory_descriptor *)0 ||
         (evidence->device_cuts == (const lapisid_npt_device_cut *)0 &&
-         evidence->device_cut_count != 0))
+         evidence->device_cut_count != 0) ||
+        evidence->acpi == (const lapisid_acpi_snapshot *)0 ||
+        evidence->acpi->rsdp == (const uint8_t *)0 ||
+        evidence->acpi->tables == (const lapisid_acpi_table *)0)
         return launch_refused(group, unknown,
                               LAPISID_STATUS_INVALID_ARGUMENT);
     if (!capability_is_usable(capability))
@@ -392,8 +397,8 @@ lapisid_status lapisid_vmcb_check_launch(
         return launch_refused(group, unknown,
                               LAPISID_STATUS_AUDIT_REQUIRED);
     /* The platform evidence, recomputed from the captures rather than
-     * trusted: the gate's capability, the firmware's LP lists, the memory
-     * type map and the memory zones. */
+     * trusted: the gate's capability, the ACPI tables, the firmware's LP
+     * lists, the memory type map and the memory zones. */
     status = lapisid_svm_capability_evaluate(evidence->profile,
         evidence->svm_captures, logical_processor_count, &derived,
         &gate_report);
@@ -403,6 +408,19 @@ lapisid_status lapisid_vmcb_check_launch(
     if (!capability_equal(&derived, capability))
         return launch_refused(group, unknown,
                               LAPISID_STATUS_AUDIT_REQUIRED);
+    /* The ACPI tables: one RSDP- and XSDT-rooted set, whose one MADT holds
+     * exactly the evidence's MADT processors. The platform's, not one
+     * LP's. */
+    status = lapisid_acpi_snapshot_check(evidence->acpi, &acpi,
+                                         (lapisid_acpi_report *)0);
+    if (status != LAPISID_STATUS_OK)
+        return launch_refused(group, unknown, status);
+    madt = &evidence->acpi->tables[acpi.madt];
+    status = lapisid_madt_check(madt->bytes, madt->length,
+        evidence->madt_processors, evidence->madt_processor_count,
+        (lapisid_madt_report *)0);
+    if (status != LAPISID_STATUS_OK)
+        return launch_refused(group, unknown, status);
     status = lapisid_svm_firmware_lp_match(evidence->svm_captures,
         logical_processor_count, evidence->processors,
         evidence->processor_count, evidence->madt_processors,
@@ -423,8 +441,8 @@ lapisid_status lapisid_vmcb_check_launch(
                               status);
     /* The tables the LPs will publish against that map and the PAT they
      * will hold, then against the memory map the bytes they reach, then
-     * the APIC mode the runtime handles. The memory map is the platform's,
-     * not one LP's. */
+     * the devices and the APIC mode the runtime handles. The memory map and
+     * the devices are the platform's, not one LP's. */
     status = lapisid_npt_regions_check(capability, &map, host_pat,
                                        space->regions, space->region_count);
     if (status != LAPISID_STATUS_OK)
@@ -435,6 +453,11 @@ lapisid_status lapisid_vmcb_check_launch(
         space->region_count, (lapisid_npt_sources_report *)0);
     if (status != LAPISID_STATUS_OK)
         return launch_refused(group, unknown, status);
+    /* A TPM interface or an IOMMU, which LapisID has no handler for yet
+     * (docs/18 R13; owner decision E4, docs/02 section 6). */
+    if (acpi.tpm != LAPISID_ACPI_INDEX_NONE ||
+        acpi.iommu != LAPISID_ACPI_INDEX_NONE)
+        return launch_refused(group, unknown, LAPISID_STATUS_UNSUPPORTED);
     if (map.x2apic_mode != 1u)
         return launch_refused(group, unknown, LAPISID_STATUS_UNSUPPORTED);
     for (i = 0; i < logical_processor_count; ++i) {

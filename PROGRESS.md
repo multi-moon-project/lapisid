@@ -1952,7 +1952,7 @@ Review dijalankan dengan tiga sudut pandang: kode dan kontrak, kecukupan test, d
 ### Risiko dan belum diimplementasikan
 
 - Platform layer yang mengisi bukti belum ada: `GetMemoryMap`, RDMSR TOP_MEM/TOP_MEM2/IORR per LP, dan potongan perangkat dari TPM2, _CRS dan IVRS.
-- Launch belum menolak platform dengan tabel TPM2 (E4) atau IVRS yang mendeskripsikan IOMMU, karena bukti belum membawa tabel ACPI selain prosesor MADT. Sampai penolakan itu ada, pemanggil wajib menolaknya (`vmcb.h` langkah 10). Itu potongan berikutnya. Aturan (g) `docs/18` §16.3 (EXTD = 1 tanpa IVRS) juga belum diterapkan; ia menunggu catatan platform yang mencatat validasi native.
+- Launch belum menolak platform dengan tabel TPM2 (E4) atau IVRS yang mendeskripsikan IOMMU, karena bukti belum membawa tabel ACPI selain prosesor MADT. Sampai penolakan itu ada, pemanggil wajib menolaknya (`vmcb.h` langkah 10). Itu potongan berikutnya (selesai di bagian snapshot ACPI di bawah). Aturan (g) `docs/18` §16.3 (EXTD = 1 tanpa IVRS) juga belum diterapkan; ia menunggu catatan platform yang mencatat validasi native.
 - HIGH_MMIO, CONFIG dan PORT_ALIAS belum ada. Sampai ketiganya ada, launch menolak deskriptor MMIO di atas TOP_MEM2 di luar lubang HyperTransport, dan LOW_MMIO hanya READ.
 - Test memakai dua LP.
 
@@ -1975,6 +1975,108 @@ Setelah penyalinan ke live, prosesnya sebagai berikut:
 - Kedelapan file live lama yang berubah dicadangkan ke `lapisid-work/live_backup_36` beserta SHA-256-nya. Checksum itu diperiksa terhadap cadangan dan terhadap live sebelum penyalinan, dan hasilnya OK untuk 8 file.
 - Kedelapan file potongan ini disalin. `diff -rq` (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
 - Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## Langkah 4 (desain B) — snapshot ACPI dan penolakan TPM/IOMMU di launch (2026-12-17)
+
+Potongan ini menutup butir "Penolakan TPM2 dan IVRS" di `docs/18` §20.6. `lapisid_vmcb_check_launch` kini memeriksa snapshot ACPI dari bukti, mengikat daftar prosesor MADT ke MADT snapshot itu, dan menolak platform yang snapshot-nya menamai tabel antarmuka TPM atau deskripsi IOMMU. Tidak ada yang menunggu pemilik. Keputusan desainnya (J1–J16) didelegasikan pemilik dan dicatat dengan alasannya di `docs/18` §21.4. Rincian di `docs/18` §21.
+
+### Pemeriksaan sebelum perubahan
+
+- **Kode yang dibaca:** `vmcb.{h,c}` (langkah 2, 8 dan 10 `lapisid_vmcb_check_launch`), `madt.{h,c}`, `firmware_lp_match.{h,c}`, `npt_sources.h`, serta fixture launch dan MADT di `test_native.c`.
+- **Celah.** Bukti launch hanya membawa daftar prosesor MADT, tanpa byte tabel ACPI mana pun. Jadi `check_launch` tidak dapat menolak TPM2 (E4) atau IVRS, dan kontrak §20 menyerahkan penolakan itu kepada pemanggil. Daftar prosesor yang dinilai `lapisid_svm_firmware_lp_match` juga tidak terikat ke MADT yang kelak dibaca Windows.
+
+### Rancangan
+
+Tiga desain independen (minimal, record-ready dan rule-complete) dinilai satu penilai. Pemenangnya desain record-ready (skor 8,4), dengan cangkokan dari kedua desain lain. Satu penyimpangan diputuskan saat implementasi: pemeriksaan tumpang tindih menghitung array record dalam `table_count` entri utuh, juga di atas batas 257, dan hanya penelusuran byte tabel yang dibatasi ke 257 record pertama (`docs/18` §21.4).
+
+### Yang diimplementasikan
+
+- **`src/firmware/acpi/acpi_tables.{h,c}` (baru).** `lapisid_acpi_snapshot_check` memeriksa salinan RSDP (Revision 2, Length 36, kedua checksum, Reserved, XsdtAddress sama dengan alamat record XSDT), XSDT (signature, Length, checksum, 1–256 entri, jumlah entri bukan nol sama dengan jumlah record tabel) dan setiap tabel yang dinamainya (alamat, Length, checksum, nama menurut `AcpiUtValidNameChar`, tepat satu "APIC"). FACS dan S3PT, tabel tanpa checksum, ditolak berdasarkan signature sebelum checksum, agar hasilnya tidak bergantung pada jumlah byte salinan (J16, dari review). Bila `OK`, fungsi ini mengembalikan inventaris `{madt, tpm, iommu}`. Laporan opsional memuat alasan dan indeks tabel. Input yang tumpang tindih ditolak tanpa tulisan.
+- **`src/firmware/acpi/madt.{h,c}`.** `lapisid_madt_check` membuktikan bahwa daftar prosesor bukti sama persis dengan struktur tipe 00h dan 09h MADT, berurutan dan per field, tanpa buffer. Alasan baru `LAPISID_MADT_PROCESSORS_MISMATCH` (11, `AUDIT_REQUIRED`). Pemeriksaan tabel kini dipakai bersama `lapisid_madt_parse`, tanpa perubahan perilaku.
+- **`src/vmm/svm/vmcb.{h,c}`.** Bukti launch (kini 80 byte) mendapat pointer `acpi`. Langkah 2 menolak `acpi`, `acpi->rsdp` dan `acpi->tables` yang NULL. Langkah 8 kini diawali pemeriksaan snapshot dan `lapisid_madt_check`, sebelum pencocokan daftar firmware. Langkah 10 diakhiri penolakan TPM/IOMMU (`UNSUPPORTED`). Ketiga penolakan baru dicatat terhadap LP tidak dikenal. Kontrak dan catatan stack diperbarui.
+- **`src/vmm/svm/npt_sources.h`.** Komentar: penolakan perangkat R13 kini milik `check_launch` (langkah 10).
+- **Skrip build** (`tools/test-native.sh`, `tools/test-native-msvc-target.sh`, `tools/compile-check.sh`) mengompilasi modul baru.
+- **`tests/unit/test_native.c`.** Test `lapisid_acpi_snapshot_check` (fixture tujuh record yang dibangun byte demi byte dari layout ACPICA), `lapisid_madt_check` beserta pemeriksaan silang dengan test parser, dan `test_vmcb_check_launch_acpi`. Fixture launch kini membawa snapshot dengan MADT yang dibangun dari daftar bukti. Rinciannya di `docs/18` §21.7.
+- **Dokumen.** `docs/18`: judul, status, §21 baru, serta amandemen §10.5, §11.5, §11.7, §15.2, R12, R13, §16.3, §16.5, §16.7, §19.5, §19.6, §20.2 dan §20.6. `CHECKPOINT.md`: butir selesai dan butir berikutnya.
+
+### Review
+
+Workflow review empat dimensi (modul ACPI, `madt_check` dan launch, kecukupan test, celah desain), masing-masing dengan verifikasi adversarial. Hasilnya 24 temuan: 22 terkonfirmasi dan 2 dibantah (kata "not read" di kontrak, yang mengikuti konvensi `madt.h`, dan komentar "recomputed" di `vmcb.c`). Tidak ada temuan yang membuat penolakan TPM/IOMMU dapat dilewati pada input yang sesuai kontrak. Fuzzing diferensial seorang reviewer, sekitar 4,8 juta kasus terhadap model independen dari teks kontrak, tidak menemukan selisih.
+
+Yang diperbaiki:
+
+- **Kode:** FACS dan S3PT ditolak berdasarkan signature (F2/DG5, J16).
+- **Test:**
+  - urutan pemeriksaan capability terhadap snapshot (ML-T1);
+  - lebar 8 byte setiap alamat; delapan mutan sebelumnya bertahan (F1);
+  - `rsdp_length` 20 yang tidak membaca byte 20 ke atas (F2);
+  - kapasitas sebelum hitungan yang juga salah (F4);
+  - tabel dan XSDT 36 byte (F6);
+  - kasus pengikatan yang benar-benar mengamati `madt_check` (F8). Dibuktikan dengan probe: `madt_check` dihapus dan loop dipotong ke kasus 0 lolos di stage, tetapi mati di kasus 0 sesudah perbaikan;
+  - tiga urutan yang statusnya sama (F10).
+- **Kontrak dan dokumen:**
+  - titik buta namespace (DG3);
+  - komentar aturan (g) (F9/DG4);
+  - `npt_sources.h` (ML-C1);
+  - §21, R13, §15.2, §19.5, §19.6, §20.6 dan CHECKPOINT (ML-D1 sampai ML-D3).
+
+Rinciannya di `docs/18` §21.7.
+
+### Bukti
+
+- **Test.** Jumlah `REQUIRE` naik dari 3249 ke 3498. Test Python tetap 188.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_slicec.py`, di luar repo. Prediksi setiap run ditulis sebelum run-nya (`run25-slicec-predictions.txt`, `run25b-slicec-predictions.txt`, `run26-slicec-review-predictions.txt`), dan analisisnya di `run25-slicec-analysis.txt`.
+  - Run 25, 107 mutan atas `acpi_tables.c`, `madt.c` dan `vmcb.c`: verdict Clang 16.0.6 dan GCC 13.2.0 identik. 102 mati, 100 di antaranya oleh `REQUIRE` dan 2 oleh crash dereferensi NULL yang diprediksi, tanpa timeout. Kelima yang bertahan persis yang diprediksi: A29, A29b dan A51 (celah test) serta C11 dan C22 (ekuivalen).
+  - Mutan urutan C21 ternyata cacat bentuk karena kesalahan alat: bloknya masuk ke dalam `if` terakhir loop per-LP. Verdict run 25-nya tidak dihitung. Setelah dibangun ulang, C21 mati di kasus yang diprediksi di kedua compiler.
+  - Run 25b: dua mutan baru untuk batas penelusuran byte (A51b, 256 record; A51c, 258) bertahan pada test sebelum penutupan di kedua compiler, jadi ada lima celah nyata. Test penutupnya mematikan kelimanya di kedua compiler, di kasus yang diprediksi: Length XSDT dan tabel yang hanya berbeda di byte 5, 6 atau 7, serta hitungan UINT32_MAX dengan laporan di byte record 256 dan 257.
+  - Run 26 (review), 27 mutan baru: 16 mutan para reviewer yang dipindahkan ke alat ini (R01–R16) dan 11 untuk aturan FACS/S3PT (R20–R30).
+    - Pada test lama, R01–R16 bertahan di kedua compiler, sesuai prediksi.
+    - Pada test baru, seluruh 136 mutan dijalankan: verdict Clang dan GCC identik, 134 mati, dan yang tersisa hanya C11 dan C22 (ekuivalen).
+    - Setiap mutan R mati di baris yang diprediksi, kecuali R25 (perbandingan tiga byte). R25 mati lebih awal, di fixture, karena "FACP" milik FADT berbagi "FAC" dengan "FACS".
+    - Analisis lengkapnya di `run25-slicec-analysis.txt`.
+- **Stack**, -O1 x86-64. Frame `check_launch` 2432 byte (GCC) dan 2392 (Clang, juga target MSVC). Rantai terdalam 5912 byte lewat `lapisid_mtrr_map_build`. Rantai lewat `lapisid_acpi_snapshot_check` paling dalam 2680 byte, dan lewat `lapisid_madt_check` 2728. Tidak ada frame yang mencapai 4 KiB, dan gate msvc-target lulus.
+- **Privasi.** Semua nilai di test sintetis, termasuk alamat tabel dan nama OEM. Tidak ada evidence lab yang dibaca untuk potongan ini.
+
+### Risiko dan belum diimplementasikan
+
+- Platform layer yang mengambil RSDP dari entri `EFI_ACPI_20_TABLE_GUID`, menyalin RSDP, XSDT dan setiap tabelnya dalam satu snapshot, dan mem-parse `madt_processors` dari salinan MADT yang sama belum ada (`docs/18` §21.6).
+- Asal salinan tidak dibuktikan. Tabel yang dipasang sesudah snapshot, SSDT yang dimuat AML, TPM atau IOMMU yang hanya ada di namespace ACPI (misalnya MSFT0101), dan tabel dengan signature yang tidak dikenal tidak dinilai (`docs/18` §21.5).
+- Penolakan perangkat adalah denylist signature. Pencocokan signature XSDT persis dan aturan (g) menunggu potongan catatan platform. Sampai itu, platform x2APIC tanpa tabel TPM dan tanpa deskripsi IOMMU lolos launch.
+- Belum diketahui apakah XSDT lab lolos aturan ketat ini (Revision 2, setiap checksum, nama valid, paling banyak 256 entri). Hanya run koleksi pemilik (`docs/18` §16.6 butir 2) yang dapat menjawabnya.
+- Test memakai dua LP.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja `lapisid-work/round17/stage`, pada pohon akhir (sesudah perbaikan review):
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Kedua belas file live lama yang berubah dicadangkan ke `lapisid-work/live_backup_37` beserta SHA-256-nya. Dua file lainnya baru (`acpi_tables.{h,c}`) dan dicatat di `NEW_FILES.txt`. Checksum diperiksa terhadap cadangan dan terhadap live sebelum penyalinan, dan hasilnya OK untuk 12 file.
+- Keempat belas file potongan ini disalin. `diff -rq` (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+- Scan privasi atas 2573 baris yang ditambahkan (hanya hitungan) menemukan 0 MAC, 0 hex panjang, 0 email dan 0 nama host. Dua baris cocok dengan pola UUID, dan keduanya `EFI_ACPI_20_TABLE_GUID`, GUID publik dari spesifikasi UEFI, bukan identitas mesin.
 
 Hasil gate di live:
 
