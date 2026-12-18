@@ -2517,3 +2517,86 @@ Di salinan kerja potongan ini (salinan live `61b3322` ditambah perubahan ini), p
 REQUIRE native tetap 4257, karena potongan ini tidak mengubah `test_native.c`. Scan privasi atas 1267 baris yang ditambahkan: nol UUID, MAC, hex 24 digit atau lebih, alamat email dan hostname.
 
 Di repo live, sesudah penyalinan (`diff -rq` terhadap pohon akhir kosong), kedelapan perintah yang sama diulang dengan hasil identik: 232 test OK, `PASS_NEGATIVE_CONTROLS`, native Clang, GCC dan target MSVC PASS, `compile-check` tanpa output, serta kedua fixture PASS. Stress test di repo live juga PASS: Clang dengan kontrol tertangkap di epoch 155.694 (36 detik) dan GCC di epoch 2.083 (34 detik), tanpa folder build yang tersisa. Cadangan file live lama ada di `lapisid-work/live_backup_42`, dengan `SHA256SUMS`.
+
+## Jeda sesi 2026-12-18 — dua potongan yang belum selesai disimpan di cabang WIP
+
+### Ringkasan untuk pemilik (bahasa awam)
+
+- Pemilik meminta pekerjaan dihentikan dengan aman. Saat berhenti, tidak ada program uji atau build yang masih berjalan.
+- Dua potongan pekerjaan belum selesai, jadi tidak dimasukkan ke cabang fitur `p7c-step4-npt-design-b`. Cabang itu hanya memuat keadaan yang lulus semua gate. Isinya sama dengan commit `eb89676` ditambah catatan ini.
+- Kedua potongan disimpan utuh di dua tempat:
+  - di GitHub, cabang terpisah `wip/p7c-2026-12-18`, yang belum lulus gate (lihat `wip/README.md` di cabang itu);
+  - di disk lokal, `lapisid-work/wip_2026-12-18`, bersama draf dokumen, log gate dan alat review.
+- Tidak ada yang memerlukan tindakan pemilik. Keputusan yang masih menunggu tetap sama: langkah BIOS IOMMU lalu x2APIC dijalankan bertahap dengan persetujuan di setiap langkah (E3), dan TPM menunggu handler (E4).
+
+### Potongan 1: identitas firmware di C (`docs/18` §27, belum live)
+
+Butir pertama urutan host-side (`CHECKPOINT.md`): launch membandingkan identitas firmware, dihitung ulang dari salinan SMBIOS, dengan catatan platform dan bundle CPU.
+
+- **Kode:**
+  - `src/crypto/sha256/sha256.{h,c}` (baru): SHA-256 FIPS 180-4 freestanding;
+  - `src/firmware/smbios/firmware_identity.{h,c}` (baru): pemeriksaan entry point SMBIOS 32-bit dan tabelnya, walk yang sama aturannya dengan `smbios_type0_strings` alat lab, lalu digest docs/16 §1;
+  - catatan platform menjadi 1068 byte, dengan `firmware_sha256` dan kata `attested_parts`;
+  - profil CPU mendapat `firmware_sha256`;
+  - bukti launch menjadi 96 byte, dengan pointer snapshot SMBIOS;
+  - `check_launch` menolak snapshot NULL (langkah 2), membandingkan identitas lalu digest profil di awal langkah 8, dan menolak atestasi (g) atas bagian yang belum dibandingkan C (langkah 11).
+- **Test:** `REQUIRE` naik dari 4257 ke 4386, dan fungsi test dari 98 ke 105. Modul Python baru `tests/unit/test_firmware_identity.py` (11 test) membandingkan C dengan Python. Ia memakai driver `tests/unit/firmware_identity_driver.c` atas setiap tabel sampai 6 byte dari tujuh simbol (137.257 tabel), 20.000 tabel acak dan 39 vektor kurasi. Tidak ada selisih.
+- **Mutasi:**
+  - run 34 (Clang) dan run 34b (GCC): 139 mutan, 129 mati, dan 10 yang bertahan semuanya sudah diprediksi ekuivalen;
+  - 0 prediksi meleset, dan verdict kedua compiler identik;
+  - prediksi ditulis sebelum run, dengan sha256 `bfcd84f046aa8193dd99f4f9edc020a4510a25673691eb261ccbf53863239841`;
+  - empat celah test yang ditemukan analisis sebelum run ditutup lebih dulu.
+- **Stack:** rantai lewat pemeriksaan identitas 3152 byte (GCC) dan 3104 byte (Clang). Frame `check_launch` dan rantai terdalam (5896 dan 5912 byte) tidak berubah.
+- **Yang belum:**
+  - `C_COMPARED_PARTS` alat catatan platform menjadi {`acpi`, `firmware`}, beserta test-nya;
+  - dokumen §27 (draf ada di `wip/docs27_draft.md`) dan suntingan terarah di docs/16 §1 dan §3 serta docs/18;
+  - mutasi run 35 untuk sisi Python;
+  - review adversarial;
+  - gate, penerapan ke live, commit dan push.
+
+### Potongan 2: perbaikan review ulang penulis bersama (`docs/18` §26, belum live)
+
+Review ulang atas ronde perbaikan penulis bersama (`tools/lapisid_files.py`) menemukan delapan temuan baru, RW-1 sampai RW-8. Semuanya rendah atau informasi, dan semuanya terkonfirmasi verifikator (RW-2 dan RW-8 sebagian). Ketujuh temuan test RR-T1 sampai RR-T7 juga terkonfirmasi, dan semuanya sudah tertutup oleh test yang ada.
+
+- **Sudah ditulis di cabang WIP:**
+  - RW-1: Ctrl+C di alat CPU dan alat catatan platform kini berakhir dengan satu baris `[FAIL] interrupted…` yang menamai sisa file, bukan traceback yang menyebut folder;
+  - RW-2: output compiler alat lab dibaca sebagai UTF-8 dengan penggantian byte yang rusak, file sementara compiler ditaruh di folder build, dan folder home disamarkan menjadi `<home>`;
+  - RW-3: pesan sendiri bila tidak ada folder sementara yang dapat dipakai;
+  - RW-4: `--output` yang diakhiri pemisah folder, `.` atau `..` ditolak;
+  - RW-5: pembersihan sesudah kegagalan kini diawali pernyataan `try`-nya, dan catatan sisa file dibuat lebih awal. Test sapuan interupsi baru, diadaptasi dari harness reviewer, menyuntikkan satu Ctrl+C di setiap titik dalam enam skenario. Hasilnya 0 temuan pada kode baru, sedangkan kode lama gagal di empat dari enam skenario;
+  - RW-6: ENOSYS dianggap "tidak ada hard link";
+  - RW-7: nama tanpa bagian akhir ditampilkan sebagai `<drive or share root>`;
+  - RW-8: teks bantuan `--force` dan label peran di `tools/lapisid_diff.py`.
+- **Test:** `tests/unit/test_files.py` sudah diperbarui (38 test lulus).
+- **Yang belum:**
+  - test di tingkat alat: `test_platform_records.py` masih mengharapkan KeyboardInterrupt keluar dari `main` (RW-1), dan test regresi RW-1 (CLI), RW-2, RW-3 dan RW-8 belum ditulis;
+  - dokumen §26 (draf di `wip/docs26_draft.md`) dan README test;
+  - gate, mutasi bila perlu, penerapan ke live, commit dan push.
+
+### Gate pada cabang WIP (bukan bukti lulus)
+
+Dijalankan dengan `lapisid-work/round17/run_gates.sh` di masing-masing salinan. Salinan potongan 1 adalah live `eb89676` ditambah potongan 1. Salinan potongan 2 adalah live `61b3322` ditambah potongan 2; file yang disunting potongan 2 tidak berubah antara `61b3322` dan `eb89676`. Log ada di `lapisid-work/wip_2026-12-18/gate_logs`.
+
+| Gate | Potongan 1 (identitas firmware) | Potongan 2 (penulis bersama) |
+|---|---|---|
+| `python -m unittest discover -s tests/unit` | 243 test, OK | 276 test, **gagal**: 2 failure dan 4 error |
+| `python tools/lapisid_diff.py self-test …` | PASS_NEGATIVE_CONTROLS | PASS_NEGATIVE_CONTROLS |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS | PASS |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS | PASS |
+| `sh tools/test-native-msvc-target.sh` | PASS | PASS |
+| `sh tools/compile-check.sh` | tanpa output | tanpa output |
+| fixture CPU v2 dan catatan platform | PASS | PASS |
+
+Keenam kegagalan potongan 2 berasal dari test yang belum diperbarui untuk perubahan yang disengaja:
+
+- lima ada di `tests/unit/test_lab_reference.py`, karena test double `FailingStream` belum punya atribut `closed` yang kini dibaca pembersihan RW-5;
+- satu ada di `tests/unit/test_platform_records.py`, yang masih mengharapkan KeyboardInterrupt keluar dari `main` (RW-1).
+
+Belum ada perbaikan yang diverifikasi gate untuk potongan ini.
+
+### Langkah berikutnya
+
+1. Selesaikan potongan 2: test di tingkat alat, dokumen §26, lalu gate. Sesudah itu terapkan ke live, commit dan push ke cabang fitur.
+2. Selesaikan potongan 1 sesudahnya, karena keduanya menyunting `tools/lapisid_platform_records.py`, test-nya dan `docs/18` §24.9. Urutannya: suntingan alat Python, dokumen §27, run 35, review, gate, live, commit dan push.
+3. Hapus cabang `wip/p7c-2026-12-18` hanya sesudah kedua potongan masuk ke cabang fitur.
+4. Lanjutkan urutan `docs/18` §16.7: jalur fatal runtime (D3), stress test word keputusan, dan pemeriksaan urutan assembly untuk toolchain UEFI (LLVM 23.1.7).
