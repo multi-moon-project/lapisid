@@ -62,7 +62,7 @@ Dua fungsi memakai baseline ini:
   - 070h–08Fh dan 0C8h–0DFh, yang ditulis prosesor;
   - 3E0h–3FFh, milik host.
 
-  EVENTINJ wajib nol, atau sejak §22 tepat `#GP(0)` (`0000_0000_8000_0B0Dh`) atau `#DB` (`0000_0000_8000_0301h`). Launch tetap mewajibkan nol.
+  EVENTINJ wajib nol, atau sejak §22 `#DB` (`0000_0000_8000_0301h`) atau `#GP(0)` dalam encoding mode guest: `0000_0000_8000_0B0Dh` bila CR0.PE state-save 1, dan `0000_0000_8000_030Dh` tanpa EV bila 0 (§22.6). Launch tetap mewajibkan nol.
 - `lapisid_vmcb_check_ownership()`:
   1. Keempat alamat layout harus page-aligned (`INVALID_ARGUMENT`).
   2. `lapisid_page_ledger_audit`, lalu `lapisid_page_ledger_check_translation`; status keduanya diteruskan. Yang kedua juga menolak alamat mapping di atas lebar ledger, sehingga alias C-bit tidak dapat mencapai halaman ini selama ledger diinisialisasi dengan lebar efektif gate (kewajiban pemanggil) dan SYSCFG mempertahankan bit enkripsi yang dibaca gate (§4).
@@ -81,7 +81,7 @@ Kewajiban runtime yang tidak dapat diperiksa host-side, sehingga belum ada yang 
   - tulis ke ICR x2APIC (830h). Ini dan APIC_BASE di atas dibutuhkan kewajiban INIT;
   - baca EFER (SVME selalu 1 di guest), VM_CR (R_INIT yang diset runtime) dan VM_HSAVE_PA (alamat host save area).
 
-  Handler exit kelak menaikkan #GP(0) di mana pun prosesor akan melakukannya. Caranya: mencocokkan akses dengan tabelnya sendiri sebelum RDMSR atau WRMSR host apa pun, bukan membiarkan host menerima #GP, karena IRET mana pun menghapus mask NMI (lihat NMI). Handler itu belum ada, jadi setiap exit MSR menghentikan aktivasi.
+  Handler exit kelak menaikkan #GP(0) di mana pun prosesor akan melakukannya, dalam encoding untuk CR0.PE guest (§22.6). Caranya: mencocokkan akses dengan tabelnya sendiri sebelum RDMSR atau WRMSR host apa pun, bukan membiarkan host menerima #GP, karena IRET mana pun menghapus mask NMI (lihat NMI). Handler itu belum ada, jadi setiap exit MSR menghentikan aktivasi.
 - **IOPM.** Baseline meng-intercept IOIO_PROT (vector 3 `9C440008h`) sejak keputusan pemilik 2026-12-17 (§8.8, pilihan A; §18). Peta di `iopm_pa` berisi image `lapisid_svm_iopm_initialize()` (setiap byte FFh) dan lolos `lapisid_svm_iopm_check()`.
   - Setiap IN, OUT, INS dan OUTS guest yang lolos pemeriksaan virtual-8086, IOPL dan bitmap TSS menjadi exit, termasuk port konfigurasi PCI CF8h–CFFh. Akses multi-byte menjadi exit bila bit salah satu byte-nya diset (§15.10.2).
   - Exception lain diperiksa setelah intercept, jadi menjadi milik handler (§15.10.2). Handler IOIO belum ada, sehingga setiap exit IOIO menghentikan aktivasi.
@@ -356,13 +356,13 @@ Handler exit MSR kelak:
   - INTERRUPT_SHADOW (068h bit 0) dibersihkan karena instruksinya sudah selesai. Ini kesimpulan: §15.21.5 hanya menyatakan field itu disimpan saat #VMEXIT dan dimuat saat VMRUN;
   - bila RFLAGS.TF guest 1 dan DebugCtl.BTF guest 0, trap single-step yang secara native terjadi tepat setelah instruksi selesai (§3.1.6) juga harus terjadi. Di DR6 state-save (568h), BS (bit 14) diset dan B3–B0 dikosongkan, lalu #DB diinjeksi dengan EVENTINJ `0000_0000_8000_0301h` (vector 01h, TYPE 3, V). Pengosongan B3–B0 adalah kesimpulan dari teks manual: §13.1.1.3 menyatakan B3–B0 diperbarui pada setiap kondisi breakpoint, Table 13-2 menyebut single step sebagai salah satunya, dan RDMSR/WRMSR tidak punya operand data yang dapat cocok dengan DR0–DR3. Melanjutkan di nRIP dengan TF 1 saja membuat trap datang satu instruksi terlambat (§15.5.1);
   - dengan DebugCtl.BTF 1, TF hanya men-trap transfer kontrol, jadi RDMSR/WRMSR yang selesai tidak menghasilkan #DB (§13.1.1.6). Saat ini guest tidak dapat menyalakan BTF: virtualisasi LBR mati, dan setiap akses DebugCtl exit dan berakhir `UNSUPPORTED`. Bila DebugCtl kelak diemulasikan, aturan di atas membaca BTF dari salinan guest, dan setiap #DB yang diinjeksi juga membersihkan BTF dan LBR di salinan itu, seperti #DB native (§13.1.6);
-- bila handler menaikkan `#GP(0)`: RIP tetap menunjuk RDMSR/WRMSR, karena #GP adalah fault; RAX dan RDX tidak diubah; EVENTINJ = `0000_0000_8000_0B0Dh` (vector 0Dh, TYPE 3, EV, V).
+- bila handler menaikkan `#GP(0)`: RIP tetap menunjuk RDMSR/WRMSR, karena #GP adalah fault; RAX dan RDX tidak diubah; EVENTINJ = `0000_0000_8000_0B0Dh` (vector 0Dh, TYPE 3, EV, V) bila CR0.PE guest 1, atau `0000_0000_8000_030Dh` (tanpa EV) bila 0, karena exception di real mode hanya mendorong FLAGS, CS dan IP (APM §8.6, Figure 8-7). Real mode terjangkau: INIT yang diemulasikan memulai AP di real mode, VMRUN memaksa CPL 0 di sana (§15.5.1), dan intercept MSR diperiksa sebelum exception khusus MSR (§15.11), jadi akses yang ditolak di trampolin AP sampai ke handler (§22.6).
 
-Test langkah 5 mencakup keempat kasus: selesai, selesai dengan RF 1 dan breakpoint instruksi di nRIP, selesai dengan TF 1, dan `#GP(0)`.
+Test langkah 5 mencakup keempat kasus: selesai, selesai dengan RF 1 dan breakpoint instruksi di nRIP, selesai dengan TF 1, dan `#GP(0)` di protected mode maupun real mode.
 
 Untuk fault dan nilai:
 
-- `check_control` dijalankan sebelum setiap VMRUN (§8.5), jadi memerlukan relaksasi berupa daftar tepat encoding yang boleh diinjeksi handler: `#GP(0)` dan `#DB` di atas, ditambah reinjeksi bila intercept #AC/#DB (§7) kelak ditambahkan. Relaksasi untuk `#GP(0)` dan `#DB` dibuat di §22. Bila model timer (docs/15 §4.3) memilih emulasi lewat TSC_OFFSET, relaksasi TSC_OFFSET yang tepat juga diperlukan.
+- `check_control` dijalankan sebelum setiap VMRUN (§8.5), jadi memerlukan relaksasi berupa daftar tepat encoding yang boleh diinjeksi handler: `#GP(0)` dan `#DB` di atas, ditambah reinjeksi bila intercept #AC/#DB (§7) kelak ditambahkan. #DB yang dipantulkan memakai encoding `#DB` yang sama, jadi allowlist tidak dapat membedakannya dari trap single-step. Relaksasi untuk `#GP(0)` dan `#DB` dibuat di §22, dan encoding `#GP(0)` real mode di §22.6. Bila model timer (docs/15 §4.3) memilih emulasi lewat TSC_OFFSET, relaksasi TSC_OFFSET yang tepat juga diperlukan.
 - Keputusan `UNSUPPORTED` dan `AUDIT_REQUIRED` menghentikan aktivasi.
 - Host tidak boleh menerima #GP sendiri, karena IRET menghapus mask NMI (§3).
 - Akses tidak pernah diteruskan ke hardware begitu saja, dan nilai tidak pernah dikarang.
@@ -1681,7 +1681,7 @@ AVIC tetap ditolak.
     - TOP_MEM C001_001Ah dan TOP_MEM2 C001_001Dh;
     - MmioCfgBaseAddr C001_0058h.
   - **Penyelesaian** mengikuti §8.6: RIP = nRIP, RF dan interrupt shadow dibersihkan, dan #DB single-step dinaikkan bila TF = 1 dan BTF = 0.
-  - **#GP(0)** memakai EVENTINJ 0000_0000_8000_0B0Dh. RIP tetap di instruksi, RAX/RDX tidak berubah, dan tidak ada flush TLB.
+  - **#GP(0)** memakai EVENTINJ 0000_0000_8000_0B0Dh, atau 0000_0000_8000_030Dh bila CR0.PE guest 0 (§22.6). RIP tetap di instruksi, RAX/RDX tidak berubah, dan tidak ada flush TLB.
   - **"Berhenti"** berarti mencatat, lalu mengambil jalur fatal runtime. Tidak ada VMRUN lagi di LP mana pun, tidak ada tulisan hardware, dan tidak ada fault yang diinjeksi.
 - **S1 Domain berbagi.**
   - Setiap bayangan milik domain D tempat instance hardware register itu berada pada model lab, menurut PPR 56214. PPR itu belum diperiksa.
@@ -2502,7 +2502,7 @@ Tanpa relaksasi, handler bayangan MTRR tidak dapat dibangun di atas pemeriksaan 
 - **`vmcb.h`** mendapat dua konstanta dari Figure 15-5 dan Table 15-11 (APM 3.46 §15.20):
   - `LAPISID_SVM_EVENTINJ_GP0` = `0000_0000_8000_0B0Dh`: vector 0Dh, TYPE 3 (exception), EV dan V, error code 0;
   - `LAPISID_SVM_EVENTINJ_DB` = `0000_0000_8000_0301h`: vector 01h, TYPE 3 dan V.
-- **`lapisid_vmcb_check_control`** menerima EVENTINJ 0, atau tepat salah satu dari kedua nilai itu.
+- **`lapisid_vmcb_check_control`** menerima EVENTINJ 0, atau tepat salah satu dari kedua nilai itu. Sejak §22.6, `#GP(0)` diterima dalam encoding untuk CR0.PE guest: nilai di atas bila CR0.PE 1, dan `LAPISID_SVM_EVENTINJ_GP0_REAL_MODE` (`0000_0000_8000_030Dh`, tanpa EV) bila 0.
   - Nilai lain tetap `AUDIT_REQUIRED`: vector, TYPE, EV, error code atau bit reserved yang lain, NMI dan interrupt eksternal, termasuk event EXITINTINFO yang hendak diinjeksi ulang runtime.
   - Yang diperiksa encoding-nya, bukan apakah runtime memilih injeksi yang benar. `#GP(0)` membutuhkan RIP yang tetap di instruksi, dan `#DB` membutuhkan DR6 dan RFLAGS yang sesuai. Keduanya field state-save yang tidak diperiksa fungsi ini, sama seperti TLB_CONTROL dan interrupt shadow.
 - **`lapisid_vmcb_check_launch` langkah 12** kini mewajibkan EVENTINJ 0 di setiap LP. Belum ada instruksi guest yang berjalan, jadi belum ada emulasi yang dapat menaikkan sesuatu. Sebelumnya hal ini hanya tersirat dari `check_control`.
@@ -2515,10 +2515,10 @@ Prefiks N dipakai karena D, E, J, K dan M sudah dipakai.
 
 | ID | Keputusan | Alasan |
 |---|---|---|
-| N1 | Allowlist berupa persis dua nilai 64-bit, bukan aturan per field (misalnya "TYPE 3 dengan vector apa pun") | §8.6 hanya membutuhkan dua encoding. Setiap encoding tambahan memperluas apa yang dapat dikirim runtime ke guest tanpa pemeriksaan. Encoding lain, misalnya reinjeksi bila intercept #AC/#DB (§7) kelak ada, ditambahkan saat dibutuhkan beserta test-nya |
+| N1 | Allowlist berupa persis dua nilai 64-bit, bukan aturan per field (misalnya "TYPE 3 dengan vector apa pun") | §8.6 hanya membutuhkan dua encoding. Setiap encoding tambahan memperluas apa yang dapat dikirim runtime ke guest tanpa pemeriksaan. Encoding lain, misalnya reinjeksi #AC bila intercept #AC (§7) kelak ada, ditambahkan saat dibutuhkan beserta test-nya. #DB yang dipantulkan berbagi encoding dengan trap single-step, jadi untuk #DB allowlist tidak menuntut perubahan baru (§22.6) |
 | N2 | NMI dan interrupt eksternal tetap ditolak | NMI yang diinjeksi tidak memblokir NMI berikutnya (§15.20). Rute NMI yang dipilih adalah self-IPI (catatan NMI `vmcb.h`) |
 | N3 | Launch mewajibkan EVENTINJ 0 | VMRUN pertama menjalankan instruksi guest pertama, jadi injeksi sebelum itu tidak punya instruksi asal. Ini sejalan dengan TLB_CONTROL yang dipaku ke flush pertama |
-| N4 | Test lama "`#GP(0)` ditolak sampai encoder injeksi ada" diganti | Test itu menguji kontrak lama, dan hanya test itu yang gagal terhadap kode baru (§22.4). Penggantinya memaku himpunan yang diterima secara persis, jadi tidak melemahkan negative test |
+| N4 | Test lama "`#GP(0)` ditolak sampai encoder injeksi ada" diganti | Test itu menguji kontrak lama, dan hanya test itu yang gagal terhadap kode baru (§22.4). Penggantinya menolak setiap perubahan satu bit dari nilai yang diterima, dan sejak §22.6 juga setiap nilai bit 11:0 lain, jadi tidak melemahkan negative test. Test hingga tidak dapat memaku himpunan 64-bit secara persis (§22.6) |
 
 ### 22.4 Bukti
 
@@ -2547,3 +2547,43 @@ Prefiks N dipakai karena D, E, J, K dan M sudah dipakai.
 
 - Handler exit MSR dan IOIO yang menaikkan `#GP(0)` atau menyelesaikan emulasi (§8.6), dispatcher exit, dan jalur fatal runtime yang menghentikan semua LP.
 - Reinjeksi event dari EXITINTINFO. Apakah dibutuhkan, dan untuk encoding apa, dinilai bersama dispatcher exit: exit mana yang dapat terjadi selama penyampaian event dengan intercept yang ada. Setiap encoding tambahan masuk allowlist bersama test-nya (N1).
+
+### 22.6 Tindak lanjut review komit `fe980c9` (2026-12-17)
+
+Review adversarial dua dimensi, yaitu kesesuaian APM dan kode, serta test dan dokumen, masing-masing diikuti verifikator, menghasilkan empat temuan. Dua terkonfirmasi dan dua dibantah. Tidak ada yang kritis: handler yang menginjeksi belum ada.
+
+- **F1, terkonfirmasi: `#GP(0)` di real mode tidak membawa error code.**
+  - Di real mode, exception hanya mendorong FLAGS, CS dan IP (APM §8.6, Figure 8-7), sedangkan EV = 1 berarti "push an error code onto the stack" (§15.20). Jadi `#GP(0)` real mode adalah `0000_0000_8000_030Dh`, yang ditolak allowlist lama.
+  - Real mode terjangkau. INIT yang diemulasikan memulai AP di real mode pada vector SIPI (catatan INIT `vmcb.h`). VMRUN memaksa CPL 0 di real mode (§15.5.1), dan intercept MSR diperiksa sebelum exception khusus MSR, misalnya MSR yang tidak diimplementasikan atau bit reserved (§15.11). Jadi RDMSR/WRMSR yang ditolak di trampolin AP sampai ke handler.
+  - Dengan allowlist lama, handler hanya punya dua pilihan yang salah: encoding yang benar ditolak `check_control`, atau EV = 1 di real mode, yang hasilnya tidak didefinisikan §15.20.
+- **F2, dibantah: reinjeksi #DB dari ICEBP.** ICEBP tidak memicu intercept #DB (§15.12.2, Table 15-7), jadi loop yang digambarkan tidak terjadi. Namun teks N1 yang menyebut reinjeksi #DB sebagai encoding baru memang longgar: #DB yang dipantulkan sama dengan encoding `#DB`. N1 dan §8.6 kini menyebutnya.
+- **TD-1, terkonfirmasi: test belum menolak exception lain.** Tujuh mutan yang menambah satu exception lain dengan error code 0 ke allowlist bertahan di Clang dan GCC, misalnya `#AC(0)` `0000_0000_8000_0B11h` dan `#PF(0)`. Jadi klaim "memaku himpunan yang diterima secara persis" (N4, CHECKPOINT, PROGRESS) terlalu kuat.
+- **TD-2, dibantah: penempatan pin konstanta.** Kedua konstanta juga terpaku lewat literal di `test_vmcb_control_check`, dan probe yang menghapus pin eksplisit tetap mati.
+
+**Keputusan N5 (delegasi, §14.1): `#GP(0)` dalam encoding mode guest.**
+
+| | |
+|---|---|
+| Pilihan | `check_control` menerima `LAPISID_SVM_EVENTINJ_GP0` (`0000_0000_8000_0B0Dh`) bila CR0.PE state-save (558h = 400h + Table B-2 158h) bernilai 1, dan `LAPISID_SVM_EVENTINJ_GP0_REAL_MODE` (`0000_0000_8000_030Dh`) bila 0. `#DB` tidak berubah, karena tidak membawa error code di mode mana pun |
+| Alasan | VMRUN memuat CR0 dari state-save sebelum menyampaikan event (§15.20), jadi CR0.PE di sana adalah mode penyampaiannya. EV = 1 di real mode tidak didefinisikan §15.20, dan EV = 0 di protected mode membuat handler #GP guest kehilangan error code-nya. Keduanya kini `AUDIT_REQUIRED` sebelum VMRUN, bukan diserahkan ke runtime |
+| Ditolak | (a) Menerima kedua encoding tanpa melihat CR0 dan menyerahkan pilihan EV ke handler: allowlist melebar, dan kesalahan handler sampai ke hardware. (b) Menjadikan `#GP(0)` real mode jalur fatal: melanggar "#GP(0) di mana pun prosesor menaikkannya" (TST-CPU-003) di trampolin AP |
+| Akibat kontrak | Dari area state-save hanya CR0.PE yang diperiksa, dan bit itu hanya menentukan encoding `#GP(0)` mana yang lolos (`vmcb.h`). RIP, DR6 dan RFLAGS tetap tidak diperiksa |
+
+**Test (TD-1).** Diuji dengan empat nilai CR0: 60000010h (saat reset) dan setiap bit kecuali PE, lalu PE saja dan PE dengan PG.
+- Nilai yang diterima di mode itu lolos, dan setiap perubahan satu bit-nya ditolak.
+- Setiap nilai bit 11:0 dengan V 0 atau 1 (8192 nilai per CR0) lolos hanya bila sama dengan 0, `#DB` atau `#GP(0)` mode itu. Jadi tidak ada exception lain, dengan atau tanpa EV, dan tidak ada TYPE lain.
+- Keempat event yang ditolak tetap ditolak.
+- Di launch, `#GP(0)` protected mode di LP 1 (CR0.PE 1), `#DB` di LP 0 dan `#GP(0)` real mode di LP 1 (CR0.PE 0) masing-masing lolos `check_control`, tetapi ditolak launch di LP itu.
+
+Test hingga tidak dapat memaku himpunan 64-bit secara persis. Misalnya, `#GP` dengan error code 18h, yang berbeda dua bit dari nilai yang diterima, tetap lolos test (mutan G20). Karena itu kata "persis" di N4 dan CHECKPOINT diganti, dan catatan PROGRESS sebelumnya diberi koreksi.
+
+**Bukti.**
+- **Test lama terhadap kode baru** gagal hanya di kasus `#GP(0)` dengan CR0 0 (baris 5885). **Test baru terhadap logika lama**, dengan konstanta baru saja, gagal di `#GP(0)` real mode (baris 5902). Hasilnya sama di Clang dan GCC.
+- **`REQUIRE`** naik dari 3506 ke 3507: tiga loop baru berada di dalam baris yang sudah ada, dan sweep menambah satu baris.
+- **Mutasi run 28** (`lapisid-work/round17/mutation/run28-sliceE2-*`; prediksi ditulis sebelum run): 20 mutan atas `vmcb.c`, verdict Clang 16.0.6 dan GCC 13.2.0 identik.
+  - 17 mati, semuanya di `REQUIRE` yang diprediksi. Untuk G18 dan G19, nomor barisnya 5789, bukan 5788 seperti diprediksi, karena pin konstanta baru menggeser baris sweep halaman sejauh satu.
+  - G16 dan G17 (CR0 dibaca 4 atau 1 byte) bertahan sebagai ekuivalen, karena hanya bit 0 yang dipakai.
+  - G20 bertahan sebagai batas test yang disebut di atas.
+  - Probe header H3 (konstanta real mode diubah) mati di pin konstanta: baris 5566 di Clang dan 5564 di GCC.
+- **Stack tidak berubah.** Frame `check_launch` 2416 byte (GCC) dan 2392 (Clang dan MSVC), rantai terdalam 5896 dan 5912.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.

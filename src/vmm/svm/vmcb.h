@@ -111,13 +111,16 @@
 #define LAPISID_SVM_TLB_CONTROL_NONE 0x00u
 #define LAPISID_SVM_TLB_CONTROL_FLUSH_GUEST_NON_GLOBAL 0x07u
 
-/* The two EVENTINJ values (Figure 15-5) that an emulated RDMSR or WRMSR
- * may need, docs/18 section 8.6: #GP(0), vector 0Dh, TYPE 3 (exception),
- * EV and V with error code 0, which a refused access raises with RIP
- * still at the instruction; and #DB, vector 01h, TYPE 3 and V, the
- * single-step trap of an instruction completed by emulation with
- * RFLAGS.TF set. */
+/* The EVENTINJ values (Figure 15-5) that an emulated RDMSR or WRMSR may
+ * need, docs/18 section 8.6. #GP(0), vector 0Dh, TYPE 3 (exception) and V,
+ * which a refused access raises with RIP still at the instruction, has two
+ * encodings: with EV and error code 0 while the guest's CR0.PE is 1, and
+ * without EV while it is 0, because an exception in real mode pushes only
+ * FLAGS, CS and IP (section 8.6, Figure 8-7). #DB, vector 01h, TYPE 3 and
+ * V, is the single-step trap of an instruction completed by emulation with
+ * RFLAGS.TF set; it pushes no error code in any mode. */
 #define LAPISID_SVM_EVENTINJ_GP0 UINT64_C(0x0000000080000B0D)
+#define LAPISID_SVM_EVENTINJ_GP0_REAL_MODE UINT64_C(0x000000008000030D)
 #define LAPISID_SVM_EVENTINJ_DB UINT64_C(0x0000000080000301)
 
 /* 060h bits 3:0 hold the 4-bit V_TPR; bits 7:4 are SBZ (Table B-1). */
@@ -237,10 +240,12 @@ typedef struct {
  *   both for the INIT obligation above, and reads of EFER (SVME is 1 in
  *   every guest), VM_CR (R_INIT, which the runtime sets) and VM_HSAVE_PA
  *   (the host save area's address). The exit handler raises #GP(0)
- *   wherever the processor would, by checking the access against its own
- *   table before any host RDMSR or WRMSR, never by letting the host take
- *   #GP: any IRET clears the NMI mask (see NMI above). No handler exists
- *   yet, so every MSR exit stops activation.
+ *   wherever the processor would, in the encoding for the guest's CR0.PE
+ *   (LAPISID_SVM_EVENTINJ_GP0 or LAPISID_SVM_EVENTINJ_GP0_REAL_MODE), by
+ *   checking the access against its own table before any host RDMSR or
+ *   WRMSR, never by letting the host take #GP: any IRET clears the NMI
+ *   mask (see NMI above). No handler exists yet, so every MSR exit stops
+ *   activation.
  * - IOPM. The baseline intercepts IOIO_PROT (vector 3 9C440008h), the
  *   owner's decision of 2026-12-17 (docs/18 section 8.8, option A). Before
  *   the first VMRUN on any LP the map at iopm_pa holds the image
@@ -317,14 +322,21 @@ lapisid_status lapisid_vmcb_initialize_control(
  *     EXITINTINFO) and 0C8h..0DFh (nRIP, fetched bytes), which the
  *     processor writes.
  *   - The host-reserved area 3E0h..3FFh may change.
- * - EVENTINJ is zero or exactly one of the two injections an emulated
- *   RDMSR or WRMSR may need (docs/18 section 8.6):
- *   LAPISID_SVM_EVENTINJ_GP0 or LAPISID_SVM_EVENTINJ_DB. Any other value
- *   is refused, whatever its source: another vector, TYPE, EV, error
- *   code or reserved bit, an NMI or an external interrupt, an
- *   EXITINTINFO event the runtime would reinject included.
- * Every other control byte must be zero. The state-save area is not
- * examined, nor are the MSRPM and IOPM contents (permission_maps.h). The
+ * - EVENTINJ is zero or one of the injections an emulated RDMSR or WRMSR
+ *   may need (docs/18 section 8.6): LAPISID_SVM_EVENTINJ_DB, or #GP(0) in
+ *   the encoding for the guest's mode, LAPISID_SVM_EVENTINJ_GP0 while the
+ *   state-save CR0.PE is 1 and LAPISID_SVM_EVENTINJ_GP0_REAL_MODE while it
+ *   is 0. VMRUN loads that CR0 before it delivers the event (section
+ *   15.20). With EV set in real mode section 15.20 defines no outcome, and
+ *   with EV clear in protected mode the guest's #GP handler would find no
+ *   error code. Any other value is refused, whatever its source: another
+ *   vector, TYPE, EV, error code or reserved bit, an NMI or an external
+ *   interrupt, an EXITINTINFO event the runtime would reinject included.
+ *   A reflected #DB has the #DB encoding, so this check cannot tell it
+ *   from the single-step trap.
+ * Every other control byte must be zero. Of the state-save area only
+ * CR0.PE is examined, and it decides only which #GP(0) encoding passes;
+ * the MSRPM and IOPM contents are not examined (permission_maps.h). The
  * encoding is checked, not whether the runtime chose the right
  * TLB_CONTROL, interrupt shadow or injection for this entry: an injected
  * #GP(0) needs RIP still at the instruction and an injected #DB the

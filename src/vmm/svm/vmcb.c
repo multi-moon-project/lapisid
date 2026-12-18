@@ -136,12 +136,20 @@ static int tlb_control_is_allowed(const lapisid_svm_capability *capability,
         has_flush_by_asid(capability);
 }
 
-/* EVENTINJ: nothing, or exactly one of the two injections of docs/18
- * section 8.6. */
-static int eventinj_is_allowed(uint64_t eventinj)
+/* CR0.PE, bit 0 (section 3.1.1). */
+#define LAPISID_CR0_PE UINT64_C(0x1)
+
+/* EVENTINJ: nothing, #DB, or the #GP(0) of docs/18 section 8.6 in the
+ * encoding for the guest's mode: with an error code while CR0.PE is 1, and
+ * without one in real mode, where an exception pushes only FLAGS, CS and
+ * IP (section 8.6). */
+static int eventinj_is_allowed(uint64_t eventinj, uint64_t guest_cr0)
 {
-    return eventinj == 0 || eventinj == LAPISID_SVM_EVENTINJ_GP0 ||
-           eventinj == LAPISID_SVM_EVENTINJ_DB;
+    if (eventinj == 0 || eventinj == LAPISID_SVM_EVENTINJ_DB)
+        return 1;
+    return eventinj == ((guest_cr0 & LAPISID_CR0_PE) != 0 ?
+                        LAPISID_SVM_EVENTINJ_GP0 :
+                        LAPISID_SVM_EVENTINJ_GP0_REAL_MODE);
 }
 
 lapisid_status lapisid_vmcb_check_control(
@@ -191,13 +199,14 @@ lapisid_status lapisid_vmcb_check_control(
          ~LAPISID_VMCB_INTERRUPT_STATE_MASK) != 0)
         return LAPISID_STATUS_AUDIT_REQUIRED;
     /* 090h..0C7h: nested paging alone (no SEV, SEV-ES, GMET, ROGPT, ...),
-     * no AVIC BAR or GHCB, no injection but #GP(0) or #DB, the N_CR3 as
-     * laid out,
+     * no AVIC BAR or GHCB, no injection but #DB or the #GP(0) of the
+     * guest's mode (the state-save CR0), the N_CR3 as laid out,
      * no LBR/VMSAVE/IBS/PMC virtualization and no clean bits. */
     if (get_le(bytes, LAPISID_VMCB_NESTED_CONTROL, 8) != LAPISID_VMCB_NP_ENABLE ||
         !bytes_are_zero(bytes, LAPISID_VMCB_NESTED_CONTROL + 8u,
                         LAPISID_VMCB_EVENTINJ) ||
-        !eventinj_is_allowed(get_le(bytes, LAPISID_VMCB_EVENTINJ, 8)) ||
+        !eventinj_is_allowed(get_le(bytes, LAPISID_VMCB_EVENTINJ, 8),
+                             get_le(bytes, LAPISID_VMCB_SAVE_CR0, 8)) ||
         get_le(bytes, LAPISID_VMCB_N_CR3, 8) != layout->nested_cr3_pa ||
         !bytes_are_zero(bytes, LAPISID_VMCB_VIRTUALIZATION_EXT,
                         LAPISID_VMCB_NRIP))

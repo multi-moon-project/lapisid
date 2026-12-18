@@ -5562,6 +5562,7 @@ static int test_vmcb_control_initialize(void)
             LAPISID_SVM_MSRPM_SIZE == UINT64_C(0x2000) &&
             LAPISID_SVM_IOPM_SIZE == UINT64_C(0x3000));
     REQUIRE(LAPISID_SVM_EVENTINJ_GP0 == UINT64_C(0x0000000080000b0d) &&
+            LAPISID_SVM_EVENTINJ_GP0_REAL_MODE == UINT64_C(0x000000008000030d) &&
             LAPISID_SVM_EVENTINJ_DB == UINT64_C(0x0000000080000301));
 
     /* Exact image; the first flush is 03h with FlushByAsid and 01h, which
@@ -5801,6 +5802,12 @@ static int test_vmcb_control_check(void)
         UINT64_C(0x0000000080000202), UINT64_C(0x0000000080000020),
         UINT64_C(0x0000000080000c0d), UINT64_C(0x0000000080000306)
     };
+    /* Guest CR0 values: real mode at reset (60000010h) and with every bit
+     * but PE, then PE alone and PE with PG and ET. */
+    static const uint64_t guest_cr0s[4] = {
+        UINT64_C(0x0000000060000010), UINT64_C(0xfffffffffffffffe),
+        UINT64_C(0x0000000000000001), UINT64_C(0x0000000080000011)
+    };
     lapisid_svm_capability capability;
     lapisid_svm_capability legacy;
     lapisid_svm_capability bad;
@@ -5808,6 +5815,7 @@ static int test_vmcb_control_check(void)
     lapisid_vmcb_control_layout other;
     uint32_t i;
     uint32_t bit;
+    uint32_t mode;
 
     REQUIRE(vmcb_test_capabilities(&capability, &legacy) == 0);
     vmcb_test_layout(&layout);
@@ -5873,26 +5881,46 @@ static int test_vmcb_control_check(void)
     other = layout; other.vmcb_pa += 0x1000;
     REQUIRE(lapisid_vmcb_check_control(&capability, &other, &vmcb_page) == LAPISID_STATUS_OK);
 
-    /* EVENTINJ: the two injections of docs/18 section 8.6 pass, #GP(0)
-     * (vector 0Dh, type 3, EV, V, error code 0) and #DB (vector 01h,
-     * type 3, V). Every single-bit change of either is refused: another
-     * vector or type, EV set or clear, a reserved bit, V clear, an error
-     * code. So are the events above. */
-    for (i = 0; i < 2u; ++i) {
-        const uint64_t event = i == 0 ? UINT64_C(0x0000000080000b0d) :
-                                        UINT64_C(0x0000000080000301);
-        vmcb_store(vmcb_page.bytes, 0x0a8, event, 8);
-        REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_OK);
-        for (bit = 0; bit < 64u; ++bit) {
-            vmcb_store(vmcb_page.bytes, 0x0a8, event ^ (UINT64_C(1) << bit), 8);
+    /* EVENTINJ: the injections of docs/18 section 8.6 pass, #DB (vector
+     * 01h, type 3, V) in any mode and #GP(0) (vector 0Dh, type 3, V, error
+     * code 0) in the encoding for the guest's CR0.PE, the state-save CR0 at
+     * 558h (400h + 158h, Table B-2): with EV while PE is 1, without EV in
+     * real mode, which pushes no error code (section 8.6). Only CR0 bit 0
+     * decides. Every single-bit change of an accepted value is refused:
+     * another vector or type, EV set or clear, a reserved bit, V clear, an
+     * error code. So is every other value of bits 11:0, with V set or
+     * clear: no other exception with or without EV, and no other type. So
+     * are the events above. A finite test cannot pin a 64-bit set; these
+     * are its neighbours that matter. */
+    for (mode = 0; mode < 4u; ++mode) {
+        const uint64_t gp0 = mode >= 2u ? UINT64_C(0x0000000080000b0d) :
+                                          UINT64_C(0x000000008000030d);
+        vmcb_store(vmcb_page.bytes, 0x558, guest_cr0s[mode], 8);
+        for (i = 0; i < 2u; ++i) {
+            const uint64_t event = i == 0 ? gp0 : UINT64_C(0x0000000080000301);
+            vmcb_store(vmcb_page.bytes, 0x0a8, event, 8);
+            REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_OK);
+            for (bit = 0; bit < 64u; ++bit) {
+                vmcb_store(vmcb_page.bytes, 0x0a8, event ^ (UINT64_C(1) << bit), 8);
+                REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+            }
+        }
+        for (i = 0; i < 0x2000u; ++i) {
+            const uint64_t event = ((uint64_t)(i >> 12) << 31) | (i & 0xfffu);
+            const lapisid_status expected =
+                event == 0 || event == gp0 ||
+                event == UINT64_C(0x0000000080000301) ?
+                LAPISID_STATUS_OK : LAPISID_STATUS_AUDIT_REQUIRED;
+            vmcb_store(vmcb_page.bytes, 0x0a8, event, 8);
+            REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == expected);
+        }
+        for (i = 0; i < 4u; ++i) {
+            vmcb_store(vmcb_page.bytes, 0x0a8, refused_events[i], 8);
             REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
         }
     }
-    for (i = 0; i < 4u; ++i) {
-        vmcb_store(vmcb_page.bytes, 0x0a8, refused_events[i], 8);
-        REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
-    }
     vmcb_store(vmcb_page.bytes, 0x0a8, 0, 8);
+    vmcb_store(vmcb_page.bytes, 0x558, 0, 8);
     REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_OK);
     /* Dropping the VMRUN or INIT intercept. */
     vmcb_page.bytes[0x010] = 0x7e;
@@ -11418,18 +11446,23 @@ static int test_vmcb_check_launch(void)
     REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
             vmcbs, 2, &group, audit, 0) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
-    /* A pending injection, #GP(0) on LP 1 and #DB on LP 0: each passes
+    /* A pending injection: #GP(0) on LP 1 with CR0.PE set, #DB on LP 0 and
+     * the real-mode #GP(0) on LP 1 with CR0.PE clear. Each passes
      * lapisid_vmcb_check_control but not the first VMRUN, before which no
      * guest instruction has run. */
-    for (i = 0; i < 2u; ++i) {
+    for (i = 0; i < 3u; ++i) {
+        const uint32_t lp = i == 1u ? 0u : 1u;
         REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
-        vmcb_store(launch_vmcbs[1u - i].bytes, 0x0a8,
+        vmcb_store(launch_vmcbs[lp].bytes, 0x558,
+                   i == 0 ? UINT64_C(0x0000000080000011) : 0, 8);
+        vmcb_store(launch_vmcbs[lp].bytes, 0x0a8,
                    i == 0 ? UINT64_C(0x0000000080000b0d) :
-                            UINT64_C(0x0000000080000301), 8);
-        REQUIRE(lapisid_vmcb_check_control(&capability, &layouts[1u - i],
-                vmcbs[1u - i]) == ok);
+                   i == 1u ? UINT64_C(0x0000000080000301) :
+                             UINT64_C(0x000000008000030d), 8);
+        REQUIRE(lapisid_vmcb_check_control(&capability, &layouts[lp],
+                vmcbs[lp]) == ok);
         REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
-                layouts, vmcbs, 2, &group, audit, 1u - i) == 0);
+                layouts, vmcbs, 2, &group, audit, lp) == 0);
         REQUIRE(launch_rolls_back(&group, 3u) == 0);
     }
 

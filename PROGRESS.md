@@ -2124,7 +2124,7 @@ Potongan ini menutup ketergantungan "`check_control` harus menerima encoding EVE
 
 ### Test lama yang berubah
 
-Test lama "`#GP(0)` ditolak sampai encoder injeksi ada" adalah satu-satunya yang gagal ketika seluruh test lama dijalankan terhadap kode baru (baris 5869 di live). Kasus itu menguji kontrak lama, jadi diganti sesuai keputusan (N4), bukan dilemahkan. Penggantinya memaku himpunan yang diterima secara persis:
+Test lama "`#GP(0)` ditolak sampai encoder injeksi ada" adalah satu-satunya yang gagal ketika seluruh test lama dijalankan terhadap kode baru (baris 5869 di live). Kasus itu menguji kontrak lama, jadi diganti sesuai keputusan (N4), bukan dilemahkan. Penggantinya memaku himpunan yang diterima secara persis (koreksi: klaim "persis" ini terlalu kuat, lihat tindak lanjut review di bawah):
 
 - setiap perubahan satu bit dari kedua nilai ditolak;
 - empat event lain ditolak;
@@ -2182,3 +2182,67 @@ Hasil gate di live:
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
 | `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## Tindak lanjut review potongan EVENTINJ: `#GP(0)` real mode dan sweep EVENTINJ (2026-12-17)
+
+Komit `fe980c9` direview secara adversarial dalam dua dimensi, masing-masing dengan verifikator. Hasilnya empat temuan: dua terkonfirmasi dan dua dibantah. Rinciannya di `docs/18` §22.6. Keputusan N5 didelegasikan pemilik dan dicatat dengan alasannya. Tidak ada yang menunggu pemilik.
+
+### Temuan dan perbaikan
+
+- **F1, terkonfirmasi.**
+  - `#GP(0)` di real mode tidak membawa error code (APM §8.6, Figure 8-7), jadi encoding-nya `0000_0000_8000_030Dh`. Allowlist lama menolak nilai itu.
+  - Real mode terjangkau lewat trampolin AP sesudah INIT yang diemulasikan.
+  - Perbaikan (N5): `check_control` menerima `#GP(0)` dalam encoding untuk CR0.PE state-save, yaitu `0000_0000_8000_0B0Dh` bila 1 dan `0000_0000_8000_030Dh` bila 0. Kombinasi lain ditolak.
+- **TD-1, terkonfirmasi.**
+  - Mutan yang menambah exception lain, misalnya `#AC(0)`, bertahan pada test lama.
+  - Perbaikan: test menyapu setiap nilai bit 11:0, dengan V 0 dan 1, untuk empat nilai CR0.
+  - Klaim "persis" di N4 dan CHECKPOINT diganti, dan catatan PROGRESS sebelumnya diberi koreksi.
+- **F2 dan TD-2, dibantah.**
+  - ICEBP tidak memicu intercept #DB, jadi loop reinjeksi yang digambarkan tidak terjadi. Teks N1 dan §8.6 tetap dirapikan: #DB yang dipantulkan berbagi encoding dengan trap single-step.
+  - Pin konstanta sudah memadai.
+
+### Yang diubah
+
+- **`src/vmm/svm/vmcb.h`:**
+  - konstanta `LAPISID_SVM_EVENTINJ_GP0_REAL_MODE`;
+  - komentar konstanta, kewajiban MSRPM dan kontrak `check_control`: dari state-save hanya CR0.PE yang diperiksa, dan hanya untuk `#GP(0)`.
+- **`src/vmm/svm/vmcb.c`:** `eventinj_is_allowed` kini menerima CR0 state-save.
+- **`tests/unit/test_native.c`:**
+  - pin konstanta;
+  - blok EVENTINJ `test_vmcb_control_check` untuk empat nilai CR0, dengan sweep 8192 nilai per CR0;
+  - kasus launch ketiga, `#GP(0)` real mode.
+- **Dokumen:**
+  - `docs/18`: §3, §8.6, §16 (D3), §22.2, N1, N4 dan §22.6 baru;
+  - `CHECKPOINT.md`;
+  - koreksi pada catatan PROGRESS potongan sebelumnya.
+
+### Bukti
+
+- **Test lama dan baru.** Test lama terhadap kode baru gagal hanya di `#GP(0)` dengan CR0 0 (baris 5885). Test baru terhadap logika lama, dengan konstanta baru saja, gagal di `#GP(0)` real mode (baris 5902). Hasilnya sama di Clang dan GCC.
+- **Jumlah test.** `REQUIRE` naik dari 3506 ke 3507. Test Python tetap 188.
+- **Mutasi run 28.** Alatnya `lapisid-work/round17/mutation/run_mutants_sliceE2.py`. Prediksi ditulis sebelum run di `run28-sliceE2-predictions.txt`.
+  - Ada 20 mutan, dan verdict Clang 16.0.6 dan GCC 13.2.0 identik.
+  - 17 mati di `REQUIRE` yang diprediksi. Untuk G18 dan G19 barisnya 5789, bukan 5788, karena pin baru menggeser baris.
+  - G16 dan G17 bertahan sebagai ekuivalen, dan G20 sebagai batas test yang tercatat.
+  - Probe header H3 mati di pin konstanta.
+- **Stack tidak berubah.** Frame `check_launch` 2416 byte dengan GCC dan 2392 dengan Clang dan target MSVC. Rantai terdalam 5896 dan 5912 byte.
+- **Privasi.** Semua nilai sintetis. Tidak ada evidence lab yang dibaca.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja (salinan live `fe980c9` ditambah perubahan ini) dan, sesudah penyalinan, di live `lapisid` cabang `p7c-step4-npt-design-b`, hasilnya sama:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+Proses penyalinan ke live:
+- Keenam file live lama dicadangkan ke `lapisid-work/live_backup_39` beserta SHA-256-nya. Checksum cocok untuk 6 file, baik terhadap cadangan maupun terhadap live sebelum penyalinan.
+- `diff -rq` antara salinan kerja dan live (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
+- Scan privasi atas baris yang ditambahkan, termasuk bagian PROGRESS ini (hanya hitungan), menemukan 0 UUID, 0 MAC, 0 hex panjang, 0 email dan 0 nama host.
