@@ -136,6 +136,14 @@ static int tlb_control_is_allowed(const lapisid_svm_capability *capability,
         has_flush_by_asid(capability);
 }
 
+/* EVENTINJ: nothing, or exactly one of the two injections of docs/18
+ * section 8.6. */
+static int eventinj_is_allowed(uint64_t eventinj)
+{
+    return eventinj == 0 || eventinj == LAPISID_SVM_EVENTINJ_GP0 ||
+           eventinj == LAPISID_SVM_EVENTINJ_DB;
+}
+
 lapisid_status lapisid_vmcb_check_control(
     const lapisid_svm_capability *capability,
     const lapisid_vmcb_control_layout *layout, const lapisid_vmcb *vmcb)
@@ -183,12 +191,13 @@ lapisid_status lapisid_vmcb_check_control(
          ~LAPISID_VMCB_INTERRUPT_STATE_MASK) != 0)
         return LAPISID_STATUS_AUDIT_REQUIRED;
     /* 090h..0C7h: nested paging alone (no SEV, SEV-ES, GMET, ROGPT, ...),
-     * no AVIC BAR or GHCB, no pending injection, the N_CR3 as laid out,
+     * no AVIC BAR or GHCB, no injection but #GP(0) or #DB, the N_CR3 as
+     * laid out,
      * no LBR/VMSAVE/IBS/PMC virtualization and no clean bits. */
     if (get_le(bytes, LAPISID_VMCB_NESTED_CONTROL, 8) != LAPISID_VMCB_NP_ENABLE ||
         !bytes_are_zero(bytes, LAPISID_VMCB_NESTED_CONTROL + 8u,
                         LAPISID_VMCB_EVENTINJ) ||
-        get_le(bytes, LAPISID_VMCB_EVENTINJ, 8) != 0 ||
+        !eventinj_is_allowed(get_le(bytes, LAPISID_VMCB_EVENTINJ, 8)) ||
         get_le(bytes, LAPISID_VMCB_N_CR3, 8) != layout->nested_cr3_pa ||
         !bytes_are_zero(bytes, LAPISID_VMCB_VIRTUALIZATION_EXT,
                         LAPISID_VMCB_NRIP))
@@ -476,6 +485,7 @@ lapisid_status lapisid_vmcb_check_launch(
         if (layouts[i].nested_cr3_pa != space->root_pa ||
             vmcb->bytes[LAPISID_VMCB_TLB_CONTROL] !=
                 capability->npt_change_tlb_control ||
+            get_le(vmcb->bytes, LAPISID_VMCB_EVENTINJ, 8) != 0 ||
             !npt_claims_hold(ledger, &layouts[i], i))
             return launch_refused(group, i, LAPISID_STATUS_AUDIT_REQUIRED);
     }

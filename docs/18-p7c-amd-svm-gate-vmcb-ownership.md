@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), pengklasifikasi memory map UEFI dan pengikatannya ke launch, serta snapshot ACPI dan penolakan TPM/IOMMU di launch
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), pengklasifikasi memory map UEFI dan pengikatannya ke launch, snapshot ACPI dan penolakan TPM/IOMMU di launch, serta allowlist EVENTINJ #GP(0)/#DB
 
-Status 2026-12-16, ditambah §9 sampai §21 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §22 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -62,7 +62,7 @@ Dua fungsi memakai baseline ini:
   - 070h–08Fh dan 0C8h–0DFh, yang ditulis prosesor;
   - 3E0h–3FFh, milik host.
 
-  EVENTINJ wajib nol karena encoder injeksi belum ada.
+  EVENTINJ wajib nol, atau sejak §22 tepat `#GP(0)` (`0000_0000_8000_0B0Dh`) atau `#DB` (`0000_0000_8000_0301h`). Launch tetap mewajibkan nol.
 - `lapisid_vmcb_check_ownership()`:
   1. Keempat alamat layout harus page-aligned (`INVALID_ARGUMENT`).
   2. `lapisid_page_ledger_audit`, lalu `lapisid_page_ledger_check_translation`; status keduanya diteruskan. Yang kedua juga menolak alamat mapping di atas lebar ledger, sehingga alias C-bit tidak dapat mencapai halaman ini selama ledger diinisialisasi dengan lebar efektif gate (kewajiban pemanggil) dan SYSCFG mempertahankan bit enkripsi yang dibaca gate (§4).
@@ -75,7 +75,7 @@ Kewajiban runtime yang tidak dapat diperiksa host-side, sehingga belum ada yang 
   - menyalakan R_INIT pada setiap LP setelah gate dan sebelum VMRUN pertama LP itu, tetapi baru setelah LP berjalan di IDT LapisID, yang handler #SX-nya menangani setiap INIT di host mode, dan tidak ada lagi kode firmware yang akan mengirim INIT ke LP itu, langsung maupun lewat broadcast all-excluding-self (Table 16-4), seperti yang dapat dilakukan MP services untuk membangunkan atau memarkir AP;
   - setelah setiap #VMEXIT(INIT), menjalankan STGI di host mode, menerima #SX, mengemulasikan INIT pada state guest dan mengambil vektor SIPI dari tulisan ICR guest (ICR x2APIC, MSR 830h, lewat MSRPM, atau halaman ICR xAPIC lewat NPT), baru melanjutkan guest;
   - mematikan R_INIT saat teardown.
-- **NMI.** Jendela STGI itu juga mengirim ke IDT host NMI yang tertahan sejak #VMEXIT (Table 15-10 dan 15-13). Host wajib mengembalikannya ke guest, bukan membuangnya; begitu pula NMI yang pengirimannya terpotong oleh exit dan kini tercatat di EXITINTINFO (§15.7.2). EVENTINJ tidak dapat dipakai: `lapisid_vmcb_check_control()` menolak EVENTINJ yang tidak nol, dan NMI yang diinjeksi tidak memblokir NMI berikutnya (§15.20), sehingga tanpa intercept NMI, NMI fisik dapat bersarang di handler NMI guest. Satu cara tanpa kedua masalah itu: setelah CLGI, kirim IPI NMI ke APIC ID LP itu sendiri (Table 16-4 hanya mengizinkan NMI dengan destination atau all-excluding-self). NMI itu tertahan sampai VMRUN menyalakan GIF, lalu diterima guest seperti NMI biasa, dengan pemblokiran NMI normal (Table 15-13). Pemblokiran itu adalah mask NMI prosesor, yang tidak termasuk state yang ditukar VMRUN dan #VMEXIT (§15.5.1, §15.6) dan dihapus oleh IRET mana pun (§8.2.3). Karena itu, setelah exit yang terjadi di dalam handler NMI guest, host tidak boleh menjalankan IRET sebelum VMRUN berikutnya: jalur exit berjalan dengan interrupt mati dan tanpa exception, kecuali #SX dari INIT, yang toh me-reinitialize guest. Cara ini menuntut local APIC aktif (APIC_BASE.AE, §16.3.1). APIC_BASE memuat nilai pilihan guest (RDMSR dan WRMSR-nya exit lewat MSRPM dan, selama `msr_policy.h` menandainya `AUDIT_REQUIRED`, menghentikan aktivasi), jadi host membaca AE dan EXTD setiap kali mengembalikan NMI, dan cara ini tidak tersedia selama AE 0. Pada mode xAPIC, tulisan ke doubleword rendah ICR mengirim IPI ke tujuan di doubleword tinggi (§16.5), yang mungkin baru ditulis guest tepat sebelum exit; karena itu host menyimpan doubleword tinggi itu lebih dulu dan memulihkannya sebelum VMRUN. ICR x2APIC (MSR 830h) menerima kedua bagian dalam satu WRMSR. Alternatifnya adalah intercept NMI dan IRET dengan pemblokiran NMI diemulasikan runtime, atau NMI virtualization (§15.21.10), yang menuntut Fn8000_000A_EDX[VNMI] dan intercept NMI; baseline yang diterima `lapisid_vmcb_check_control()` saat ini tidak mengizinkan keduanya (tanpa intercept NMI/IRET dan tanpa V_NMI_ENABLE). Prosesor lab melaporkan VNMI 0 (bit 25 dari `101BBCFFh`).
+- **NMI.** Jendela STGI itu juga mengirim ke IDT host NMI yang tertahan sejak #VMEXIT (Table 15-10 dan 15-13). Host wajib mengembalikannya ke guest, bukan membuangnya; begitu pula NMI yang pengirimannya terpotong oleh exit dan kini tercatat di EXITINTINFO (§15.7.2). EVENTINJ tidak dapat dipakai: `lapisid_vmcb_check_control()` menolak setiap EVENTINJ selain `#GP(0)` dan `#DB` (§22), dan NMI yang diinjeksi tidak memblokir NMI berikutnya (§15.20), sehingga tanpa intercept NMI, NMI fisik dapat bersarang di handler NMI guest. Satu cara tanpa kedua masalah itu: setelah CLGI, kirim IPI NMI ke APIC ID LP itu sendiri (Table 16-4 hanya mengizinkan NMI dengan destination atau all-excluding-self). NMI itu tertahan sampai VMRUN menyalakan GIF, lalu diterima guest seperti NMI biasa, dengan pemblokiran NMI normal (Table 15-13). Pemblokiran itu adalah mask NMI prosesor, yang tidak termasuk state yang ditukar VMRUN dan #VMEXIT (§15.5.1, §15.6) dan dihapus oleh IRET mana pun (§8.2.3). Karena itu, setelah exit yang terjadi di dalam handler NMI guest, host tidak boleh menjalankan IRET sebelum VMRUN berikutnya: jalur exit berjalan dengan interrupt mati dan tanpa exception, kecuali #SX dari INIT, yang toh me-reinitialize guest. Cara ini menuntut local APIC aktif (APIC_BASE.AE, §16.3.1). APIC_BASE memuat nilai pilihan guest (RDMSR dan WRMSR-nya exit lewat MSRPM dan, selama `msr_policy.h` menandainya `AUDIT_REQUIRED`, menghentikan aktivasi), jadi host membaca AE dan EXTD setiap kali mengembalikan NMI, dan cara ini tidak tersedia selama AE 0. Pada mode xAPIC, tulisan ke doubleword rendah ICR mengirim IPI ke tujuan di doubleword tinggi (§16.5), yang mungkin baru ditulis guest tepat sebelum exit; karena itu host menyimpan doubleword tinggi itu lebih dulu dan memulihkannya sebelum VMRUN. ICR x2APIC (MSR 830h) menerima kedua bagian dalam satu WRMSR. Alternatifnya adalah intercept NMI dan IRET dengan pemblokiran NMI diemulasikan runtime, atau NMI virtualization (§15.21.10), yang menuntut Fn8000_000A_EDX[VNMI] dan intercept NMI; baseline yang diterima `lapisid_vmcb_check_control()` saat ini tidak mengizinkan keduanya (tanpa intercept NMI/IRET dan tanpa V_NMI_ENABLE). Prosesor lab melaporkan VNMI 0 (bit 25 dari `101BBCFFh`).
 - **MSRPM.** Sebelum VMRUN pertama pada LP mana pun, peta di `msrpm_pa` berisi image yang ditulis `lapisid_svm_msrpm_initialize()` (setiap byte FFh), lolos `lapisid_svm_msrpm_check()` dan tidak ditulis lagi (§8). Dengan MSR_PROT, setiap RDMSR dan WRMSR yang lolos exception umum semua MSR (#GP di luar CPL 0) menjadi exit (§15.11). Peta yang kelak melewatkan suatu MSR wajib tetap meng-intercept lantai di §8.4. Lantai itu memuat tulis ke EFER, SYSCFG, HWCR, VM_CR, VM_HSAVE_PA dan SVM_KEY. Kelima MSR terakhir tidak termasuk state yang ditukar VMRUN, sehingga tulisan guest akan mengubahnya untuk host. Khusus SYSCFG: MemEncryptionModeEn dan HostMultiKeyMemEncrModeEn tetap dapat ditulis sampai salah satunya diset (§3.2.1). Bila diset setelah gate, keduanya dapat mengubah alamat yang sudah diterima `check_translation` menjadi alias halaman terlindungi, lewat C-bit atau field EncrKeyID (§7.10.4, §7.10.9). Lantai juga memuat:
   - tulis ke APIC_BASE, yang bit EXTD dan field base-nya menentukan letak ICR guest (§16.3.1, §16.9);
   - tulis ke ICR x2APIC (830h). Ini dan APIC_BASE di atas dibutuhkan kewajiban INIT;
@@ -362,7 +362,7 @@ Test langkah 5 mencakup keempat kasus: selesai, selesai dengan RF 1 dan breakpoi
 
 Untuk fault dan nilai:
 
-- `check_control` dijalankan sebelum setiap VMRUN (§8.5), jadi memerlukan relaksasi berupa daftar tepat encoding yang boleh diinjeksi handler: `#GP(0)` dan `#DB` di atas, ditambah reinjeksi bila intercept #AC/#DB (§7) kelak ditambahkan. Bila model timer (docs/15 §4.3) memilih emulasi lewat TSC_OFFSET, relaksasi TSC_OFFSET yang tepat juga diperlukan.
+- `check_control` dijalankan sebelum setiap VMRUN (§8.5), jadi memerlukan relaksasi berupa daftar tepat encoding yang boleh diinjeksi handler: `#GP(0)` dan `#DB` di atas, ditambah reinjeksi bila intercept #AC/#DB (§7) kelak ditambahkan. Relaksasi untuk `#GP(0)` dan `#DB` dibuat di §22. Bila model timer (docs/15 §4.3) memilih emulasi lewat TSC_OFFSET, relaksasi TSC_OFFSET yang tepat juga diperlukan.
 - Keputusan `UNSUPPORTED` dan `AUDIT_REQUIRED` menghentikan aktivasi.
 - Host tidak boleh menerima #GP sendiri, karena IRET menghapus mask NMI (§3).
 - Akses tidak pernah diteruskan ke hardware begitu saja, dan nilai tidak pernah dikarang.
@@ -1782,7 +1782,7 @@ AVIC tetap ditolak.
   - **Stack.** Setiap frame stack tetap di bawah 4 KiB pada target UEFI MSVC.
   - **Pengukuran.** Jalur baca, tulis, pemeriksaan dan pengujian flag per exit diukur dalam siklus di LP lab pada frekuensi kerja.
 - **Ketergantungan.**
-  - `check_control` harus menerima encoding EVENTINJ #GP(0).
+  - `check_control` harus menerima encoding EVENTINJ #GP(0). Selesai di §22.
   - Harus ada jalur fatal runtime yang menghentikan semua LP.
   - PAT (277h) diemulasikan lewat G_PAT dengan aturan #GP APM 3.46 §7.8.1, karena VMRUN menolak G_PAT yang tidak valid (§15.25.4).
 
@@ -1842,7 +1842,7 @@ Langkah 1 sampai 3 tidak menunggu pemilik.
 3. **Pengklasifikasi memory map.** Memory map dipetakan menjadi range sumber untuk RAM, FIRMWARE_DATA, LEGACY dan LOW_MMIO, ditambah potongan yang tidak bergantung pada catatan platform. Penolakan memory map R13 termasuk di sini. Selesai host-side di §19; pengikatannya ke launch di §20.
 4. **Format catatan platform dan pencocokannya.** Data nyatanya butuh tindakan pemilik 2–4, tetapi formatnya dapat diuji dengan data sintetis. Potongan ini juga membawa aturan (g) (§16.3) dan pencocokan signature XSDT persis (R13). Snapshot ACPI yang akan dicocokkan sudah diperiksa launch sejak §21.
 5. **CONFIG dan PORT_ALIAS**, setelah PPR 56214 diperiksa. §8.8 sudah diputuskan (A, §18), jadi keduanya hanya READ.
-6. **Handler bayangan MTRR (D3).** Butuh EVENTINJ #GP(0) di `check_control` dan jalur fatal runtime.
+6. **Handler bayangan MTRR (D3).** Butuh EVENTINJ #GP(0) di `check_control` (selesai di §22) dan jalur fatal runtime.
 7. **Tahap IOMMU**, yang berada di jalur kritis (§16.5). Tahap ini tidak boleh melonggarkan penolakan IOMMU launch (§21) sebelum pencocokan catatan dengan aturan (g) ada.
 
 ### 16.8 Yang belum diverifikasi
@@ -2483,3 +2483,67 @@ Yang tidak dibuktikan:
   - berapa lama salinan disimpan dan di tipe memori apa;
   - apa persisnya yang diikat atestasi (g);
   - apakah BDS vendor lab memberi sinyal ReadyToBoot sebelum memuat boot option, seperti EDK2. Jawabannya membatasi seberapa lambat snapshot dapat diambil.
+
+## 22. Langkah 5 (persiapan) — allowlist EVENTINJ #GP(0) dan #DB di `check_control` (`src/vmm/svm/vmcb.{h,c}`)
+
+Status 2026-12-17: **host-side saja.** Potongan ini menutup ketergantungan "`check_control` harus menerima encoding EVENTINJ #GP(0)" dari handler bayangan MTRR (§16, langkah 6 di §16.7) dan relaksasi yang dicatat §8.6. Handler exit MSR dan IOIO, dispatcher exit dan jalur fatal runtime belum ada, dan tidak ada VMRUN. Keputusannya didelegasikan pemilik (§14.1) dan dicatat di §22.3. Tidak ada yang memerlukan tindakan pemilik.
+
+### 22.1 Celah yang ditutup
+
+`lapisid_vmcb_check_control` menolak setiap EVENTINJ yang bukan nol, karena encoder injeksi belum ada. Padahal:
+
+- §8.6 dan §16 (D3) menuntut handler MSR dapat menaikkan `#GP(0)`, dan dapat menyelesaikan emulasi dengan trap single-step `#DB` bila RFLAGS.TF guest 1;
+- `check_control` dijalankan sebelum setiap VMRUN (§8.5).
+
+Tanpa relaksasi, handler bayangan MTRR tidak dapat dibangun di atas pemeriksaan ini.
+
+### 22.2 Yang diubah
+
+- **`vmcb.h`** mendapat dua konstanta dari Figure 15-5 dan Table 15-11 (APM 3.46 §15.20):
+  - `LAPISID_SVM_EVENTINJ_GP0` = `0000_0000_8000_0B0Dh`: vector 0Dh, TYPE 3 (exception), EV dan V, error code 0;
+  - `LAPISID_SVM_EVENTINJ_DB` = `0000_0000_8000_0301h`: vector 01h, TYPE 3 dan V.
+- **`lapisid_vmcb_check_control`** menerima EVENTINJ 0, atau tepat salah satu dari kedua nilai itu.
+  - Nilai lain tetap `AUDIT_REQUIRED`: vector, TYPE, EV, error code atau bit reserved yang lain, NMI dan interrupt eksternal, termasuk event EXITINTINFO yang hendak diinjeksi ulang runtime.
+  - Yang diperiksa encoding-nya, bukan apakah runtime memilih injeksi yang benar. `#GP(0)` membutuhkan RIP yang tetap di instruksi, dan `#DB` membutuhkan DR6 dan RFLAGS yang sesuai. Keduanya field state-save yang tidak diperiksa fungsi ini, sama seperti TLB_CONTROL dan interrupt shadow.
+- **`lapisid_vmcb_check_launch` langkah 12** kini mewajibkan EVENTINJ 0 di setiap LP. Belum ada instruksi guest yang berjalan, jadi belum ada emulasi yang dapat menaikkan sesuatu. Sebelumnya hal ini hanya tersirat dari `check_control`.
+- **Catatan NMI di `vmcb.h`** disesuaikan: injeksi NMI tetap ditolak, dan rute NMI tetap self-IPI.
+- **Catatan stack di `vmcb.h`** diperbarui (§22.4).
+
+### 22.3 Keputusan delegasi (N1–N4)
+
+Prefiks N dipakai karena D, E, J, K dan M sudah dipakai.
+
+| ID | Keputusan | Alasan |
+|---|---|---|
+| N1 | Allowlist berupa persis dua nilai 64-bit, bukan aturan per field (misalnya "TYPE 3 dengan vector apa pun") | §8.6 hanya membutuhkan dua encoding. Setiap encoding tambahan memperluas apa yang dapat dikirim runtime ke guest tanpa pemeriksaan. Encoding lain, misalnya reinjeksi bila intercept #AC/#DB (§7) kelak ada, ditambahkan saat dibutuhkan beserta test-nya |
+| N2 | NMI dan interrupt eksternal tetap ditolak | NMI yang diinjeksi tidak memblokir NMI berikutnya (§15.20). Rute NMI yang dipilih adalah self-IPI (catatan NMI `vmcb.h`) |
+| N3 | Launch mewajibkan EVENTINJ 0 | VMRUN pertama menjalankan instruksi guest pertama, jadi injeksi sebelum itu tidak punya instruksi asal. Ini sejalan dengan TLB_CONTROL yang dipaku ke flush pertama |
+| N4 | Test lama "`#GP(0)` ditolak sampai encoder injeksi ada" diganti | Test itu menguji kontrak lama, dan hanya test itu yang gagal terhadap kode baru (§22.4). Penggantinya memaku himpunan yang diterima secara persis, jadi tidak melemahkan negative test |
+
+### 22.4 Bukti
+
+- **Test.** `REQUIRE` naik dari 3498 ke 3506.
+  - `test_vmcb_control_check`:
+    - kedua nilai lolos;
+    - setiap perubahan satu bit dari keduanya (64 bit masing-masing) ditolak;
+    - NMI (TYPE 2), interrupt eksternal (vector 20h), vector 0Dh dengan EV sebagai TYPE 4, dan `#UD` ditolak;
+    - kedua konstanta dipaku;
+    - sweep satu bit seluruh halaman tetap berlaku, jadi setiap EVENTINJ satu bit dari 0 ditolak.
+  - `test_vmcb_check_launch`: `#GP(0)` di LP 1 dan `#DB` di LP 0 masing-masing lolos `check_control`, tetapi ditolak launch di LP itu, dengan rollback seluruh LP.
+- **Test lama terhadap kode baru** gagal, dan hanya di kasus `#GP(0)` lama (baris 5869 di live). Jadi perubahan test memang dituntut keputusan, bukan pelemahan.
+- **Mutasi** (run 27, `lapisid-work/round17/mutation/run27-sliceE-*`; prediksi ditulis sebelum run). Ada 15 mutan atas `vmcb.c`, dan verdict Clang 16.0.6 dan GCC 13.2.0 identik.
+  - 14 mati, masing-masing di baris yang diprediksi.
+  - E13 bertahan, sesuai prediksi. Mutan ini membuat launch hanya membandingkan dword rendah EVENTINJ, dan ekuivalen: `check_control`, yang berjalan lebih dulu di langkah 12, sudah membatasi EVENTINJ ke 0, `#GP(0)` dan `#DB`, yang dword tingginya semua 0.
+  - Dua probe header (nilai konstanta diubah) mati di pin konstanta.
+- **Stack**, -O1 x86-64:
+  - frame `check_launch` 2416 byte dengan GCC 13.2, turun 16 byte, dan tetap 2392 dengan Clang 16 (juga target MSVC);
+  - rantai terdalam 5896 byte (GCC) dan 5912 (Clang);
+  - lewat `lapisid_npt_sources_check` 3688 (GCC), 3416 (Clang) dan 3432 (MSVC);
+  - lewat kedua pemeriksaan ACPI paling dalam 2712;
+  - tidak ada frame yang mencapai 4 KiB.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 22.5 Yang belum
+
+- Handler exit MSR dan IOIO yang menaikkan `#GP(0)` atau menyelesaikan emulasi (§8.6), dispatcher exit, dan jalur fatal runtime yang menghentikan semua LP.
+- Reinjeksi event dari EXITINTINFO. Apakah dibutuhkan, dan untuk encoding apa, dinilai bersama dispatcher exit: exit mana yang dapat terjadi selama penyampaian event dengan intercept yang ada. Setiap encoding tambahan masuk allowlist bersama test-nya (N1).

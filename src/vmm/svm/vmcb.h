@@ -111,6 +111,15 @@
 #define LAPISID_SVM_TLB_CONTROL_NONE 0x00u
 #define LAPISID_SVM_TLB_CONTROL_FLUSH_GUEST_NON_GLOBAL 0x07u
 
+/* The two EVENTINJ values (Figure 15-5) that an emulated RDMSR or WRMSR
+ * may need, docs/18 section 8.6: #GP(0), vector 0Dh, TYPE 3 (exception),
+ * EV and V with error code 0, which a refused access raises with RIP
+ * still at the instruction; and #DB, vector 01h, TYPE 3 and V, the
+ * single-step trap of an instruction completed by emulation with
+ * RFLAGS.TF set. */
+#define LAPISID_SVM_EVENTINJ_GP0 UINT64_C(0x0000000080000B0D)
+#define LAPISID_SVM_EVENTINJ_DB UINT64_C(0x0000000080000301)
+
 /* 060h bits 3:0 hold the 4-bit V_TPR; bits 7:4 are SBZ (Table B-1). */
 #define LAPISID_VMCB_V_TPR_MASK UINT64_C(0x0f)
 
@@ -176,38 +185,36 @@ typedef struct {
  *   at launch (firmware_lp_match.h), and a processor both lists leave out,
  *   but present and parked, would otherwise start natively, outside
  *   LapisID.
- * - NMI. That STGI window also delivers any NMI held since the #VMEXIT to
- *   the host IDT (Tables 15-10 and 15-13); the host hands it back to the
- *   guest instead of dropping it, as it does an NMI whose delivery the
- *   exit interrupted, which then sits in EXITINTINFO (section 15.7.2).
- *   EVENTINJ cannot do that: lapisid_vmcb_check_control refuses a nonzero
- *   EVENTINJ, and an injected NMI does not block further NMIs (section
+ * - NMI. That STGI window also delivers any NMI held since the #VMEXIT to the
+ *   host IDT (Tables 15-10 and 15-13); the host hands it back to the guest
+ *   instead of dropping it, as it does an NMI whose delivery the exit
+ *   interrupted, which then sits in EXITINTINFO (section 15.7.2). EVENTINJ
+ *   cannot do that: lapisid_vmcb_check_control refuses every EVENTINJ but
+ *   #GP(0) and #DB, and an injected NMI does not block further NMIs (section
  *   15.20), so without an NMI intercept a physical NMI could nest into the
- *   guest's handler. One way that needs neither: after CLGI, send this LP
- *   an NMI IPI addressed to its own APIC ID (Table 16-4 allows NMI only
- *   with a destination or all-excluding-self). It is held until VMRUN sets
- *   GIF and is then taken in the guest like any NMI, with the usual NMI
- *   blocking (Table 15-13). That blocking is the processor's NMI mask,
- *   which is not part of the state VMRUN and #VMEXIT switch (sections
- *   15.5.1 and 15.6) and which any IRET clears (section 8.2.3). So after
- *   an exit taken inside the guest's NMI handler the host executes no IRET
- *   before the next VMRUN: its exit path runs with interrupts disabled and
- *   takes no exception, except the #SX of an INIT, after which the guest
- *   is reinitialized anyway. The route needs the local APIC enabled
- *   (APIC_BASE.AE, section 16.3.1). APIC_BASE holds the value the guest
- *   chose (its RDMSR and WRMSR exit through the MSRPM and, while
- *   msr_policy.h marks them AUDIT_REQUIRED, stop activation), so the host
- *   reads AE and EXTD at every hand-back and has no route while AE is
- *   clear. In xAPIC mode, writing the ICR's low doubleword sends the IPI
- *   to the destination in its high doubleword (section 16.5), which the
- *   guest may have written just before the exit, so the host saves that
- *   doubleword first and restores it before VMRUN; the x2APIC ICR (830h)
+ *   guest's handler. One way that needs neither: after CLGI, send this LP an
+ *   NMI IPI addressed to its own APIC ID (Table 16-4 allows NMI only with a
+ *   destination or all-excluding-self). It is held until VMRUN sets GIF and
+ *   is then taken in the guest like any NMI, with the usual NMI blocking
+ *   (Table 15-13). That blocking is the processor's NMI mask, which is not
+ *   part of the state VMRUN and #VMEXIT switch (sections 15.5.1 and 15.6) and
+ *   which any IRET clears (section 8.2.3). So after an exit taken inside the
+ *   guest's NMI handler the host executes no IRET before the next VMRUN: its
+ *   exit path runs with interrupts disabled and takes no exception, except
+ *   the #SX of an INIT, after which the guest is reinitialized anyway. The
+ *   route needs the local APIC enabled (APIC_BASE.AE, section 16.3.1).
+ *   APIC_BASE holds the value the guest chose (its RDMSR and WRMSR exit
+ *   through the MSRPM and, while msr_policy.h marks them AUDIT_REQUIRED, stop
+ *   activation), so the host reads AE and EXTD at every hand-back and has no
+ *   route while AE is clear. In xAPIC mode, writing the ICR's low doubleword
+ *   sends the IPI to the destination in its high doubleword (section 16.5),
+ *   which the guest may have written just before the exit, so the host saves
+ *   that doubleword first and restores it before VMRUN; the x2APIC ICR (830h)
  *   takes both halves in one WRMSR. The alternatives are the NMI and IRET
  *   intercepts, with the runtime emulating NMI blocking, or NMI
- *   virtualization (section 15.21.10), which needs Fn8000_000A_EDX[VNMI]
- *   and the NMI intercept; lapisid_vmcb_check_control accepts neither
- *   today, as its baseline has no NMI or IRET intercept and no
- *   V_NMI_ENABLE.
+ *   virtualization (section 15.21.10), which needs Fn8000_000A_EDX[VNMI] and
+ *   the NMI intercept; lapisid_vmcb_check_control accepts neither today, as
+ *   its baseline has no NMI or IRET intercept and no V_NMI_ENABLE.
  * - MSRPM. Before the first VMRUN on any LP the map at msrpm_pa holds the
  *   image lapisid_svm_msrpm_initialize writes (every byte FFh) and passes
  *   lapisid_svm_msrpm_check (permission_maps.h), and nothing writes it
@@ -310,11 +317,19 @@ lapisid_status lapisid_vmcb_initialize_control(
  *     EXITINTINFO) and 0C8h..0DFh (nRIP, fetched bytes), which the
  *     processor writes.
  *   - The host-reserved area 3E0h..3FFh may change.
- * - EVENTINJ must be zero, since no injection encoder exists yet.
+ * - EVENTINJ is zero or exactly one of the two injections an emulated
+ *   RDMSR or WRMSR may need (docs/18 section 8.6):
+ *   LAPISID_SVM_EVENTINJ_GP0 or LAPISID_SVM_EVENTINJ_DB. Any other value
+ *   is refused, whatever its source: another vector, TYPE, EV, error
+ *   code or reserved bit, an NMI or an external interrupt, an
+ *   EXITINTINFO event the runtime would reinject included.
  * Every other control byte must be zero. The state-save area is not
  * examined, nor are the MSRPM and IOPM contents (permission_maps.h). The
  * encoding is checked, not whether the runtime chose the right
- * TLB_CONTROL or interrupt shadow for this entry. Returns:
+ * TLB_CONTROL, interrupt shadow or injection for this entry: an injected
+ * #GP(0) needs RIP still at the instruction and an injected #DB the
+ * matching DR6 and RFLAGS, state-save fields this check does not
+ * examine. Returns:
  * - AUDIT_REQUIRED on any mismatch.
  * - UNSUPPORTED for a capability the gate could not produce.
  * - INVALID_ARGUMENT for NULL pointers or an invalid layout.
@@ -492,12 +507,13 @@ typedef struct {
  *    (INVALID_ARGUMENT); the VMCB passes lapisid_vmcb_check_control for
  *    layouts[i] (whose status is returned, INVALID_ARGUMENT for NULL);
  *    layouts[i] names the space's root as N_CR3, the VMCB's TLB_CONTROL is
- *    exactly the capability's first flush (npt_change_tlb_control), and
- *    the VMCB, MSRPM and IOPM are claimed as lapisid_vmcb_check_npt_ownership
- *    requires (AUDIT_REQUIRED).
+ *    exactly the capability's first flush (npt_change_tlb_control), its
+ *    EVENTINJ is zero (no guest instruction has run, so no emulation can
+ *    have raised anything), and the VMCB, MSRPM and IOPM are claimed as
+ *    lapisid_vmcb_check_npt_ownership requires (AUDIT_REQUIRED).
  * So every LP publishes the same N_CR3, the same MSRPM and IOPM (the ledger
  * admits one claim of each) and a first VMRUN that flushes this guest's
- * TLB entries, and no LP has run the guest yet.
+ * TLB entries and injects nothing, and no LP has run the guest yet.
  * On every failure with a non-NULL group the failure is recorded there
  * (lapisid_lp_group_fail) against the first failing LP, or
  * LAPISID_LP_INDEX_UNKNOWN when no single LP is at fault, so no LP can be
@@ -506,13 +522,14 @@ typedef struct {
  * failure. Nothing else is written: the VMCBs, ledger, space, tables,
  * regions and evidence are only read. The map (2080 bytes), the zones (32
  * bytes) and the ACPI inventory (12 bytes) live in this function's frame.
- * Measured at -O1 for x86-64, that frame is 2432 bytes with GCC 13.2 and
+ * Measured at -O1 for x86-64, that frame is 2416 bytes with GCC 13.2 and
  * 2392 with Clang 16 (also for the MSVC target), and the deepest call
- * chain below it, through lapisid_mtrr_map_build, brings the stack to 5912
- * bytes with either; the chain through lapisid_npt_sources_check reaches
- * 3704 bytes with GCC and 3416 with Clang (3432 for the MSVC target), and
- * the chains through the two ACPI checks at most 2728 bytes (docs/18
- * section 21.7). No frame reaches the 4 KiB at which the MSVC target
+ * chain below it, through lapisid_mtrr_map_build, brings the stack to 5896
+ * bytes with GCC and 5912 with Clang; the chain through
+ * lapisid_npt_sources_check reaches 3688 bytes with GCC and 3416 with
+ * Clang (3432 for the MSVC target), and the chains through the two ACPI
+ * checks at most 2712 bytes (docs/18 sections 21.7 and 22.4). No frame
+ * reaches the 4 KiB at which the MSVC target
  * probes the stack (docs/18 section 20.5). After
  * OK the caller releases every LP, each with host_pat in its PAT MSR; each
  * LP marks itself active only after its own first VMRUN succeeded, and the

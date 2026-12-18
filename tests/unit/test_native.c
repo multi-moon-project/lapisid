@@ -5561,6 +5561,8 @@ static int test_vmcb_control_initialize(void)
             LAPISID_SVM_TLB_CONTROL_FLUSH_GUEST_NON_GLOBAL == 0x07 &&
             LAPISID_SVM_MSRPM_SIZE == UINT64_C(0x2000) &&
             LAPISID_SVM_IOPM_SIZE == UINT64_C(0x3000));
+    REQUIRE(LAPISID_SVM_EVENTINJ_GP0 == UINT64_C(0x0000000080000b0d) &&
+            LAPISID_SVM_EVENTINJ_DB == UINT64_C(0x0000000080000301));
 
     /* Exact image; the first flush is 03h with FlushByAsid and 01h, which
      * Table 15-9 reserves for legacy hardware, only without it. */
@@ -5793,11 +5795,19 @@ static int vmcb_flip_sweep(const lapisid_svm_capability *capability,
 
 static int test_vmcb_control_check(void)
 {
+    /* An NMI (type 2), an external interrupt (type 0, vector 20h),
+     * vector 0Dh with EV as a software interrupt (type 4) and #UD. */
+    static const uint64_t refused_events[4] = {
+        UINT64_C(0x0000000080000202), UINT64_C(0x0000000080000020),
+        UINT64_C(0x0000000080000c0d), UINT64_C(0x0000000080000306)
+    };
     lapisid_svm_capability capability;
     lapisid_svm_capability legacy;
     lapisid_svm_capability bad;
     lapisid_vmcb_control_layout layout;
     lapisid_vmcb_control_layout other;
+    uint32_t i;
+    uint32_t bit;
 
     REQUIRE(vmcb_test_capabilities(&capability, &legacy) == 0);
     vmcb_test_layout(&layout);
@@ -5863,11 +5873,27 @@ static int test_vmcb_control_check(void)
     other = layout; other.vmcb_pa += 0x1000;
     REQUIRE(lapisid_vmcb_check_control(&capability, &other, &vmcb_page) == LAPISID_STATUS_OK);
 
-    /* A pending #GP(0) (vector 13, type 3, EV, V) is refused until an
-     * injection encoder exists. */
-    vmcb_store(vmcb_page.bytes, 0x0a8, UINT64_C(0x80000b0d), 8);
-    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    /* EVENTINJ: the two injections of docs/18 section 8.6 pass, #GP(0)
+     * (vector 0Dh, type 3, EV, V, error code 0) and #DB (vector 01h,
+     * type 3, V). Every single-bit change of either is refused: another
+     * vector or type, EV set or clear, a reserved bit, V clear, an error
+     * code. So are the events above. */
+    for (i = 0; i < 2u; ++i) {
+        const uint64_t event = i == 0 ? UINT64_C(0x0000000080000b0d) :
+                                        UINT64_C(0x0000000080000301);
+        vmcb_store(vmcb_page.bytes, 0x0a8, event, 8);
+        REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_OK);
+        for (bit = 0; bit < 64u; ++bit) {
+            vmcb_store(vmcb_page.bytes, 0x0a8, event ^ (UINT64_C(1) << bit), 8);
+            REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+        }
+    }
+    for (i = 0; i < 4u; ++i) {
+        vmcb_store(vmcb_page.bytes, 0x0a8, refused_events[i], 8);
+        REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
+    }
     vmcb_store(vmcb_page.bytes, 0x0a8, 0, 8);
+    REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_OK);
     /* Dropping the VMRUN or INIT intercept. */
     vmcb_page.bytes[0x010] = 0x7e;
     REQUIRE(lapisid_vmcb_check_control(&capability, &layout, &vmcb_page) == LAPISID_STATUS_AUDIT_REQUIRED);
@@ -11392,6 +11418,20 @@ static int test_vmcb_check_launch(void)
     REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
             vmcbs, 2, &group, audit, 0) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    /* A pending injection, #GP(0) on LP 1 and #DB on LP 0: each passes
+     * lapisid_vmcb_check_control but not the first VMRUN, before which no
+     * guest instruction has run. */
+    for (i = 0; i < 2u; ++i) {
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        vmcb_store(launch_vmcbs[1u - i].bytes, 0x0a8,
+                   i == 0 ? UINT64_C(0x0000000080000b0d) :
+                            UINT64_C(0x0000000080000301), 8);
+        REQUIRE(lapisid_vmcb_check_control(&capability, &layouts[1u - i],
+                vmcbs[1u - i]) == ok);
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, audit, 1u - i) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    }
 
     /* The claims: LP 1's MSRPM on a free page, its IOPM not at the claim's
      * start, its VMCB on a free page, and the two VMCBs swapped between the

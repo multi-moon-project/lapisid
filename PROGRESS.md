@@ -2089,3 +2089,96 @@ Hasil gate di live:
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
 | `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## Langkah 5 (persiapan) — allowlist EVENTINJ #GP(0) dan #DB di `check_control` (2026-12-17)
+
+Potongan ini menutup ketergantungan "`check_control` harus menerima encoding EVENTINJ #GP(0)" dari handler bayangan MTRR (`docs/18` §16.7 langkah 6) dan relaksasi yang dicatat `docs/18` §8.6. Tidak ada yang menunggu pemilik. Keputusan desainnya (N1–N4) didelegasikan pemilik dan dicatat dengan alasannya di `docs/18` §22.3.
+
+### Pemeriksaan sebelum perubahan
+
+- **Kode yang dibaca:**
+  - `vmcb.{h,c}`: `check_control`, langkah 12 `check_launch`, catatan NMI dan catatan stack;
+  - test `check_control`, yaitu sweep satu bit seluruh halaman dan kasus `#GP(0)` lama;
+  - kasus TLB_CONTROL di test launch.
+- **Fakta APM** dicek di teks APM 3.46 §15.20. Format EVENTINJ (Figure 15-5): VECTOR 7:0, TYPE 10:8 (3 = exception), EV bit 11, bit 30:12 reserved SBZ, V bit 31, ERRORCODE 63:32. TYPE 3 dengan vector yang bukan exception, termasuk vector 2, membuat VMRUN exit dengan VMEXIT_INVALID. NMI yang diinjeksi tidak memblokir NMI berikutnya.
+- **Celah.** `check_control` menolak setiap EVENTINJ bukan nol. Padahal handler MSR (§8.6) harus dapat menaikkan `#GP(0)` dan menyelesaikan emulasi dengan trap single-step `#DB`, sedangkan `check_control` dijalankan sebelum setiap VMRUN.
+
+### Yang diimplementasikan
+
+- **`src/vmm/svm/vmcb.h`:**
+  - konstanta `LAPISID_SVM_EVENTINJ_GP0` (`0000_0000_8000_0B0Dh`) dan `LAPISID_SVM_EVENTINJ_DB` (`0000_0000_8000_0301h`);
+  - kontrak `check_control`: EVENTINJ 0 atau tepat salah satu dari keduanya;
+  - kontrak `check_launch` langkah 12: EVENTINJ 0;
+  - catatan NMI (diformat ulang) dan catatan stack diperbarui.
+- **`src/vmm/svm/vmcb.c`:**
+  - helper `eventinj_is_allowed` dipakai `check_control`;
+  - `check_launch` menolak EVENTINJ bukan nol di LP mana pun (`AUDIT_REQUIRED` di LP itu).
+- **`tests/unit/test_native.c`:**
+  - pin konstanta;
+  - kedua nilai lolos, dan setiap perubahan satu bit dari keduanya ditolak;
+  - NMI, interrupt eksternal, TYPE 4 dan `#UD` ditolak;
+  - `#GP(0)` di LP 1 dan `#DB` di LP 0 ditolak launch, dengan rollback seluruh LP.
+- **Dokumen:**
+  - `docs/18`: judul, status, ringkasan `check_control` di §3, catatan NMI, §8.6, §16 dan §16.7 langkah 6, serta §22 baru;
+  - `CHECKPOINT.md`: butir selesai dan butir berikutnya.
+
+### Test lama yang berubah
+
+Test lama "`#GP(0)` ditolak sampai encoder injeksi ada" adalah satu-satunya yang gagal ketika seluruh test lama dijalankan terhadap kode baru (baris 5869 di live). Kasus itu menguji kontrak lama, jadi diganti sesuai keputusan (N4), bukan dilemahkan. Penggantinya memaku himpunan yang diterima secara persis:
+
+- setiap perubahan satu bit dari kedua nilai ditolak;
+- empat event lain ditolak;
+- sweep satu bit seluruh halaman tetap menolak setiap EVENTINJ satu bit dari 0.
+
+### Bukti
+
+- **Test.** Jumlah `REQUIRE` naik dari 3498 ke 3506. Test Python tetap 188.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_sliceE.py`, di luar repo. Prediksi ditulis sebelum run di `run27-sliceE-predictions.txt`, dan analisisnya di `run27-sliceE-analysis.txt`.
+  - Ada 15 mutan atas `vmcb.c`, dan verdict Clang 16.0.6 dan GCC 13.2.0 identik.
+  - 14 mati, masing-masing di baris yang diprediksi.
+  - E13 bertahan, sesuai prediksi. Mutan ini membuat launch hanya membandingkan dword rendah, dan ekuivalen: `check_control` lebih dulu membatasi EVENTINJ ke tiga nilai yang dword tingginya 0.
+  - Dua probe header (nilai konstanta diubah) mati di pin konstanta.
+- **Stack**, -O1 x86-64:
+  - frame `check_launch` 2416 byte dengan GCC 13.2 (turun 16 byte) dan 2392 dengan Clang 16 (juga target MSVC);
+  - rantai terdalam 5896 byte (GCC) dan 5912 (Clang);
+  - tidak ada frame yang mencapai 4 KiB.
+- **Privasi.** Semua nilai di test sintetis. Tidak ada evidence lab yang dibaca untuk potongan ini.
+
+### Risiko dan belum diimplementasikan
+
+- Handler exit MSR dan IOIO yang memakai kedua injeksi ini, dispatcher exit, dan jalur fatal runtime belum ada (`docs/18` §22.5).
+- `check_control` memeriksa encoding, bukan apakah runtime memilih injeksi yang tepat. RIP untuk `#GP(0)` dan DR6/RFLAGS untuk `#DB` ada di state-save, yang tidak diperiksa.
+- Reinjeksi event EXITINTINFO belum dinilai. Setiap encoding tambahan masuk allowlist bersama test-nya.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja potongan ini (salinan `lapisid-work/round17/stage` sesudah potongan snapshot ACPI, ditambah perubahan ini), pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Keenam file live lama yang berubah dicadangkan ke `lapisid-work/live_backup_38` beserta SHA-256-nya. Checksum diperiksa terhadap cadangan dan terhadap live sebelum penyalinan, dan hasilnya OK untuk 6 file.
+- File potongan ini disalin. `diff -rq` (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+- Scan privasi atas 281 baris yang ditambahkan, termasuk bagian PROGRESS ini (hanya hitungan), menemukan 0 UUID, 0 MAC, 0 hex panjang, 0 email dan 0 nama host.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
