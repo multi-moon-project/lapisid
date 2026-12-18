@@ -9,6 +9,7 @@
 #include "../ept_npt/translation_builder.h"
 #include "../ept_npt/page_ownership.h"
 #include "../../firmware/acpi/acpi_tables.h"
+#include "../../firmware/platform_record/platform_record.h"
 
 /* VMCB layout per AMD64 APM Vol. 2 (24593) rev. 3.46 Appendix B. Table B-1
  * gives the control area (offsets 000h..3FFh, unused bytes must be zero);
@@ -430,7 +431,10 @@ lapisid_status lapisid_vmcb_check_npt_ownership(
  * them; device_cuts may be NULL only with device_cut_count 0. acpi is the
  * snapshot of the firmware's ACPI tables (acpi_tables.h), and
  * madt_processors is what lapisid_madt_parse gives for the MADT copy in it.
- * 80 bytes, no padding.
+ * platform_record is the owner-signed platform record (platform_record.h),
+ * which the platform layer (not built yet; docs/18 section 24.6) must
+ * decode only after authenticating it; nothing here checks that. 88 bytes,
+ * no padding.
  */
 typedef struct {
     const lapisid_cpuid_reference_profile *profile;
@@ -441,6 +445,7 @@ typedef struct {
     const lapisid_memory_descriptor *descriptors;  /* GetMemoryMap's */
     const lapisid_npt_device_cut *device_cuts;
     const lapisid_acpi_snapshot *acpi;             /* acpi_tables.h */
+    const lapisid_platform_record *platform_record; /* platform_record.h */
     uint32_t processor_count;
     uint32_t madt_processor_count;
     uint32_t descriptor_count;
@@ -463,8 +468,9 @@ typedef struct {
  *    neither array pointer of *evidence->acpi is NULL, device_cuts is NULL
  *    only with device_cut_count 0, and logical_processor_count is the
  *    group's LP count, 1..LAPISID_LP_MAX_COUNT (INVALID_ARGUMENT). Beyond
- *    that, the counts in *evidence and *evidence->acpi are judged by the
- *    check that reads them;
+ *    that, the counts in *evidence, *evidence->acpi and
+ *    *evidence->platform_record are judged by the check that reads them
+ *    (the record's in step 8);
  * 3. the capability is one the gate could produce (UNSUPPORTED);
  * 4. the group is an SVM group still PREPARING, with states and a policy,
  *    whose translation root is the space's root (AUDIT_REQUIRED);
@@ -485,19 +491,25 @@ typedef struct {
  *    gives equals *capability in every field (AUDIT_REQUIRED). So every
  *    LP was prepared with the gate's capability for these captures;
  * 8. the ACPI snapshot is one RSDP- and XSDT-rooted set of checksummed
- *    tables with one MADT (lapisid_acpi_snapshot_check), the evidence's
+ *    tables with one MADT (lapisid_acpi_snapshot_check), its XSDT names
+ *    exactly the platform record's Signatures, in order
+ *    (lapisid_platform_record_check_xsdt: INVALID_ARGUMENT for a record
+ *    that is malformed, AUDIT_REQUIRED for a difference), the evidence's
  *    MADT processors are exactly that MADT's processor structures
  *    (lapisid_madt_check), and the same captures match both firmware LP
  *    lists (lapisid_svm_firmware_lp_match, GATE4-01 (a)). The ACPI checks
  *    come first, so the match judges a list bound to the snapshot's bytes
- *    (docs/18 section 21);
+ *    (docs/18 section 21). The record check comes right after the snapshot
+ *    check, so that no refusal of a configuration by the MADT check or the
+ *    firmware match hides evidence that contradicts the signed record
+ *    (docs/18 section 24);
  * 9. the memory type map built here from the capability, the same SVM
  *    captures (SYSCFG) and the evidence's MTRR captures
  *    (lapisid_mtrr_map_build) exists, and then so do the DRAM and MMIO
  *    zones built from the same captures (lapisid_memory_zones_build). In
  *    steps 7 to 9 the status of the function named is returned, recorded
  *    against the LP its report names, and against LAPISID_LP_INDEX_UNKNOWN
- *    for the two ACPI checks of step 8, which judge the platform;
+ *    for the three ACPI checks of step 8, which judge the platform;
  * 10. the space's regions pass lapisid_npt_regions_check for capability,
  *    that map and host_pat (whose status is returned): PA0 of host_pat is
  *    WB and a WC piece has a WC PA field, and no region holds a byte of the
@@ -520,13 +532,34 @@ typedef struct {
  *    IOMMU that only the ACPI namespace describes, or one under another
  *    Signature, is not seen here (acpi_tables.h). This refusal of a
  *    configuration comes after every integrity check of steps 8 to 10, so
- *    broken evidence is never reported as such a platform;
+ *    broken evidence is never reported as such a platform. It is not
+ *    relaxed until C compares every part of the platform record that the
+ *    rule (g) attestation covers (firmware identity, non-RAM ranges, PCI
+ *    inventory with hot-plug ports and tunnel hosts, _CRS containment and
+ *    the CPU binding; docs/18 section 24, Q18). It is no guard of rule (g)
+ *    below: it reads the XSDT Signatures only, so where the XSDT names no
+ *    TPM or IOMMU table it refuses nothing;
  * 11. that map records x2APIC mode (APIC_BASE.EXTD, the same on every LP;
  *    UNSUPPORTED otherwise). The INIT obligation above needs every guest
  *    ICR write to reach the runtime: in x2APIC mode that is one intercepted
  *    MSR (830h), while in xAPIC mode every access to the APIC page, every
  *    EOI included, would be a #VMEXIT(NPF), and the runtime has no xAPIC
- *    handler (docs/18 section 14.1, decision 2);
+ *    handler (docs/18 section 14.1, decision 2). Then rule (g) (docs/18
+ *    section 16.3): the platform record must attest a native validation
+ *    of x2APIC mode without an IOMMU description on exactly
+ *    logical_processor_count LPs (x2apic_validated_lp_count;
+ *    AUDIT_REQUIRED, recorded for no LP). C ties that attestation to the
+ *    XSDT Signature list and this LP count only; the rest of what it
+ *    covers (firmware identity, non-RAM ranges, PCI inventory with hot-plug
+ *    ports and tunnel hosts, _CRS containment and the CPU binding) is not
+ *    compared yet. A stale or synthetic attestation is kept out outside C:
+ *    tools/lapisid_platform_records.py neither signs nor verifies a
+ *    host-private record that carries one until C compares every part
+ *    (docs/18 section 24, Q18 and Q21), and the platform layer must refuse
+ *    synthetic and public-key records (platform_record.h). Step 10 refused
+ *    every IOMMU description, so every configuration that gets here is
+ *    x2APIC without one; a later relaxation of step 10 keeps this rule for
+ *    every configuration without an IVRS (docs/18 section 16.7 step 7);
  * 12. for every LP i in index order: vmcbs[i] is no lower LP's pointer
  *    (INVALID_ARGUMENT); the VMCB passes lapisid_vmcb_check_control for
  *    layouts[i] (whose status is returned, INVALID_ARGUMENT for NULL);
@@ -551,8 +584,9 @@ typedef struct {
  * chain below it, through lapisid_mtrr_map_build, brings the stack to 5896
  * bytes with GCC and 5912 with Clang; the chain through
  * lapisid_npt_sources_check reaches 3688 bytes with GCC and 3416 with
- * Clang (3432 for the MSVC target), and the chains through the two ACPI
- * checks at most 2712 bytes (docs/18 sections 21.7 and 22.4). No frame
+ * Clang (3432 for the MSVC target), and the chains through the three ACPI
+ * checks at most 2808 bytes, through lapisid_platform_record_check_xsdt
+ * with GCC (docs/18 sections 21.7, 22.4 and 24). No frame
  * reaches the 4 KiB at which the MSVC target
  * probes the stack (docs/18 section 20.5). After
  * OK the BSP releases every LP at once through the launch rendezvous

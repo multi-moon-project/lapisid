@@ -45,6 +45,7 @@ for src in \
     firmware/smbios/smbios_table_builder.c \
     firmware/acpi/madt.c \
     firmware/acpi/acpi_tables.c \
+    firmware/platform_record/platform_record.c \
     boot/uefi_loader/uefi_loader.c
 do
     "$CC" --target=x86_64-pc-windows-msvc -ffreestanding -fno-autolink \

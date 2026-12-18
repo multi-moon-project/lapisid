@@ -375,7 +375,8 @@ lapisid_status lapisid_vmcb_check_launch(
          evidence->device_cut_count != 0) ||
         evidence->acpi == (const lapisid_acpi_snapshot *)0 ||
         evidence->acpi->rsdp == (const uint8_t *)0 ||
-        evidence->acpi->tables == (const lapisid_acpi_table *)0)
+        evidence->acpi->tables == (const lapisid_acpi_table *)0 ||
+        evidence->platform_record == (const lapisid_platform_record *)0)
         return launch_refused(group, unknown,
                               LAPISID_STATUS_INVALID_ARGUMENT);
     if (!capability_is_usable(capability))
@@ -433,6 +434,12 @@ lapisid_status lapisid_vmcb_check_launch(
                                          (lapisid_acpi_report *)0);
     if (status != LAPISID_STATUS_OK)
         return launch_refused(group, unknown, status);
+    /* The XSDT names exactly the signed platform record's tables, in order
+     * (docs/18 R13, section 24). The platform's, not one LP's. */
+    status = lapisid_platform_record_check_xsdt(evidence->platform_record,
+        evidence->acpi, (lapisid_platform_record_report *)0);
+    if (status != LAPISID_STATUS_OK)
+        return launch_refused(group, unknown, status);
     madt = &evidence->acpi->tables[acpi.madt];
     status = lapisid_madt_check(madt->bytes, madt->length,
         evidence->madt_processors, evidence->madt_processor_count,
@@ -478,6 +485,12 @@ lapisid_status lapisid_vmcb_check_launch(
         return launch_refused(group, unknown, LAPISID_STATUS_UNSUPPORTED);
     if (map.x2apic_mode != 1u)
         return launch_refused(group, unknown, LAPISID_STATUS_UNSUPPORTED);
+    /* Rule (g), docs/18 section 16.3: x2APIC without an IOMMU description
+     * (step 10 refused every one) launches only with a recorded native
+     * validation of exactly this LP count. */
+    if (evidence->platform_record->x2apic_validated_lp_count !=
+        logical_processor_count)
+        return launch_refused(group, unknown, LAPISID_STATUS_AUDIT_REQUIRED);
     for (i = 0; i < logical_processor_count; ++i) {
         const lapisid_vmcb *vmcb = vmcbs[i];
         /* A pointer repeated from a lower LP would leave this LP's own page

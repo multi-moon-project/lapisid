@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lapisid.invalid/schemas/platform-record.schema.json",
+  "title": "Authenticated platform record bundle",
+  "description": "docs/18 R2, R13 and section 24. minimum, maximum and multipleOf document the ranges; tools/lapisid_platform_records.py enforces them, the canonical order of every list and the references between lists.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "payload", "authentication"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "payload": { "$ref": "#/$defs/payload" },
+    "authentication": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "key_id", "mac"],
+      "properties": {
+        "algorithm": { "const": "HMAC-SHA256" },
+        "key_id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{2,63}$" },
+        "mac": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    }
+  },
+  "$defs": {
+    "range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base", "size"],
+      "properties": {
+        "base": { "type": "integer", "minimum": 0, "maximum": 4503599627370495 },
+        "size": { "type": "integer", "minimum": 1, "maximum": 4503599627370496 }
+      }
+    },
+    "ioRange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base", "size"],
+      "properties": {
+        "base": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "size": { "type": "integer", "minimum": 1, "maximum": 65536 }
+      }
+    },
+    "bdf": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["segment", "bus", "device", "function"],
+      "properties": {
+        "segment": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "bus": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "device": { "type": "integer", "minimum": 0, "maximum": 31 },
+        "function": { "type": "integer", "minimum": 0, "maximum": 7 }
+      }
+    },
+    "typedRange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base", "size", "type"],
+      "properties": {
+        "base": { "type": "integer", "minimum": 0, "maximum": 4503599627366400, "multipleOf": 4096 },
+        "size": { "type": "integer", "minimum": 4096, "maximum": 4503599627370496, "multipleOf": 4096 },
+        "type": { "type": "integer", "enum": [0, 8, 10, 11, 12, 13, 14, 15] }
+      }
+    },
+    "gcdRange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base", "size", "gcd_type"],
+      "properties": {
+        "base": { "type": "integer", "minimum": 0, "maximum": 4503599627370495 },
+        "size": { "type": "integer", "minimum": 1, "maximum": 4503599627370496 },
+        "gcd_type": { "type": "integer", "enum": [1, 3, 4, 6] }
+      }
+    },
+    "pciFunction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["segment", "bus", "device", "function", "vendor_id", "device_id", "class_code", "revision_id", "header_type"],
+      "properties": {
+        "segment": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "bus": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "device": { "type": "integer", "minimum": 0, "maximum": 31 },
+        "function": { "type": "integer", "minimum": 0, "maximum": 7 },
+        "vendor_id": { "type": "integer", "minimum": 1, "maximum": 65534 },
+        "device_id": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "class_code": { "type": "integer", "minimum": 0, "maximum": 16777215 },
+        "revision_id": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "header_type": { "type": "integer", "minimum": 0, "maximum": 255 }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["record_id", "sensitivity", "firmware", "acpi", "root_bridges", "pnp0c02", "non_ram", "pci_functions", "hotplug_ports", "tunnel_hosts", "x2apic_validation"],
+      "properties": {
+        "record_id": { "type": "string", "pattern": "^lab-[a-z0-9-]{2,56}$" },
+        "sensitivity": { "type": "string", "enum": ["synthetic-public", "host-private"] },
+        "firmware": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["firmware_sha256"],
+          "properties": {
+            "firmware_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The SMBIOS type 0 digest of docs/16 section 1: SHA-256 over LAPISID-FIRMWARE-SMBIOS0-V1 and a NUL, then the Vendor, BIOS Version and BIOS Release Date strings, each followed by one NUL. A host-private record needs a nonzero one." }
+          }
+        },
+        "acpi": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["xsdt_signatures"],
+          "properties": {
+            "xsdt_signatures": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 256,
+              "items": { "type": "string", "pattern": "^[A-Z0-9_]{3}[A-Z0-9_!]$" }
+            }
+          }
+        },
+        "root_bridges": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["segment", "bus_start", "bus_end", "memory_windows", "io_windows"],
+            "properties": {
+              "segment": { "type": "integer", "minimum": 0, "maximum": 65535 },
+              "bus_start": { "type": "integer", "minimum": 0, "maximum": 255 },
+              "bus_end": { "type": "integer", "minimum": 0, "maximum": 255 },
+              "memory_windows": { "type": "array", "minItems": 0, "maxItems": 16, "items": { "$ref": "#/$defs/range" } },
+              "io_windows": { "type": "array", "minItems": 0, "maxItems": 16, "items": { "$ref": "#/$defs/ioRange" } }
+            }
+          }
+        },
+        "pnp0c02": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["memory", "io"],
+          "properties": {
+            "memory": { "type": "array", "minItems": 0, "maxItems": 256, "items": { "$ref": "#/$defs/range" } },
+            "io": { "type": "array", "minItems": 0, "maxItems": 256, "items": { "$ref": "#/$defs/ioRange" } }
+          }
+        },
+        "non_ram": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["memory_map", "gcd"],
+          "properties": {
+            "memory_map": { "type": "array", "minItems": 0, "maxItems": 1024, "items": { "$ref": "#/$defs/typedRange" } },
+            "gcd": { "type": "array", "minItems": 0, "maxItems": 1024, "items": { "$ref": "#/$defs/gcdRange" } }
+          }
+        },
+        "pci_functions": { "type": "array", "minItems": 1, "maxItems": 1024, "items": { "$ref": "#/$defs/pciFunction" } },
+        "hotplug_ports": { "type": "array", "minItems": 0, "maxItems": 1024, "items": { "$ref": "#/$defs/bdf" } },
+        "tunnel_hosts": { "type": "array", "minItems": 0, "maxItems": 1024, "items": { "$ref": "#/$defs/bdf" } },
+        "x2apic_validation": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["validation_id", "logical_processor_count", "configuration_sha256"],
+          "properties": {
+            "validation_id": { "type": "string", "pattern": "^lab-[a-z0-9-]{2,56}$" },
+            "logical_processor_count": { "type": "integer", "minimum": 1, "maximum": 4096 },
+            "configuration_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        }
+      }
+    }
+  }
+}

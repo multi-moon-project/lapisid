@@ -1717,7 +1717,7 @@ Review kedua punya dua sudut pandang: verifikasi perbaikan dan perburuan regresi
 
 Perbaikannya:
 
-- **Penulisan file.** File ditulis ke nama sementara `.<nama>.<32 hex>.tmp` dan diganti nama tanpa menimpa. Di Windows dipakai `os.rename`; di luar Windows dipakai hard link lalu unlink. Pembersihan memakai nama itu, dan rename serta penghapusan dicoba ulang 10 kali dengan jeda 0,1 detik bila Windows melaporkan file sedang dipakai. Sisa file sementara disebut dalam catatan di baris `[FAIL]` tanpa menggantikan alasan aslinya.
+- **Penulisan file.** File ditulis ke nama sementara `.<nama>.<32 hex>.tmp` dan diganti nama tanpa menimpa. Di Windows dipakai `os.rename`; di luar Windows dipakai hard link lalu unlink. Pembersihan memakai nama itu, dan rename serta penghapusan dicoba hingga 10 kali seluruhnya, dengan jeda 0,1 detik di antaranya, bila Windows melaporkan file sedang dipakai. Sisa file sementara disebut dalam catatan di baris `[FAIL]` tanpa menggantikan alasan aslinya.
 - **Baris terakhir.** `_fail` mem-flush stdout sebelum menulis `[FAIL]`. Teks interupsi kini "only ever created complete".
 - **Token.** Klaim dipersempit di header collector dan di `docs/16` §3, dan aturan agen ditambahkan ke `CLAUDE.md`.
 - **Pengaman test:**
@@ -2340,3 +2340,98 @@ Hasil gate di live:
 | `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
 | `sh tools/compile-check.sh` | exit 0, tanpa output |
 | `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+## Langkah 4 (desain B) — catatan platform bertanda tangan, pencocokan XSDT dan aturan (g) di launch (2026-12-17)
+
+Potongan ini menyelesaikan `docs/18` §16.7 langkah 4 host-side: format catatan platform bertanda tangan pemilik, pencocokan signature XSDT persis terhadap catatan itu (R13), dan aturan (g) (§16.3) di `check_launch`. Rancangannya, keputusan Q1–Q21, review dan mutasi ada di `docs/18` §24. Tidak ada yang menunggu pemilik.
+
+### Ringkasan untuk pemilik (bahasa awam)
+
+- "Catatan platform" adalah daftar isi komputer lab yang Anda tanda tangani sendiri kelak: tabel firmware apa saja yang ada, perangkat PCI apa saja yang terpasang, dan rentang memori mana yang dipakai perangkat. Potongan ini membuat format daftar itu, alat untuk menandatangani dan memeriksanya, serta pemeriksaan di LapisID yang membandingkan daftar tabel firmware dengan catatan itu.
+- Bila firmware tiba-tiba memuat tabel yang tidak ada di catatan (misalnya sesudah update BIOS), atau urutan dan jumlahnya berubah, LapisID kini menolak berjalan dan meminta pemeriksaan ulang.
+- Aturan (g): LapisID hanya mau berjalan dalam mode interupsi x2APIC tanpa IOMMU bila catatan menyatakan bahwa konfigurasi persis itu sudah diuji dulu di Windows biasa, untuk jumlah prosesor yang sama. Pengujian itu kelak perlu persetujuan Anda, dan belum dilakukan sekarang.
+- Ada satu keputusan yang kelak milik Anda: cara LapisID memastikan catatan benar-benar dari Anda saat komputer menyala (§24.7, tiga pilihan yang menyentuh Secure Boot, TPM atau kunci). Itu belum dibutuhkan sekarang, karena LapisID memang belum dijalankan di prosesor sungguhan.
+- Semua ini masih kode yang diuji di komputer biasa dengan data contoh. Belum ada catatan nyata yang dibuat, dan tidak ada yang menyentuh BIOS, TPM, disk atau kunci Anda.
+
+### Pemeriksaan sebelum perubahan
+
+- `docs/18` R13 "Catatan platform" dan aturan (g) hanya ada di dokumen: launch tidak membandingkan snapshot ACPI dengan apa pun, signature tabel yang tidak dikenal denylist lolos, dan platform x2APIC tanpa deskripsi IOMMU lolos tanpa validasi (`docs/18` §21.5, §24.1).
+- Dependensi dibaca lebih dulu: `acpi_tables.{h,c}` (snapshot, inventaris, helper tumpang tindih), `madt.{h,c}`, `firmware_lp_match.h`, `vmcb.{h,c}` (langkah 2, 8, 10 dan 11 `check_launch`), `tools/lapisid_reference_profiles.py` dan `tools/lapisid_profiles.py` (pola bundle CPU v2, pembaca JSON ketat), serta `schemas/cpu-reference.schema.json`.
+- Rancangan dipilih lewat panel tiga desain independen dan seorang penilai yang memeriksa setiap klaim terhadap repo. Fakta ACPICA a918446f, EDK2 dan panduan AMD diperiksa terpisah, dan cacat desain dari verifikator diterapkan sebelum kode ditulis (`docs/18` §24.3).
+
+### Yang diimplementasikan
+
+- **`src/firmware/platform_record/platform_record.{h,c}` (baru, freestanding).** Struct catatan 1032 byte (daftar signature XSDT dan jumlah LP validasi (g)), `lapisid_platform_record_validate` (bentuk saja) dan `lapisid_platform_record_check_xsdt` (memeriksa snapshot ulang, lalu jumlah dan setiap byte setiap nama dalam urutan XSDT, dengan laporan `{reason, table}`).
+- **`src/vmm/svm/vmcb.{h,c}`.** Bukti launch mendapat pointer `platform_record` (kini 88 byte). Langkah 2 menolak catatan NULL, langkah 8 menjalankan pencocokan tepat sesudah pemeriksaan snapshot, dan langkah 11 menegakkan aturan (g) tepat sesudah pemeriksaan x2APIC. Kontrak langkah 10 dan 11 memuat syarat Q18 dan menyebut penjaga aturan (g) yang sebenarnya.
+- **`tools/lapisid_platform_records.py`, `schemas/platform-record.schema.json` (baru).** Perintah `sign`, `verify` dan `config-digest` untuk catatan lengkap R2 (format v1, HMAC-SHA256 dengan domain sendiri). Alat menulis bundle utuh atau tidak sama sekali dan menolak catatan `host-private` di bawah kunci test publik atau key id fixture, signature XSDT di luar ACPICA a918446f tanpa `--accept-unknown-signature`, dan catatan `host-private` yang membawa atestasi (g) sebelum C membandingkan setiap bagian yang dicakupnya (Q21).
+- **`tests/fixtures/platform-record.lab.json` (baru).** Catatan sintetis bertanda tangan kunci test publik; `tests/fixtures/README.md` diperbarui.
+- **Build:** `tools/test-native.sh`, `tools/test-native-msvc-target.sh` dan `tools/compile-check.sh` memuat modul baru.
+- **Test:** 5 fungsi test native baru dan satu payung (`test_platform_record`), kasus launch baru di `test_vmcb_check_launch` dan `test_vmcb_check_launch_acpi`, serta 44 test Python di `tests/unit/test_platform_records.py`.
+- **Dokumen:** `docs/18` §24 baru; R12, R13, §16.3, §16.5, §16.6 butir 4, 6 dan 10, §16.7 langkah 4 dan 7, §21.5, §21.8 dan §23.2 diperbarui; `CHECKPOINT.md`; `BUILD.md` (Python 3.11).
+
+### Review dan perbaikan
+
+- Tiga reviewer independen (kontrak C, alat dan skema, test dan dokumen), masing-masing dengan verifikator yang mencoba membantah temuannya (`docs/18` §24.8).
+- **Diperbaiki di kode dan kontrak:**
+  - alasan langkah 10 `vmcb.h` yang keliru (QC-1): langkah 10 tidak menjaga aturan (g); penjaga sebenarnya adalah alat dan platform layer;
+  - kalimat kontrak lain (QC-3, QD-7, QD-8);
+  - CDAT tidak lagi dianggap entri XSDT yang dikenal (QT-3);
+  - `config-digest` menolak payload `host-private` (QT-4);
+  - bundle ditulis utuh atau tidak sama sekali (QT-5);
+  - pemuat kunci menerima BOM dan melaporkan file yang tidak terbaca dengan jujur (QT-8);
+  - teks bantuan CLI (QD-6).
+- **Celah test yang ditutup:** aturan (g) terhadap jumlah struktur MADT (QC-2/QD-2), catatan tanpa nama untuk grup SVM (QD-5), kunci test publik terhadap file kunci yang di-commit (QT-1), `--key-id` lewat CLI (QT-2), daftar ACPICA, batas integer skema dan `record_id` (QT-6), key id fixture tanpa `--key-id` (QD-3), serta pola digest firmware dan minimum PCI (QD-4). QD-1 sudah tertutup oleh test celah run 31.
+- **Repro:** test review gagal 13 kali (9 failure dan 4 error) terhadap alat sebelum perbaikan, tepat di temuan yang diperbaiki. Mutan L16 dan L17 bertahan di pohon sebelum test review dan mati sesudahnya.
+- **Ditunda dengan alasan:** kata "bagian yang diatestasi" di struct C (opsi kedua QC-1), sampai perbandingan non-ACPI pertama; dan kelemahan yang sama dengan QT-5/QT-8 di alat CPU (`lapisid_reference_profiles.py`), yang sudah ada sebelum potongan ini.
+
+### Verifikasi ronde 2
+
+Sebelum masuk live, perbaikan review di atas diperiksa lagi oleh tiga pemeriksa independen (perbaikan kode, dokumen, test), masing-masing dengan verifikator yang mencoba membantah temuannya (`docs/18` §24.8). Semua temuan terbukti, dan tidak ada yang dibantah.
+
+- **Penulisan bundle (QF-1 sampai QF-6).** File sementara kini bernama `.lapisid-<hex>.tmp`, sehingga nama output sampai 255 karakter tetap dapat ditulis (dulu gagal mulai 218 karakter). `--output` yang tidak menamai file (kosong, `.`, `..`, folder, stream NTFS) ditolak sebelum apa pun ditulis, tanpa traceback. Catatan "delete it" hanya muncul bila file sisa memang ada. Filesystem POSIX tanpa hard link (FAT, exFAT) kini dapat menerima bundle baru. Bundle baru bermode 0600, dan `--force` mempertahankan mode lama di POSIX. Di Windows berlaku ACL warisan folder, dan ini didokumentasikan.
+- **Lainnya:** teks bantuan dan urutan alasan `config-digest`/cakupan (QF-7, QF-8), `BUILD.md` kini menyebut Python 3.11 (QF-9), kalimat kontrak langkah 10 `vmcb.h` kembali ke syarat "setiap bagian" (F1; perbaikan QC-1 sempat melemahkannya tanpa sengaja), komentar struct bukti (QF-10), dan angka di dokumen (F2 sampai F6).
+- **Celah test F1 sampai F9 ditutup:** flush sebelum fsync, cabang POSIX (dijalankan di Windows lewat proxy `os` bernama "posix"), jeda dan jumlah percobaan ulang, interupsi, catatan sisa file, `multipleOf` skema, komentar test R13, serta BOM dengan spasi. Ada empat test baru, dan enam test diperketat.
+- **Repro:** terhadap alat sebelum ronde 2, test baru gagal 18 kali (16 failure dan 2 error) di delapan fungsi test, tepat di temuan di atas.
+- **Mutasi:** run 30c (`run_mutants_platform_tool3.py`), 158 mutan: 156 mati, semuanya sesuai prediksi. Dua yang bertahan (T70, D2) diprediksi ekuivalen. Bukti celah (`run_mutants_platform_gap2.py`): 13 mutan bertahan dengan test ronde 1, dan padanannya mati di run 30c.
+- **Kode mati dibuang:** klausa `"."` di pemeriksaan output dan klausa `FileExistsError` yang berlebih di `_link_new`.
+
+### Bukti
+
+- **Test lama dan baru.** Test launch lama yang mengharapkan `OK` tetap `OK`, karena catatan fixture menamai tabel fixture dan memvalidasi 2 LP (Q19). Kasus J12 lama (x2APIC tanpa validasi) kini `AUDIT_REQUIRED`, sesuai kewajiban §21.5. Tidak ada test lain yang dilemahkan.
+- **Jumlah test.** `REQUIRE` naik dari 4127 ke 4257, fungsi test dari 92 ke 98, dan test Python dari 188 ke 232 (228 sesudah review, 232 sesudah verifikasi ronde 2).
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_platform_tool.py` (run 30), `run_mutants_sliceQ.py` dan `probe_sliceQ_header.py` (run 31), `run_mutants_sliceQ2.py` (run 31b), `run_mutants_platform_tool2.py` (run 30b), `run_mutants_platform_tool3.py` (run 30c) dan `run_mutants_platform_gap2.py` (bukti celah ronde 2). Prediksi ditulis sebelum setiap run.
+  - Run 30, alat Python: 94 mutan, 93 mati, setiap kill di test yang diprediksi; satu-satunya yang bertahan diprediksi ekuivalen.
+  - Run 31, C: 61 mutan, verdict Clang 16.0.6 dan GCC 13.2.0 identik. 59 mati (54 oleh `REQUIRE`, 5 oleh crash access violation yang diprediksi: akses NULL pada R09, R13, R18 dan R21, dan baca di luar batas pada R41), semuanya di fungsi test yang diprediksi. Dua yang bertahan diprediksi ekuivalen.
+  - Dua celah test ditemukan sebelum run (array tabel NULL dengan jumlah tabel bukan nol, dan array kosong yang ikut dihitung dalam pemeriksaan tumpang tindih). Mutannya bertahan pada test lama dan mati pada test baru.
+  - Probe header: 7 dari 7 mati.
+  - Sesudah review, run 31b (C): R47, L16 dan L17 mati di Clang dan GCC di fungsi test yang diprediksi. L16 dan L17 bertahan di pohon sebelum test review (bukti celah).
+  - Sesudah review, run 30b (alat Python di pohon akhir): 122 mutan, 120 mati sesuai prediksi. Dua yang bertahan (T70, T102) diprediksi ekuivalen.
+  - Sesudah verifikasi ronde 2, run 30c: 158 mutan, 156 mati sesuai prediksi. Dua yang bertahan (T70, D2) diprediksi ekuivalen. T102 kini mati sebagai T3, karena test POSIX memeriksa flag pembuatan file.
+- **Stack** (`lapisid-work/round17/stack/measure.sh`, -O1 x86-64): rantai lewat `lapisid_platform_record_check_xsdt` 2808 byte (GCC 13.2) dan 2624 (Clang 16, juga target MSVC). Rantai terdalam `check_launch` tidak berubah: 5896 (GCC) dan 5912 (Clang). Tidak ada frame yang mencapai 4 KiB.
+- **Privasi.** Semua nilai sintetis (vendor PCI 1234h, digest firmware nol). Tidak ada evidence lab, kunci atau bundle yang dibaca, dan alat tidak dijalankan atas data nyata.
+
+### Risiko dan belum diimplementasikan
+
+- Keaslian catatan saat runtime: C tidak memeriksa MAC, dan jangkar runtime (Q15) adalah keputusan pemilik kelak (`docs/18` §24.7).
+- Perbandingan C yang ditunda (Q18): identitas firmware, daftar non-RAM, inventaris PCI dengan port hot-plug dan host tunnel, cakupan _CRS, dan pengikatan CPU. Sampai semuanya ada, langkah 10 tidak boleh dilonggarkan dan catatan nyata tidak boleh membawa atestasi (g); alat menegakkan yang kedua.
+- Stabilitas urutan XSDT lab antar boot belum diketahui; bila tidak stabil, pencocokan beralih ke multiset (Q6).
+- Platform layer yang mengumpulkan, mengautentikasi dan mendekode catatan belum ada.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja potongan ini (salinan live `1d7066d` ditambah perubahan ini), pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 232 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+| `python tools/lapisid_platform_records.py verify tests/fixtures/platform-record.lab.json --key-file tests/fixtures/cpu-reference-signing.lab.hex --key-id lab-platform-signer-v1` | PASS: 6 Signature XSDT, 4 fungsi PCI, validasi x2APIC 4 LP (exit 0) |
+
+REQUIRE native tetap 4257, karena ronde 2 hanya mengubah komentar di `test_native.c`. Scan privasi atas baris yang ditambahkan: nol UUID, MAC, hex 24 digit atau lebih, alamat email dan hostname.
+
+Di repo live, sesudah penyalinan (`diff -rq` terhadap pohon akhir kosong), kedelapan perintah yang sama diulang dengan hasil identik: 232 test OK, `PASS_NEGATIVE_CONTROLS`, native Clang, GCC dan target MSVC PASS, `compile-check` tanpa output, serta kedua fixture PASS. Cadangan file live lama ada di `lapisid-work/live_backup_41`, dengan `SHA256SUMS`.

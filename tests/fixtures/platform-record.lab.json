@@ -1,0 +1,167 @@
+{
+  "schema_version": 1,
+  "payload": {
+    "record_id": "lab-platform-synthetic-v1",
+    "sensitivity": "synthetic-public",
+    "firmware": {
+      "firmware_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "acpi": {
+      "xsdt_signatures": [
+        "FACP",
+        "APIC",
+        "HPET",
+        "MCFG",
+        "SSDT",
+        "ASF!"
+      ]
+    },
+    "root_bridges": [
+      {
+        "segment": 0,
+        "bus_start": 0,
+        "bus_end": 255,
+        "memory_windows": [
+          {
+            "base": 655360,
+            "size": 131072
+          },
+          {
+            "base": 2147483648,
+            "size": 1610612736
+          }
+        ],
+        "io_windows": [
+          {
+            "base": 0,
+            "size": 3320
+          },
+          {
+            "base": 3328,
+            "size": 62208
+          }
+        ]
+      }
+    ],
+    "pnp0c02": {
+      "memory": [
+        {
+          "base": 3758096384,
+          "size": 268435456
+        }
+      ],
+      "io": [
+        {
+          "base": 1232,
+          "size": 2
+        }
+      ]
+    },
+    "non_ram": {
+      "memory_map": [
+        {
+          "base": 651264,
+          "size": 397312,
+          "type": 0
+        },
+        {
+          "base": 3758096384,
+          "size": 268435456,
+          "type": 0
+        },
+        {
+          "base": 4273995776,
+          "size": 4096,
+          "type": 11
+        },
+        {
+          "base": 4276092928,
+          "size": 4096,
+          "type": 11
+        }
+      ],
+      "gcd": [
+        {
+          "base": 3758096384,
+          "size": 268435456,
+          "gcd_type": 1
+        },
+        {
+          "base": 4273995776,
+          "size": 4096,
+          "gcd_type": 3
+        },
+        {
+          "base": 4276092928,
+          "size": 4096,
+          "gcd_type": 3
+        }
+      ]
+    },
+    "pci_functions": [
+      {
+        "segment": 0,
+        "bus": 0,
+        "device": 0,
+        "function": 0,
+        "vendor_id": 4660,
+        "device_id": 1,
+        "class_code": 393216,
+        "revision_id": 0,
+        "header_type": 0
+      },
+      {
+        "segment": 0,
+        "bus": 0,
+        "device": 1,
+        "function": 0,
+        "vendor_id": 4660,
+        "device_id": 2,
+        "class_code": 394240,
+        "revision_id": 0,
+        "header_type": 1
+      },
+      {
+        "segment": 0,
+        "bus": 1,
+        "device": 0,
+        "function": 0,
+        "vendor_id": 4660,
+        "device_id": 3,
+        "class_code": 787248,
+        "revision_id": 1,
+        "header_type": 0
+      },
+      {
+        "segment": 0,
+        "bus": 2,
+        "device": 0,
+        "function": 0,
+        "vendor_id": 4660,
+        "device_id": 4,
+        "class_code": 67586,
+        "revision_id": 2,
+        "header_type": 0
+      }
+    ],
+    "hotplug_ports": [
+      {
+        "segment": 0,
+        "bus": 0,
+        "device": 1,
+        "function": 0
+      }
+    ],
+    "tunnel_hosts": [],
+    "x2apic_validation": {
+      "validation_id": "lab-x2apic-synthetic-v1",
+      "logical_processor_count": 4,
+      "configuration_sha256": "7472c35713fd0a6fa76ac5eb1bb10992d23dd195a627e60f224ba7b3c68168bb"
+    }
+  },
+  "authentication": {
+    "algorithm": "HMAC-SHA256",
+    "key_id": "lab-platform-signer-v1",
+    "mac": "53f1c5169ce250bf5ba7dedc6b1422ba4cdb999c7c52c117d1f1e76af009c925"
+  }
+}

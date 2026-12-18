@@ -5358,6 +5358,566 @@ static int test_acpi_snapshot(void)
     return 0;
 }
 
+/* The platform record (firmware/platform_record/platform_record.h) against
+ * the ACPI fixture: a record that names the fixture's six tables, "FACP",
+ * "APIC", "HPET", "MCFG", "SSDT" and "ASF!", in that order, with no rule
+ * (g) validation, between two report slots that touch it. Names are
+ * literals and the record's offsets are pinned, so a wrong macro fails
+ * here. No name or value comes from a real table. */
+struct prec_test_frame {
+    lapisid_platform_record_report before;
+    lapisid_platform_record record;
+    lapisid_platform_record_report after;
+};
+static struct prec_test_frame prec;
+static struct prec_test_frame prec_before;
+
+static void prec_name(uint32_t slot, const char *signature)
+{
+    memcpy(prec.record.xsdt_signatures[slot], signature, 4);
+}
+
+/* The ACPI fixture, and the record that names its tables. */
+static void prec_fixture(void)
+{
+    static const char names[6][5] = {
+        "FACP", "APIC", "HPET", "MCFG", "SSDT", "ASF!"
+    };
+    uint32_t k;
+    acpi_fixture();
+    memset(&prec, 0, sizeof(prec));
+    prec.record.xsdt_signature_count = 6;
+    for (k = 0; k < 6u; ++k)
+        prec_name(k, names[k]);
+}
+
+/* Requires the check of record against snapshot to return status with
+ * reason and table, with a report and without one, and no input and no
+ * slot of the frame to change. */
+static int prec_expect_with(const lapisid_platform_record *record,
+                            const lapisid_acpi_snapshot *snapshot,
+                            lapisid_status status,
+                            lapisid_platform_record_reason reason,
+                            uint32_t table)
+{
+    lapisid_platform_record_report report;
+    memcpy(&acpi_in_before, &acpi_in, sizeof(acpi_in));
+    memcpy(&prec_before, &prec, sizeof(prec));
+    report.reason = (lapisid_platform_record_reason)99;
+    report.table = UINT32_C(0x1234);
+    REQUIRE(lapisid_platform_record_check_xsdt(record, snapshot, &report) ==
+            status);
+    REQUIRE(report.reason == reason && report.table == table);
+    REQUIRE(lapisid_platform_record_check_xsdt(record, snapshot,
+            (lapisid_platform_record_report *)0) == status);
+    REQUIRE(memcmp(&acpi_in_before, &acpi_in, sizeof(acpi_in)) == 0);
+    REQUIRE(memcmp(&prec_before, &prec, sizeof(prec)) == 0);
+    return 0;
+}
+
+static int prec_expect(lapisid_status status,
+                       lapisid_platform_record_reason reason, uint32_t table)
+{
+    return prec_expect_with(&prec.record, &acpi_in.snapshot, status, reason,
+                            table);
+}
+
+/* lapisid_platform_record_validate on prec's record returns status and
+ * writes nothing. */
+static int prec_validate_is(lapisid_status status)
+{
+    memcpy(&prec_before, &prec, sizeof(prec));
+    REQUIRE(lapisid_platform_record_validate(&prec.record) == status);
+    REQUIRE(memcmp(&prec_before, &prec, sizeof(prec)) == 0);
+    return 0;
+}
+
+static int test_platform_record_layout(void)
+{
+    /* The record and the report as platform_record.h states them, without
+     * padding, and its constants and reasons. */
+    REQUIRE(sizeof(lapisid_platform_record) ==
+            2u * sizeof(uint32_t) + 4u * LAPISID_PLATFORM_RECORD_XSDT_MAX &&
+            sizeof(lapisid_platform_record) == 1032u);
+    REQUIRE(offsetof(lapisid_platform_record, xsdt_signature_count) == 0u &&
+            offsetof(lapisid_platform_record, x2apic_validated_lp_count) ==
+                4u &&
+            offsetof(lapisid_platform_record, xsdt_signatures) == 8u);
+    REQUIRE(sizeof(lapisid_platform_record_report) == 8u &&
+            offsetof(lapisid_platform_record_report, table) == 4u);
+    REQUIRE(LAPISID_PLATFORM_RECORD_XSDT_MAX == 256u &&
+            LAPISID_PLATFORM_RECORD_XSDT_MAX == LAPISID_ACPI_TABLE_MAX);
+    REQUIRE(LAPISID_PLATFORM_RECORD_INDEX_NONE == UINT32_MAX &&
+            LAPISID_PLATFORM_RECORD_INDEX_NONE == LAPISID_ACPI_INDEX_NONE);
+    REQUIRE(LAPISID_PLATFORM_RECORD_OK == 0 &&
+            LAPISID_PLATFORM_RECORD_INVALID_ARGUMENT == 1 &&
+            LAPISID_PLATFORM_RECORD_MALFORMED == 2 &&
+            LAPISID_PLATFORM_RECORD_ACPI_INVALID == 3 &&
+            LAPISID_PLATFORM_RECORD_XSDT_COUNT == 4 &&
+            LAPISID_PLATFORM_RECORD_XSDT_SIGNATURE == 5);
+    REQUIRE(offsetof(struct prec_test_frame, record) == 8u &&
+            offsetof(struct prec_test_frame, after) == 1040u);
+    return 0;
+}
+
+static int test_platform_record_validate(void)
+{
+    static const uint32_t good_lps[3] = {0, 1, LAPISID_LP_MAX_COUNT};
+    static const uint32_t bad_counts[3] = {0, 257, UINT32_MAX};
+    static const uint32_t bad_lps[2] = {
+        LAPISID_LP_MAX_COUNT + 1u, UINT32_MAX
+    };
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    lapisid_platform_record *const record = &prec.record;
+    uint32_t i;
+    uint32_t k;
+
+    /* The fixture's record, with no validation, one of 1 LP and one of the
+     * most LPs. */
+    prec_fixture();
+    REQUIRE(prec_validate_is(ok) == 0);
+    for (i = 0; i < 3u; ++i) {
+        record->x2apic_validated_lp_count = good_lps[i];
+        REQUIRE(prec_validate_is(ok) == 0);
+    }
+    /* Every slot used, each byte nonzero; one slot used and the rest 0;
+     * 255 used and the last 0. */
+    memset(record->xsdt_signatures, 0x41, sizeof(record->xsdt_signatures));
+    record->xsdt_signature_count = 256;
+    REQUIRE(prec_validate_is(ok) == 0);
+    prec_fixture();
+    for (k = 1; k < 6u; ++k)
+        prec_name(k, "\0\0\0\0");
+    record->xsdt_signature_count = 1;
+    REQUIRE(prec_validate_is(ok) == 0);
+    prec_fixture();
+    record->xsdt_signature_count = 255;
+    REQUIRE(prec_validate_is(ok) == 0);
+
+    /* No record; a record all 0, whose count 0 is the only fault; the
+     * counts 0 (with six names, so the tail fails too), 257 and
+     * UINT32_MAX; the LP counts 4097 and UINT32_MAX. */
+    REQUIRE(lapisid_platform_record_validate(
+            (const lapisid_platform_record *)0) == invalid);
+    memset(record, 0, sizeof(*record));
+    REQUIRE(prec_validate_is(invalid) == 0);
+    for (i = 0; i < 3u; ++i) {
+        prec_fixture();
+        record->xsdt_signature_count = bad_counts[i];
+        REQUIRE(prec_validate_is(invalid) == 0);
+    }
+    for (i = 0; i < 2u; ++i) {
+        prec_fixture();
+        record->x2apic_validated_lp_count = bad_lps[i];
+        REQUIRE(prec_validate_is(invalid) == 0);
+    }
+    /* A nonzero byte past the count: each byte of slot 6, byte 3 of the
+     * last slot, and, with 255 slots used, byte 0 of the last slot. */
+    for (i = 0; i < 4u; ++i) {
+        prec_fixture();
+        record->xsdt_signatures[6][i] = 1;
+        REQUIRE(prec_validate_is(invalid) == 0);
+    }
+    prec_fixture();
+    record->xsdt_signatures[255][3] = 1;
+    REQUIRE(prec_validate_is(invalid) == 0);
+    prec_fixture();
+    record->xsdt_signature_count = 255;
+    record->xsdt_signatures[255][0] = 1;
+    REQUIRE(prec_validate_is(invalid) == 0);
+    return 0;
+}
+
+static int test_platform_record_match(void)
+{
+    static uint64_t entries[ACPI_TEST_ENTRIES];
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const lapisid_platform_record_reason good = LAPISID_PLATFORM_RECORD_OK;
+    const lapisid_platform_record_reason count_differs =
+        LAPISID_PLATFORM_RECORD_XSDT_COUNT;
+    const lapisid_platform_record_reason name_differs =
+        LAPISID_PLATFORM_RECORD_XSDT_SIGNATURE;
+    const uint32_t none = LAPISID_PLATFORM_RECORD_INDEX_NONE;
+    lapisid_acpi_table swapped;
+    uint32_t count;
+    uint32_t i;
+    uint32_t j;
+    uint32_t k;
+
+    /* The fixture: the XSDT names the record's six tables, in order. */
+    prec_fixture();
+    REQUIRE(prec_expect(ok, good, none) == 0);
+    /* Entries that are 0 name no table, so the record still matches: a 0
+     * first, in the middle, last, and all three. */
+    for (k = 0; k < 4u; ++k) {
+        count = 0;
+        for (j = 1; j <= 6u; ++j) {
+            if ((k == 0u || k == 3u) && j == 1u)
+                entries[count++] = 0;
+            entries[count++] = acpi_test_pa(j);
+            if ((k == 1u || k == 3u) && j == 3u)
+                entries[count++] = 0;
+        }
+        if (k == 2u || k == 3u)
+            entries[count++] = 0;
+        prec_fixture();
+        acpi_test_entries(entries, count);
+        REQUIRE(prec_expect(ok, good, none) == 0);
+    }
+    /* A Signature named twice counts twice: table 6 renamed "SSDT" (its
+     * checksum right) differs from the record's "ASF!", and matches once
+     * the record names "SSDT" twice. */
+    prec_fixture();
+    acpi_test_name(6, "SSDT");
+    REQUIRE(prec_expect(audit, name_differs, 6) == 0);
+    prec_name(5, "SSDT");
+    REQUIRE(prec_expect(ok, good, none) == 0);
+
+    /* The count, before any name: a record one name short and one name
+     * long; a seventh table the XSDT names and the record does not, until
+     * it does. */
+    prec_fixture();
+    prec_name(5, "\0\0\0\0");
+    prec.record.xsdt_signature_count = 5;
+    REQUIRE(prec_expect(audit, count_differs, none) == 0);
+    prec_fixture();
+    prec_name(6, "SSDT");
+    prec.record.xsdt_signature_count = 7;
+    REQUIRE(prec_expect(audit, count_differs, none) == 0);
+    prec_fixture();
+    acpi_header(acpi_test_table(7), "SSDT", 40);
+    acpi_test_record(7, acpi_test_pa(7), 40);
+    for (j = 1; j <= 7u; ++j)
+        entries[j - 1u] = acpi_test_pa(j);
+    acpi_test_entries(entries, 7);
+    acpi_in.snapshot.table_count = 8;
+    REQUIRE(prec_expect(audit, count_differs, none) == 0);
+    prec_name(6, "SSDT");
+    prec.record.xsdt_signature_count = 7;
+    REQUIRE(prec_expect(ok, good, none) == 0);
+
+    /* Every byte of every name: one bit changed names that table. */
+    for (k = 0; k < 6u; ++k) {
+        for (i = 0; i < 4u; ++i) {
+            prec_fixture();
+            prec.record.xsdt_signatures[k][i] =
+                (uint8_t)(prec.record.xsdt_signatures[k][i] ^ 1u);
+            REQUIRE(prec_expect(audit, name_differs, k + 1u) == 0);
+        }
+    }
+
+    /* The order: the first two names swapped in the record; the first two
+     * tables swapped in the snapshot (the XSDT rebuilt), the record as it
+     * was and then swapped too; and two names changed, the first named. */
+    prec_fixture();
+    prec_name(0, "APIC");
+    prec_name(1, "FACP");
+    REQUIRE(prec_expect(audit, name_differs, 1) == 0);
+    prec_fixture();
+    swapped = acpi_in.tables[1];
+    acpi_in.tables[1] = acpi_in.tables[2];
+    acpi_in.tables[2] = swapped;
+    for (j = 1; j <= 6u; ++j)
+        entries[j - 1u] = acpi_in.tables[j].physical_address;
+    acpi_test_entries(entries, 6);
+    REQUIRE(prec_expect(audit, name_differs, 1) == 0);
+    prec_name(0, "APIC");
+    prec_name(1, "FACP");
+    REQUIRE(prec_expect(ok, good, none) == 0);
+    prec_fixture();
+    prec_name(2, "HPEX");
+    prec_name(4, "SSDX");
+    REQUIRE(prec_expect(audit, name_differs, 3) == 0);
+
+    /* The snapshot decides what the record must say: table 3 renamed
+     * "HPEX" (its checksum right). */
+    prec_fixture();
+    acpi_test_name(3, "HPEX");
+    REQUIRE(prec_expect(audit, name_differs, 3) == 0);
+    prec_name(2, "HPEX");
+    REQUIRE(prec_expect(ok, good, none) == 0);
+
+    /* Names validate does not judge, "FACS", lowercase and four zero bytes,
+     * match no table the snapshot check accepts. */
+    for (i = 0; i < 3u; ++i) {
+        prec_fixture();
+        prec_name(0, i == 0u ? "FACS" : i == 1u ? "facp" : "\0\0\0\0");
+        REQUIRE(prec_validate_is(ok) == 0);
+        REQUIRE(prec_expect(audit, name_differs, 1) == 0);
+    }
+
+    /* The most tables: 256 named (copies of "FACP" but the second, the
+     * MADT), matched by a record of 256 names; its last name changed
+     * (table 256); 255 names; and a 257th XSDT entry, 0, which the snapshot
+     * check refuses (UNSUPPORTED, table 0). */
+    prec_fixture();
+    for (k = 0; k < 256u; ++k) {
+        entries[k] = acpi_test_pa(k + 1u);
+        acpi_in.tables[k + 1u].bytes = acpi_test_table(k == 1u ? 2u : 1u);
+        acpi_in.tables[k + 1u].physical_address = entries[k];
+        acpi_in.tables[k + 1u].length = 40;
+        acpi_in.tables[k + 1u].reserved = 0;
+        prec_name(k, k == 1u ? "APIC" : "FACP");
+    }
+    acpi_test_entries(entries, 256);
+    acpi_in.snapshot.table_count = 257;
+    prec.record.xsdt_signature_count = 256;
+    REQUIRE(prec_expect(ok, good, none) == 0);
+    prec.record.xsdt_signatures[255][3] =
+        (uint8_t)(prec.record.xsdt_signatures[255][3] ^ 1u);
+    REQUIRE(prec_expect(audit, name_differs, 256) == 0);
+    prec_name(255, "\0\0\0\0");
+    prec.record.xsdt_signature_count = 255;
+    REQUIRE(prec_expect(audit, count_differs, none) == 0);
+    prec_name(255, "FACP");
+    prec.record.xsdt_signature_count = 256;
+    entries[256] = 0;
+    acpi_test_entries(entries, 257);
+    REQUIRE(prec_expect(LAPISID_STATUS_UNSUPPORTED,
+                        LAPISID_PLATFORM_RECORD_ACPI_INVALID, 0) == 0);
+    return 0;
+}
+
+static int test_platform_record_refusals(void)
+{
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const lapisid_platform_record_reason acpi =
+        LAPISID_PLATFORM_RECORD_ACPI_INVALID;
+    const lapisid_platform_record_reason malformed =
+        LAPISID_PLATFORM_RECORD_MALFORMED;
+    const lapisid_platform_record_reason argument =
+        LAPISID_PLATFORM_RECORD_INVALID_ARGUMENT;
+    const uint32_t none = LAPISID_PLATFORM_RECORD_INDEX_NONE;
+    lapisid_acpi_snapshot copy;
+    lapisid_platform_record_report report;
+    lapisid_platform_record_report *placed;
+
+    /* The snapshot check's refusals, each with its status and the table its
+     * report names: the XSDT's checksum broken; table 3's checksum broken;
+     * an ACPI 1.0 RSDP (Revision 0, both checksums right; UNSUPPORTED); the
+     * MADT renamed "APIX" (no MADT); no RSDP; no table record; a table
+     * record with its reserved word set. */
+    prec_fixture();
+    acpi_in.xsdt.bytes[40] = (uint8_t)(acpi_in.xsdt.bytes[40] ^ 1u);
+    REQUIRE(prec_expect(audit, acpi, 0) == 0);
+    prec_fixture();
+    acpi_in.named.bytes[2][9] = (uint8_t)(acpi_in.named.bytes[2][9] + 1u);
+    REQUIRE(prec_expect(audit, acpi, 3) == 0);
+    prec_fixture();
+    acpi_in.rsdp.bytes[15] = 0;
+    acpi_rsdp_seal(acpi_in.rsdp.bytes);
+    REQUIRE(prec_expect(LAPISID_STATUS_UNSUPPORTED, acpi, none) == 0);
+    prec_fixture();
+    acpi_test_name(2, "APIX");
+    REQUIRE(prec_expect(audit, acpi, none) == 0);
+    prec_fixture();
+    copy = acpi_in.snapshot;
+    copy.rsdp = (const uint8_t *)0;
+    REQUIRE(prec_expect_with(&prec.record, &copy, invalid, acpi, none) == 0);
+    /* No table records (NULL) with a report (run 31, R13; review QD-1):
+     * the snapshot check's INVALID_ARGUMENT, no table, and nothing read
+     * through NULL. The count stays the fixture's 7: with count 0 the
+     * overlap loop never reaches the NULL array, and R13 would live. */
+    copy = acpi_in.snapshot;
+    copy.tables = (const lapisid_acpi_table *)0;
+    REQUIRE(prec_expect_with(&prec.record, &copy, invalid, acpi, none) == 0);
+    acpi_in.snapshot.table_count = 0;
+    REQUIRE(prec_expect(invalid, acpi, none) == 0);
+    /* No table record counted: a report running 4 bytes into the first one
+     * overlaps no input, so it gets the snapshot check's refusal. */
+    placed = (lapisid_platform_record_report *)(void *)
+        ((uint8_t *)(void *)&acpi_in.tables[0] - 4);
+    REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, &acpi_in.snapshot,
+            placed) == invalid);
+    memcpy(&report, placed, sizeof(report));
+    REQUIRE(report.reason == acpi && report.table == none);
+    prec_fixture();
+    acpi_in.tables[2].reserved = 1;
+    REQUIRE(prec_expect(invalid, acpi, 2) == 0);
+
+    /* The arguments: no record, no snapshot, neither. A record validate
+     * refuses: a byte past the count, 4097 LPs, and all 0. */
+    prec_fixture();
+    REQUIRE(prec_expect_with((const lapisid_platform_record *)0,
+            &acpi_in.snapshot, invalid, argument, none) == 0);
+    REQUIRE(prec_expect_with(&prec.record, (const lapisid_acpi_snapshot *)0,
+            invalid, argument, none) == 0);
+    REQUIRE(prec_expect_with((const lapisid_platform_record *)0,
+            (const lapisid_acpi_snapshot *)0, invalid, argument, none) == 0);
+    prec.record.xsdt_signatures[6][0] = 1;
+    REQUIRE(prec_expect(invalid, malformed, none) == 0);
+    prec_fixture();
+    prec.record.x2apic_validated_lp_count = LAPISID_LP_MAX_COUNT + 1u;
+    REQUIRE(prec_expect(invalid, malformed, none) == 0);
+    memset(&prec.record, 0, sizeof(prec.record));
+    REQUIRE(prec_expect(invalid, malformed, none) == 0);
+
+    /* The order: no snapshot before a malformed record; a malformed record
+     * before a broken XSDT; a broken XSDT before a count that differs; the
+     * count before a name. */
+    prec_fixture();
+    prec.record.xsdt_signatures[6][0] = 1;
+    REQUIRE(prec_expect_with(&prec.record, (const lapisid_acpi_snapshot *)0,
+            invalid, argument, none) == 0);
+    acpi_in.xsdt.bytes[40] = (uint8_t)(acpi_in.xsdt.bytes[40] ^ 1u);
+    REQUIRE(prec_expect(invalid, malformed, none) == 0);
+    prec.record.xsdt_signatures[6][0] = 0;
+    prec_name(5, "\0\0\0\0");
+    prec.record.xsdt_signature_count = 5;
+    REQUIRE(prec_expect(audit, acpi, 0) == 0);
+    acpi_in.xsdt.bytes[40] = (uint8_t)(acpi_in.xsdt.bytes[40] ^ 1u);
+    prec_name(0, "FACX");
+    REQUIRE(prec_expect(audit, LAPISID_PLATFORM_RECORD_XSDT_COUNT, none) == 0);
+    /* A report on the record with no snapshot: refused before the
+     * arguments, and nothing written. */
+    prec_fixture();
+    memcpy(&prec_before, &prec, sizeof(prec));
+    REQUIRE(lapisid_platform_record_check_xsdt(&prec.record,
+            (const lapisid_acpi_snapshot *)0,
+            (lapisid_platform_record_report *)(void *)&prec.record) == invalid);
+    REQUIRE(memcmp(&prec_before, &prec, sizeof(prec)) == 0);
+    return 0;
+}
+
+static int test_platform_record_overlaps(void)
+{
+    /* The snapshot inputs of acpi_layout (test_acpi_snapshot_overlaps): the
+     * snapshot record, the RSDP, the table records, the XSDT and the MADT. */
+    static const uint32_t starts[5] = {16, 56, 112, 176, 236};
+    static const uint32_t ends[5] = {40, 92, 160, 220, 280};
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const uint32_t none = LAPISID_PLATFORM_RECORD_INDEX_NONE;
+    const lapisid_acpi_snapshot *const snapshot = &acpi_layout.snapshot;
+    lapisid_platform_record_report report;
+    lapisid_platform_record_report *placed;
+    uint32_t i;
+
+    /* The one-table layout and a record that names its MADT, between two
+     * report slots holding 5Ah. */
+    acpi_layout_build();
+    memset(&prec, 0x5a, sizeof(prec));
+    memset(&prec.record, 0, sizeof(prec.record));
+    prec.record.xsdt_signature_count = 1;
+    prec_name(0, "APIC");
+    REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
+            &report) == ok);
+    REQUIRE(report.reason == LAPISID_PLATFORM_RECORD_OK &&
+            report.table == none);
+
+    /* A report running 4 bytes into each snapshot input, from before and
+     * from after: INVALID_ARGUMENT, and nothing written. Touching it at
+     * either end: OK, the report written. */
+    for (i = 0; i < 5u; ++i) {
+        memcpy(&acpi_layout_before, &acpi_layout, sizeof(acpi_layout));
+        memcpy(&prec_before, &prec, sizeof(prec));
+        REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
+                (lapisid_platform_record_report *)acpi_layout_at(
+                    starts[i] - 4u)) == invalid);
+        REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
+                (lapisid_platform_record_report *)acpi_layout_at(
+                    ends[i] - 4u)) == invalid);
+        REQUIRE(memcmp(&acpi_layout_before, &acpi_layout,
+                       sizeof(acpi_layout)) == 0);
+        REQUIRE(memcmp(&prec_before, &prec, sizeof(prec)) == 0);
+        placed = (lapisid_platform_record_report *)acpi_layout_at(
+            starts[i] - 8u);
+        REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
+                placed) == ok);
+        REQUIRE(placed->reason == LAPISID_PLATFORM_RECORD_OK &&
+                placed->table == none);
+        placed = (lapisid_platform_record_report *)acpi_layout_at(ends[i]);
+        REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
+                placed) == ok);
+        REQUIRE(placed->reason == LAPISID_PLATFORM_RECORD_OK &&
+                placed->table == none);
+        acpi_layout_build();
+    }
+    /* The RSDP counted by rsdp_length and a table by its record's length:
+     * one byte more makes a report touching either overlap it. */
+    acpi_layout.snapshot.rsdp_length = 37;
+    memcpy(&acpi_layout_before, &acpi_layout, sizeof(acpi_layout));
+    REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
+            (lapisid_platform_record_report *)acpi_layout_at(92)) == invalid);
+    REQUIRE(memcmp(&acpi_layout_before, &acpi_layout,
+                   sizeof(acpi_layout)) == 0);
+    acpi_layout_build();
+    acpi_layout.tables[1].length = 45;
+    memcpy(&acpi_layout_before, &acpi_layout, sizeof(acpi_layout));
+    REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
+            (lapisid_platform_record_report *)acpi_layout_at(280)) == invalid);
+    REQUIRE(memcmp(&acpi_layout_before, &acpi_layout,
+                   sizeof(acpi_layout)) == 0);
+    acpi_layout_build();
+    /* The record, as one 1032-byte input: a report running 4 bytes into it
+     * from before and from after is refused with nothing written; one
+     * touching it at either end is written. */
+    memcpy(&prec_before, &prec, sizeof(prec));
+    REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
+            (lapisid_platform_record_report *)(void *)
+            ((uint8_t *)(void *)&prec + 4)) == invalid);
+    REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
+            (lapisid_platform_record_report *)(void *)
+            ((uint8_t *)(void *)&prec + 1036)) == invalid);
+    REQUIRE(memcmp(&prec_before, &prec, sizeof(prec)) == 0);
+    REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
+            &prec.before) == ok);
+    REQUIRE(prec.before.reason == LAPISID_PLATFORM_RECORD_OK &&
+            prec.before.table == none);
+    REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
+            &prec.after) == ok);
+    REQUIRE(prec.after.reason == LAPISID_PLATFORM_RECORD_OK &&
+            prec.after.table == none);
+
+    /* The table records counted in whole records past the bound too: a
+     * report in record 257 of a count of 300 is refused without a write.
+     * The bytes of at most LAPISID_ACPI_TABLE_MAX + 1 records are read:
+     * with a count of UINT32_MAX, a report in the bytes of record 256 is
+     * refused without a write, and one in the bytes of record 257, which
+     * are not read, gets the snapshot check's refusal of the count. */
+    prec_fixture();
+    acpi_in.snapshot.table_count = 300;
+    memcpy(&acpi_in_before, &acpi_in, sizeof(acpi_in));
+    REQUIRE(lapisid_platform_record_check_xsdt(&prec.record,
+            &acpi_in.snapshot,
+            (lapisid_platform_record_report *)(void *)&acpi_in.tables[257]) ==
+            invalid);
+    REQUIRE(memcmp(&acpi_in_before, &acpi_in, sizeof(acpi_in)) == 0);
+    placed = (lapisid_platform_record_report *)(void *)acpi_in.named.bytes[7];
+    for (i = 256; i < 258u; ++i) {
+        prec_fixture();
+        acpi_in.tables[i].bytes = acpi_in.named.bytes[7];
+        acpi_in.tables[i].length = 8;
+        acpi_in.snapshot.table_count = UINT32_MAX;
+        memset(acpi_in.named.bytes[7], 0x5a, sizeof(report));
+        memcpy(&acpi_in_before, &acpi_in, sizeof(acpi_in));
+        REQUIRE(lapisid_platform_record_check_xsdt(&prec.record,
+                &acpi_in.snapshot, placed) == invalid);
+        if (i == 256u) {
+            REQUIRE(memcmp(&acpi_in_before, &acpi_in, sizeof(acpi_in)) ==
+                    0);
+        } else {
+            memcpy(&report, acpi_in.named.bytes[7], sizeof(report));
+            REQUIRE(report.reason == LAPISID_PLATFORM_RECORD_ACPI_INVALID &&
+                    report.table == none);
+        }
+    }
+    return 0;
+}
+
+static int test_platform_record(void)
+{
+    REQUIRE(test_platform_record_layout() == 0);
+    REQUIRE(test_platform_record_validate() == 0);
+    REQUIRE(test_platform_record_match() == 0);
+    REQUIRE(test_platform_record_refusals() == 0);
+    REQUIRE(test_platform_record_overlaps() == 0);
+    return 0;
+}
+
 /* VMCB control area. Offsets and values are literals from APM Vol. 2
  * rev. 3.46 Tables B-1, B-2 and 15-9, not the vmcb.h macros, so a wrong
  * macro fails here. Physical addresses are synthetic. */
@@ -10063,7 +10623,8 @@ static const uint64_t launch_pat = LAPISID_NPT_HOST_PAT_EXAMPLE;
  * one entry more, the memory map with room to spare, room for one device
  * cut more than npt_sources.h takes, and the ACPI snapshot: the RSDP, the
  * XSDT with room for 257 entries, four table slots, the records of the
- * XSDT and of four tables, and the snapshot record. The MADT is table
+ * XSDT and of four tables, and the snapshot record; last, the platform
+ * record that names the snapshot's tables. The MADT is table
  * LAUNCH_ACPI_MADT. */
 #define LAUNCH_ACPI_TABLES 5u
 #define LAUNCH_ACPI_SLOT 128u
@@ -10082,6 +10643,7 @@ typedef struct {
     uint8_t acpi_bytes[LAUNCH_ACPI_TABLES - 1u][LAUNCH_ACPI_SLOT];
     lapisid_acpi_table tables[LAUNCH_ACPI_TABLES];
     lapisid_acpi_snapshot acpi;
+    lapisid_platform_record record;
 } launch_platform;
 static launch_platform launch_data;
 static launch_platform launch_data_good;
@@ -10120,6 +10682,7 @@ static void launch_evidence_reset(void)
     launch_evidence.descriptors = launch_data.map;
     launch_evidence.device_cuts = launch_data.cuts;
     launch_evidence.acpi = &launch_data.acpi;
+    launch_evidence.platform_record = &launch_data.record;
     launch_evidence.processor_count = 2;
     launch_evidence.madt_processor_count = 2;
     launch_evidence.descriptor_count = LAUNCH_TEST_DESCRIPTORS;
@@ -10155,8 +10718,10 @@ static int launch_acpi_madt(uint32_t wakeup)
 
 /* The launch evidence's ACPI snapshot, in launch_data: the RSDP and the
  * XSDT at ACPI_TEST_XSDT_PA naming "FACP" (40 bytes), the MADT of the
- * evidence's MADT list and "HPET" (56 bytes), table j at acpi_test_pa(j).
- * The fixture's values, none from a real table. */
+ * evidence's MADT list and "HPET" (56 bytes), table j at acpi_test_pa(j);
+ * and the platform record that names those three tables, in that order,
+ * with a rule (g) validation of the two LPs. The fixture's values, none
+ * from a real table. */
 static int launch_acpi_fixture(void)
 {
     uint64_t entries[3];
@@ -10182,11 +10747,17 @@ static int launch_acpi_fixture(void)
     acpi_rsdp_build(launch_data.rsdp, ACPI_TEST_XSDT_PA);
     launch_data.acpi.rsdp_length = 36;
     launch_data.acpi.table_count = 4;
+    memset(&launch_data.record, 0, sizeof(launch_data.record));
+    launch_data.record.xsdt_signature_count = 3;
+    launch_data.record.x2apic_validated_lp_count = 2;
+    memcpy(launch_data.record.xsdt_signatures[0], "FACP", 4);
+    memcpy(launch_data.record.xsdt_signatures[1], "APIC", 4);
+    memcpy(launch_data.record.xsdt_signatures[2], "HPET", 4);
     return 0;
 }
 
 /* A fourth table of 48 bytes named signature, at acpi_test_pa(4), which
- * the XSDT names last. */
+ * the XSDT and the platform record name last. */
 static void launch_acpi_add(const char *signature)
 {
     uint64_t entries[4];
@@ -10199,6 +10770,17 @@ static void launch_acpi_add(const char *signature)
     acpi_xsdt_build(launch_data.xsdt, entries, 4);
     launch_data.tables[0].length = 68;
     launch_data.acpi.table_count = 5;
+    memcpy(launch_data.record.xsdt_signatures[3], signature, 4);
+    launch_data.record.xsdt_signature_count = 4;
+}
+
+/* The platform record without its last name again, so that the XSDT names
+ * a table the record does not. */
+static void launch_record_drop(void)
+{
+    launch_data.record.xsdt_signature_count -= 1u;
+    memset(launch_data.record.xsdt_signatures[
+               launch_data.record.xsdt_signature_count], 0, 4);
 }
 
 /* Defined after the MTRR and memory map fixtures, which they use: the
@@ -10436,11 +11018,13 @@ static int test_vmcb_check_launch(void)
     uint64_t saved;
     uint32_t lp;
     uint32_t i;
-    /* The evidence record as vmcb.h states it: eight pointers and four
-     * counts, no padding. */
+    /* The evidence record as vmcb.h states it: nine pointers, the platform
+     * record's last, and four counts, no padding. */
     REQUIRE(sizeof(lapisid_svm_launch_evidence) ==
-            8u * sizeof(void *) + 4u * sizeof(uint32_t) &&
-            sizeof(lapisid_svm_launch_evidence) == 80);
+            9u * sizeof(void *) + 4u * sizeof(uint32_t) &&
+            sizeof(lapisid_svm_launch_evidence) == 88 &&
+            offsetof(lapisid_svm_launch_evidence, platform_record) ==
+                8u * sizeof(void *));
     /* The evidence of two LPs, both in x2APIC mode, with the memory map
      * fixture and no device cut; the space of the regions that map gives;
      * the example host PAT (PA0 WB, PA1 WC). */
@@ -10527,13 +11111,14 @@ static int test_vmcb_check_launch(void)
         REQUIRE(launch_rolls_back(&group, 3u) == 0);
     }
     /* NULL evidence, and each NULL array in it, the memory map with a
-     * count of 0 and device cuts with a count of 1 included, and a NULL
-     * ACPI snapshot or snapshot array, is refused with the other
-     * arguments, before the group: here a VMX group, which step 4 would
-     * refuse with AUDIT_REQUIRED. With an SVM group the gate, the snapshot
-     * check, the firmware match, the map build or the memory map check
-     * would refuse the array with the same status. */
-    for (i = 0; i < 12u; ++i) {
+     * count of 0 and device cuts with a count of 1 included, a NULL ACPI
+     * snapshot or snapshot array, and a NULL platform record, is refused
+     * with the other arguments, before the group: here a VMX group, which
+     * step 4 would refuse with AUDIT_REQUIRED. With an SVM group the gate,
+     * the snapshot check, the record check, the firmware match, the map
+     * build or the memory map check would refuse the array with the same
+     * status. */
+    for (i = 0; i < 13u; ++i) {
         memcpy(&holes, &launch_evidence, sizeof(holes));
         switch (i) {
         case 0: break;
@@ -10559,10 +11144,13 @@ static int test_vmcb_check_launch(void)
             hole_acpi.rsdp = (const uint8_t *)0;
             holes.acpi = &hole_acpi;
             break;
-        default:
+        case 11:
             hole_acpi = launch_data.acpi;
             hole_acpi.tables = (const lapisid_acpi_table *)0;
             holes.acpi = &hole_acpi;
+            break;
+        default:
+            holes.platform_record = (const lapisid_platform_record *)0;
             break;
         }
         REQUIRE(launch_group(&group, LAPISID_BACKEND_VMX,
@@ -10575,7 +11163,7 @@ static int test_vmcb_check_launch(void)
     }
     /* Each array NULL with an SVM group: the same refusal. NULL device
      * cuts with a count of 0 are no array, and launch. */
-    for (i = 1; i < 12u; ++i) {
+    for (i = 1; i < 13u; ++i) {
         memcpy(&holes, &launch_evidence, sizeof(holes));
         switch (i) {
         case 1: holes.profile = (const lapisid_cpuid_reference_profile *)0; break;
@@ -10600,10 +11188,13 @@ static int test_vmcb_check_launch(void)
             hole_acpi.rsdp = (const uint8_t *)0;
             holes.acpi = &hole_acpi;
             break;
-        default:
+        case 11:
             hole_acpi = launch_data.acpi;
             hole_acpi.tables = (const lapisid_acpi_table *)0;
             holes.acpi = &hole_acpi;
+            break;
+        default:
+            holes.platform_record = (const lapisid_platform_record *)0;
             break;
         }
         REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
@@ -10612,6 +11203,17 @@ static int test_vmcb_check_launch(void)
                 unknown) == 0);
         REQUIRE(launch_rolls_back(&group, 3u) == 0);
     }
+    /* A NULL platform record is step 2's to refuse, which the record
+     * check's own refusal at step 8 would hide: with a capability step 3
+     * refuses, it is still INVALID_ARGUMENT. */
+    memcpy(&holes, &launch_evidence, sizeof(holes));
+    holes.platform_record = (const lapisid_platform_record *)0;
+    bad = capability;
+    bad.asid_count = 1;
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect_with(&bad, &npt_ledger, &npt_test_space, &holes,
+            launch_pat, layouts, vmcbs, 2, &group, invalid, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
     memcpy(&holes, &launch_evidence, sizeof(holes));
     holes.device_cuts = (const lapisid_npt_device_cut *)0;
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
@@ -11517,6 +12119,9 @@ static int test_vmcb_check_launch_acpi(void)
     static const char devices[8][5] = {
         "TPM2", "TCPA", "IVRS", "DMAR", "IORT", "RIMT", "IOVT", "VIOT"
     };
+    static const uint32_t validated[5] = {
+        0, 1, 3, LAPISID_LP_MAX_COUNT, LAPISID_LP_MAX_COUNT + 1u
+    };
     static uint64_t entries[ACPI_TEST_ENTRIES];
     const lapisid_status ok = LAPISID_STATUS_OK;
     const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
@@ -11537,16 +12142,12 @@ static int test_vmcb_check_launch_acpi(void)
     uint32_t k;
 
     /* The fixture's snapshot passes on its own, the MADT as table 2 and no
-     * TPM interface table or IOMMU description in it, and its MADT holds
-     * the evidence's two MADT processors: the launch holds. What no check
-     * here can see is a snapshot that agrees with itself and with the
-     * evidence's lists but is not the firmware's; binding it to the
-     * platform record comes with a later slice. That slice also brings
-     * rule (g) (docs/18 section 16.3: EXTD = 1 without an IVRS gives
-     * AUDIT_REQUIRED until a native validation of exactly that
-     * configuration is recorded), and then this case, x2APIC on both LPs
-     * with no IOMMU description and no such record, must become
-     * AUDIT_REQUIRED (docs/18 section 21.4, J12). */
+     * TPM interface table or IOMMU description in it, its MADT holds the
+     * evidence's two MADT processors, and the platform record names its
+     * three tables in order and records a rule (g) validation of the two
+     * LPs: the launch holds. What no check here can see is a record and a
+     * snapshot that agree with each other and with the evidence's lists
+     * but are not the firmware's (docs/18 section 24). */
     REQUIRE(launch_space_fixture(0, 1, &capability, &legacy) == 0);
     REQUIRE(lapisid_acpi_snapshot_check(&launch_data.acpi, &inventory,
             (lapisid_acpi_report *)0) == ok);
@@ -11558,6 +12159,42 @@ static int test_vmcb_check_launch_acpi(void)
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
     REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
             vmcbs, 2, &group, ok, 0) == 0);
+    /* Rule (g) (docs/18 section 16.3, J12): x2APIC on both LPs with no
+     * IOMMU description launches only with a validation of exactly the
+     * group's LP count. None recorded (0), or one of 1, 3 or 4096 LPs:
+     * AUDIT_REQUIRED for no LP, and every LP rolled back. 4097, which no
+     * record may hold: the record check's INVALID_ARGUMENT at step 8. */
+    for (i = 0; i < 5u; ++i) {
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        launch_data.record.x2apic_validated_lp_count = validated[i];
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, i < 4u ? audit : invalid,
+                unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
+    /* Rule (g) against the group's LP count, not the MADT's structure
+     * count (review QC-2): a third MADT structure, type 0 with APIC ID 5
+     * and Flags 0 (neither Enabled nor Online Capable), which the
+     * firmware match skips, as firmware that lists more processor slots
+     * than the package has LPs; the MADT rebuilt from the three-entry
+     * list, so the binding holds. A validation of the two LPs launches;
+     * one of 3 LPs, the MADT's count, is AUDIT_REQUIRED for no LP. */
+    for (i = 0; i < 2u; ++i) {
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        launch_data.madt[2].type = LAPISID_MADT_TYPE_LOCAL_APIC;
+        launch_data.madt[2].apic_id = 5;
+        launch_data.madt[2].flags = 0;
+        launch_evidence.madt_processor_count = 3;
+        REQUIRE(launch_acpi_madt(0) == 0);
+        launch_data.record.x2apic_validated_lp_count = 2u + i;
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, i == 0u ? ok : audit,
+                i == 0u ? 0u : unknown) == 0);
+        if (i != 0u)
+            REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
 
     /* The snapshot, refused with the snapshot check's own status: the
      * XSDT's checksum broken, an ACPI 1.0 RSDP (Revision 0, both checksums
@@ -11615,6 +12252,15 @@ static int test_vmcb_check_launch_acpi(void)
             vmcbs, 2, &group, audit, unknown) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
     launch_evidence_reset();
+    /* So is the platform record, the record check's: with no name counted
+     * and a VMX group, step 4 refuses first. */
+    launch_data.record.xsdt_signature_count = 0;
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_VMX, npt_test_space.root_pa,
+            3u, layouts) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_evidence_reset();
 
     /* The evidence's MADT list bound to the snapshot's MADT, with
      * lapisid_madt_check's own status: LP 1's structure of type 9 (Local
@@ -11656,7 +12302,9 @@ static int test_vmcb_check_launch_acpi(void)
         launch_evidence_reset();
     }
     /* The MADT the binding reads is the one the snapshot check found:
-     * named first, with "FACP" second, it binds and launches. */
+     * named first, with "FACP" second, it binds and launches once the
+     * platform record names them in that order too. With the record as it
+     * was, the record check refuses it (AUDIT_REQUIRED for no LP). */
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
     swapped = launch_data.tables[1];
     launch_data.tables[1] = launch_data.tables[2];
@@ -11667,8 +12315,42 @@ static int test_vmcb_check_launch_acpi(void)
     REQUIRE(lapisid_acpi_snapshot_check(&launch_data.acpi, &inventory,
             (lapisid_acpi_report *)0) == ok && inventory.madt == 1u);
     REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    memcpy(launch_data.record.xsdt_signatures[0], "APIC", 4);
+    memcpy(launch_data.record.xsdt_signatures[1], "FACP", 4);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
             vmcbs, 2, &group, ok, 0) == 0);
     launch_evidence_reset();
+    /* The record bound to the snapshot at step 8: one name short (the count
+     * 2, the last name 0) and a bit of the MADT's name changed, each
+     * AUDIT_REQUIRED for no LP; and a byte past the count and a record
+     * that names no table, which lapisid_platform_record_validate refuses
+     * (INVALID_ARGUMENT). */
+    for (i = 0; i < 4u; ++i) {
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        if (i == 0u) {
+            launch_data.record.xsdt_signature_count = 2;
+            memset(launch_data.record.xsdt_signatures[2], 0, 4);
+        } else if (i == 1u) {
+            launch_data.record.xsdt_signatures[1][3] =
+                (uint8_t)(launch_data.record.xsdt_signatures[1][3] ^ 1u);
+        } else if (i == 2u) {
+            launch_data.record.xsdt_signatures[3][0] = 0x41;
+        } else {
+            /* No name at all (count 0) with an SVM group, which reaches
+             * step 8 (review QD-5): validate refuses it. */
+            memset(&launch_data.record.xsdt_signatures, 0,
+                   sizeof(launch_data.record.xsdt_signatures));
+            launch_data.record.xsdt_signature_count = 0;
+        }
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, i < 2u ? audit : invalid,
+                unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
 
     /* A TPM interface table or an IOMMU description named last in the
      * XSDT: UNSUPPORTED for no LP (owner decision E4, docs/18 R13). An
@@ -11734,6 +12416,100 @@ static int test_vmcb_check_launch_acpi(void)
         REQUIRE(launch_rolls_back(&group, 3u) == 0);
         launch_evidence_reset();
     }
+    /* The record check's place (docs/18 section 24), each pair judged as
+     * its earlier check, and the later check shown alone where no other
+     * case shows it: the gate before it (LP 1 with EFER.SVME set and the
+     * record's first name changed: LP 1); the snapshot check before it (an
+     * ACPI 1.0 RSDP and that name: UNSUPPORTED); it before the MADT check
+     * (that name and a Multiprocessor Wakeup structure: no LP; the
+     * structure alone: UNSUPPORTED), before the firmware match (that name
+     * and MP entry 1 disabled: no LP; the entry alone: UNSUPPORTED) and
+     * before the zones (that name and LP 1's TOP_MEM: no LP; TOP_MEM alone:
+     * LP 1). A "TPM2" the XSDT names and the record does not: the record
+     * check's AUDIT_REQUIRED; named by both: UNSUPPORTED, as the record
+     * allows nothing step 10 refuses. A record with a byte past the count
+     * after the snapshot check: with an ACPI 1.0 RSDP, UNSUPPORTED; with
+     * the XSDT's checksum broken, AUDIT_REQUIRED for no LP. */
+    for (i = 0; i < 12u; ++i) {
+        lapisid_status status = audit;
+        uint32_t failed = unknown;
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        if (i == 0u || i == 1u || i == 2u || i == 4u || i == 6u)
+            launch_data.record.xsdt_signatures[0][0] = 0x58;
+        switch (i) {
+        case 0:
+            launch_data.svm[1].efer |= LAPISID_EFER_SVME;
+            failed = 1;
+            break;
+        case 1:
+        case 10:
+            launch_data.rsdp[15] = 0;
+            acpi_rsdp_seal(launch_data.rsdp);
+            status = unsupported;
+            break;
+        case 2:
+        case 3:
+            REQUIRE(launch_acpi_madt(1) == 0);
+            status = i == 2u ? audit : unsupported;
+            break;
+        case 4:
+        case 5:
+            launch_data.mp[1].status_flag &= ~LAPISID_MP_STATUS_ENABLED;
+            status = i == 4u ? audit : unsupported;
+            break;
+        case 6:
+        case 7:
+            launch_data.mtrr[1].top_mem = UINT64_C(0xc0000000);
+            failed = i == 6u ? unknown : 1u;
+            break;
+        case 8:
+            launch_acpi_add("TPM2");
+            launch_record_drop();
+            break;
+        case 9:
+            launch_acpi_add("TPM2");
+            status = unsupported;
+            break;
+        default:
+            launch_data.xsdt[40] = (uint8_t)(launch_data.xsdt[40] ^ 1u);
+            break;
+        }
+        if (i >= 10u)
+            launch_data.record.xsdt_signatures[3][0] = 0x41;
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, status, failed) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
+    /* Rule (g)'s place: after the TPM interface refusal ("TPM2" named by
+     * both and no validation: UNSUPPORTED) and the zones (LP 1's TOP_MEM
+     * and no validation: LP 1), before the VMCBs (no validation and LP 0's
+     * TLB_CONTROL 00h: no LP; the TLB_CONTROL alone: LP 0). */
+    for (i = 0; i < 4u; ++i) {
+        lapisid_status status = audit;
+        uint32_t failed = unknown;
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        if (i < 3u)
+            launch_data.record.x2apic_validated_lp_count = 0;
+        switch (i) {
+        case 0:
+            launch_acpi_add("TPM2");
+            status = unsupported;
+            break;
+        case 1:
+            launch_data.mtrr[1].top_mem = UINT64_C(0xc0000000);
+            failed = 1;
+            break;
+        default:
+            launch_vmcbs[0].bytes[0x05c] = 0x00;
+            failed = i == 2u ? unknown : 0u;
+            break;
+        }
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, status, failed) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
     /* The capability before the snapshot: a capability that differs from
      * the gate's in its SVM revision only, with an ACPI 1.0 RSDP, is
      * refused as the capability (AUDIT_REQUIRED for no LP), not as the
@@ -11764,6 +12540,14 @@ static int test_vmcb_check_launch_acpi(void)
     REQUIRE(launch_space_fixture(0, 0, &capability, &legacy) == 0);
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
     launch_acpi_add("TPM2");
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, unsupported, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    /* Rule (g) after the x2APIC check: both LPs in xAPIC mode and no
+     * validation recorded, UNSUPPORTED for no LP. */
+    launch_evidence_reset();
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    launch_data.record.x2apic_validated_lp_count = 0;
     REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
             vmcbs, 2, &group, unsupported, unknown) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
@@ -19265,6 +20049,7 @@ int main(void)
     REQUIRE(test_madt_parse_structures() == 0);
     REQUIRE(test_madt_check() == 0);
     REQUIRE(test_acpi_snapshot() == 0);
+    REQUIRE(test_platform_record() == 0);
     REQUIRE(test_vmcb_control_initialize() == 0);
     REQUIRE(test_vmcb_control_check() == 0);
     REQUIRE(test_svm_permission_map_layout() == 0);
@@ -19297,6 +20082,6 @@ int main(void)
     REQUIRE(test_svm_launch_rendezvous() == 0);
     REQUIRE(test_latency_policy() == 0);
     REQUIRE(test_uefi_exit_status() == 0);
-    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser and binding check, ACPI snapshot check (synthetic tables) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published; TPM and IOMMU tables refused), all-LP launch rendezvous (sealed slots, decision word, probe image, entry and exit checks, commit and abort; host-side protocol only, no VMRUN), MTRR memory-type map, NPT region list, DRAM/MMIO zones and UEFI memory-map classes (synthetic MTRR, TOP_MEM, IORR, memory-map and device-range values; no MSR or firmware access), latency statistics/budget and UEFI exit status (not hardware activation)");
+    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser and binding check, ACPI snapshot check (synthetic tables), platform record XSDT match and rule (g) LP count (synthetic record; no MAC checked) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published; TPM and IOMMU tables refused), all-LP launch rendezvous (sealed slots, decision word, probe image, entry and exit checks, commit and abort; host-side protocol only, no VMRUN), MTRR memory-type map, NPT region list, DRAM/MMIO zones and UEFI memory-map classes (synthetic MTRR, TOP_MEM, IORR, memory-map and device-range values; no MSR or firmware access), latency statistics/budget and UEFI exit status (not hardware activation)");
     return 0;
 }

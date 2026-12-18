@@ -51,6 +51,6 @@ Dasar keputusan dan sumbernya ada di [docs/11](docs/11-uefi-toolchain-secure-boo
 
 ## Tooling untuk lab profile
 
-Python 3.9–compatible code digunakan perangkat pengembangan. Schema comparison/certificate absence checker memakai standard library. Public-key generation dan validasi membutuhkan paket `cryptography` yang terinstal dan dipercaya oleh admin, hanya untuk memvalidasi material synthetic LAB. Kebutuhan ini tidak boleh dipaksa pada Windows collector yang PowerShell-native.
+Perangkat pengembangan Python membutuhkan Python 3.11 atau lebih baru: alat yang menulis bundle (`tools/lapisid_lab_reference.py`, `tools/lapisid_platform_records.py`) memakai `BaseException.add_note` (PEP 678), dan test memakai `contextlib.chdir`. Schema comparison/certificate absence checker memakai standard library. Public-key generation dan validasi membutuhkan paket `cryptography` yang terinstal dan dipercaya oleh admin, hanya untuk memvalidasi material synthetic LAB. Kebutuhan ini tidak boleh dipaksa pada Windows collector yang PowerShell-native.
 
 Validated public JSON tidak dapat menggantikan production profile_store yang authenticated dan device-bound. Jangan memasukkan private key production atau certificate host ke fixture umum.

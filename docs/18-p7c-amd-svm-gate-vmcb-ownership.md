@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), pengklasifikasi memory map UEFI dan pengikatannya ke launch, snapshot ACPI dan penolakan TPM/IOMMU di launch, allowlist EVENTINJ #GP(0)/#DB, serta rendezvous peluncuran seluruh LP dan VMRUN probe
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), pengklasifikasi memory map UEFI dan pengikatannya ke launch, snapshot ACPI dan penolakan TPM/IOMMU di launch, allowlist EVENTINJ #GP(0)/#DB, rendezvous peluncuran seluruh LP dan VMRUN probe, serta catatan platform bertanda tangan dan aturan (g)
 
-Status 2026-12-16, ditambah §9 sampai §23 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §24 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -1545,7 +1545,7 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
   - **Bentuk range.** Range dibentuk selaras halaman. Potongan dan pemeriksaan cakupan membulatkan alamat MMIO keluar ke 4 KiB.
   - **Prioritas tumpang tindih**, dari yang tertinggi: potongan, CONFIG/PORT_ALIAS, RAM/FIRMWARE_DATA, LEGACY, lalu LOW_MMIO/HIGH_MMIO. Deskriptor bertipe RAM atau NVS di zona MMIO ditolak, tidak diselesaikan.
   - **Keluaran.** Hasilnya entri `lapisid_npt_source_range` yang naik dan disjoint, paling banyak 1024. Entri itu lalu melewati `lapisid_npt_regions_build`, `lapisid_npt_space_required_tables` (paling banyak 65.536), build dan audit.
-  - **Launch.** `check_launch` menjalankan ulang `lapisid_npt_regions_check`, lalu `lapisid_npt_sources_check` atas memory map dan potongan perangkat dari bukti platform (§20), menolak tabel perangkat R13 (§21), dan mewajibkan x2APIC. Pencocokan catatan dan pemeriksaan izin CONFIG/PORT_ALIAS ditambahkan kelak.
+  - **Launch.** `check_launch` menjalankan ulang `lapisid_npt_regions_check`, lalu `lapisid_npt_sources_check` atas memory map dan potongan perangkat dari bukti platform (§20), menolak tabel perangkat R13 (§21), dan mewajibkan x2APIC. Sejak §24 launch juga mencocokkan daftar signature XSDT dengan catatan platform dan menegakkan aturan (g). Pencocokan bagian catatan lainnya dan pemeriksaan izin CONFIG/PORT_ALIAS ditambahkan kelak.
 - **R13 Penolakan.** Statusnya `AUDIT_REQUIRED`, kecuali disebut lain.
   - **Register zona:** MtrrVarDramEn = 0; register zona atau ECAM yang tidak seragam; IORR dengan V = 1; MCFG di luar jendela MmioCfgBaseAddr yang menyala.
   - **Memory map:**
@@ -1558,14 +1558,15 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
     - potongan di atas RAM selain RuntimeServicesData (§19.3 K4);
     - range yang dideskripsikan dan memotong [2^lebar efektif − 12 GiB, 2^lebar efektif). Region ini berasal dari PPR 56214 §2.1.6.3 (juga 56569), dan pergeserannya oleh SME bersumber dari pihak kedua (§19.9);
     - MMIO yang dideskripsikan firmware di luar setiap kelas present dan potongan, kecuali di lubang HyperTransport (R8).
-  - **Catatan platform:**
-    - tidak ada, tidak bertanda tangan, atau tanpa jendela _CRS;
-    - signature XSDT, identitas firmware, daftar sumber non-RAM atau inventaris PCI yang berbeda dari catatan;
-    - port Hot-Plug Capable atau host USB4/Thunderbolt yang tidak ada di catatan.
+  - **Catatan platform** (§24):
+    - tidak ada, tidak bertanda tangan atau gagal autentikasi, `synthetic-public`, atau bertanda tangan kunci test publik atau key id fixture: kewajiban platform layer (§24.6, Q5), karena C tidak melihat MAC. `check_launch` sendiri menolak catatan NULL di langkah 2 (`INVALID_ARGUMENT`);
+    - tanpa jendela _CRS: ditolak alat sebelum ditandatangani (Q14);
+    - signature XSDT yang berbeda dari catatan dalam jumlah, urutan atau byte: ditolak `check_launch` di langkah 8 sejak §24;
+    - identitas firmware, daftar sumber non-RAM atau inventaris PCI yang berbeda dari catatan, serta port Hot-Plug Capable atau host USB4/Thunderbolt yang tidak ada di catatan: belum dibandingkan C (§24.9). Q18 melarang relaksasi langkah 10 dan atestasi (g) nyata sebelum perbandingan itu ada.
   - **Perangkat** (`UNSUPPORTED`, dicatat terhadap LP tidak dikenal; ditolak `check_launch` di akhir langkah 10 sejak §21):
     - setiap IVRS, sampai tahap IOMMU ada. Setiap IVRS yang well-formed mendeskripsikan minimal satu IOMMU (48882 §5.2), jadi isinya belum di-parse. DMAR, IORT, RIMT, IOVT dan VIOT juga ditolak, karena mendeskripsikan unit DMA remapping yang tidak dapat dimediasi;
     - TPM2 atau TCPA tanpa handler TPM, karena docs/02 §6 melarang passthrough TPM;
-    - daftar ini denylist atas signature XSDT. Allowlist menyusul lewat pencocokan signature XSDT persis terhadap catatan platform (di atas).
+    - daftar ini denylist atas signature XSDT. Sejak §24 pencocokan persis dengan catatan platform menjadikan catatan allowlist signature, yang diiris dengan denylist ini dan tidak pernah mengalahkannya (Q7).
   - **Ukuran:** lebih dari 1024 region atau 65.536 tabel (`UNSUPPORTED`).
 - **R14 NPF saat runtime.**
   - **Potongan.** Fault di potongan diteruskan ke handler-nya: tulisan CONFIG/PORT_ALIAS ke kebijakan config/port, dan halaman TPM ke handler TPM bila kelak ada.
@@ -1622,7 +1623,7 @@ Potongan wajib diterapkan terakhir. Alamat lain tidak present, jadi aksesnya men
   - AVIC Enable dan V_INTR_MASKING bernilai 0;
   - pencocokan daftar LP firmware yang menerima entri MADT tipe 9.
 - **Yang ditambahkan kemudian:**
-  - **(g)** Capture dengan EXTD = 1 tetapi tanpa tabel IVRS memberi `AUDIT_REQUIRED`, sampai validasi native atas konfigurasi persis itu tercatat. Ditunda ke potongan catatan platform, di langkah 11 sesudah pemeriksaan mode x2APIC (§21.4 J12). Selama launch menolak setiap IVRS (R13), menerapkan (g) sekarang tidak menyisakan satu pun konfigurasi yang dapat diluncurkan, kecuali lewat penanda validasi tanpa autentikasi. Sampai itu, platform x2APIC tanpa IVRS lolos launch (§21.5).
+  - **(g)** Capture dengan EXTD = 1 tetapi tanpa tabel IVRS memberi `AUDIT_REQUIRED`, sampai validasi native atas konfigurasi persis itu tercatat. Diterapkan sejak §24 di langkah 11, sesudah pemeriksaan mode x2APIC (Q8): catatan platform harus mengatestasi validasi native untuk persis jumlah LP grup. Bersama penolakan setiap IVRS (R13), launch hanya mungkin untuk konfigurasi x2APIC tanpa IVRS yang validasinya tercatat di catatan bertanda tangan. Atestasi itu belum berarti autentik di runtime sampai jangkar Q15 ada (§24.7), dan catatan nyata belum boleh membawanya sampai perbandingan Q18 ada di C (Q21).
   - **(h)** Selesai di §21. APIC_BASE setiap LP ada di capture MTRR (langkah 9), tipe entri MADT di byte MADT snapshot ACPI (langkah 8), dan keberadaan IVRS di inventaris snapshot. Tipe IVHD tidak dibaca, karena setiap IVRS ditolak.
 - **Relaksasi §10.7** untuk entri ganda tipe 0/tipe 9 baru diterapkan setelah pemilik meninjau capture x2APIC pertama.
 
@@ -1791,11 +1792,11 @@ AVIC tetap ditolak.
 - **IOMMU ada di jalur kritis.** Tiga aturan bertemu di sini:
   - Keputusan 2 mewajibkan IOMMU menyala (panduan AMD, belum diverifikasi untuk AM4).
   - Keputusan 1 menolak launch selama IVRS mendeskripsikan IOMMU dan tahap IOMMU belum ada. Sejak §21 launch menolak setiap IVRS di akhir langkah 10 (`UNSUPPORTED`).
-  - Aturan (g) menolak x2APIC tanpa IVRS sampai divalidasi. Aturan itu ditunda ke catatan platform (§16.3, §21.4 J12).
+  - Aturan (g) menolak x2APIC tanpa IVRS sampai divalidasi. Sejak §24 aturan itu ditegakkan di langkah 11.
 
   Jadi setiap konfigurasi x2APIC ditolak sampai salah satu dari dua hal ini terpenuhi:
   - tahap IOMMU sudah ada, yang memediasi IOMMU milik guest dan memotong ruang registernya (R11);
-  - validasi native dengan persetujuan pemilik membuktikan bahwa Windows tetap di x2APIC tanpa interrupt remapping. Hanya dengan validasi itu konfigurasi tanpa IVRS boleh diluncurkan.
+  - validasi native dengan persetujuan pemilik membuktikan bahwa Windows tetap di x2APIC tanpa interrupt remapping. Hanya dengan validasi itu konfigurasi tanpa IVRS boleh diluncurkan, dan catatan nyata baru boleh membawa validasi itu sesudah perbandingan Q18 ada di C (§24.3).
 
   Penolakan ini fail-closed, bukan kegagalan diam-diam. Kecuali validasi itu berhasil, tahap IOMMU berada di jalur kritis menuju VMRUN pertama di lab.
 - **TPM.** Launch ditolak selama TPM2 atau TCPA ada tanpa handler TPM. Sejak §21 `check_launch` sendiri yang menolaknya (`UNSUPPORTED`).
@@ -1819,19 +1820,19 @@ Tidak ada yang dijalankan sekarang. Setiap butir memerlukan persetujuan khusus s
 
    Hasilnya disimpan ke output lab privat.
 3. **Ekspor sisi Windows:** jendela _CRS root bridge, resource PNP0C02 dan mode APIC Windows.
-4. **Penandatanganan catatan platform secara lokal**, seperti bundle v2.
+4. **Penandatanganan catatan platform secara lokal**, seperti bundle v2. Alat dan formatnya ada sejak §24 (`tools/lapisid_platform_records.py sign`), dengan key id selain milik fixture. Catatan nyata membawa `x2apic_validation` null sampai Q18 terpenuhi, dan alat menolak yang lain (Q21).
 5. **IOMMU lalu x2APIC.** Disetujui pemilik secara prinsip pada 2026-12-17 (§18 E3): dijalankan bertahap saat pekerjaan host-side siap, dan setiap langkah tetap disetujui saat dijalankan. Inventaris butir 1 juga ditunda sampai saat itu.
    1. Tangguhkan BitLocker bila menyala.
    2. Nyalakan IOMMU saja, boot native, pastikan IVRS muncul, lalu jalankan pemeriksaan docs/06.
    3. Setel Local APIC Mode = x2APIC dan boot native. Pastikan MADT memuat entri tipe 9 dan 0Ah. Jalankan pemeriksaan docs/06, reboot, sleep/resume, dan boot USB recovery docs/07 atau WinRE.
    4. Ambil ulang capture baseline lab dan baseline latensi native.
-6. **Bukti positif bahwa Windows mempertahankan EXTD = 1** di ke-16 LP setelah inisialisasi HAL. Buktinya dapat berasal dari log aktivasi LapisID pertama atau dari pembacaan ring 0 yang disetujui pemilik. Device Manager dan event log tidak dapat mendeteksi Windows yang diam-diam kembali ke xAPIC.
+6. **Bukti positif bahwa Windows mempertahankan EXTD = 1** di ke-16 LP setelah inisialisasi HAL. Buktinya dapat berasal dari log aktivasi LapisID pertama atau dari pembacaan ring 0 yang disetujui pemilik. Untuk validasi aturan (g), buktinya harus berasal dari pembacaan ring 0 yang disetujui pemilik pada boot native dengan konfigurasi persis yang dicatat, karena (g) menolak launch pada konfigurasi itu sebelum validasinya tercatat (§24.3 Q9). Log aktivasi hanya berlaku untuk konfigurasi dengan IVRS atau sesudah validasi tercatat. Device Manager dan event log tidak dapat mendeteksi Windows yang diam-diam kembali ke xAPIC.
 7. **TPM.** Tunggu handler TPM, atau matikan fTPM untuk milestone lab. Sebelum mengubahnya, periksa dampaknya pada BitLocker dan Windows Hello di Windows produksi. **Diputuskan 2026-12-17 (§18 E4): tunggu handler TPM; fTPM tetap menyala.**
 8. **§8.8 (IOIO_PROT).** Keputusan ini juga harus menyatakan apakah ia mencakup ECAM dan halaman alias port FCH. **Diputuskan 2026-12-17 (§18 E1): pilihan A, mencakup keduanya.**
 9. **Boot lab pertama (docs/07).**
    - Catatannya menunjukkan apakah Windows menulis MTRR, kapan, dan dengan nilai apa.
    - Probe UEFI opsional dapat menulis lalu memulihkan MTRR. Probe itu menjawab tiga hal: apakah MTRR dibagi antar thread SMT, apakah RdMem/WrMem fault saat MtrrFixDramModEn = 0, dan apakah bit 51:48 fault.
-10. **Setelah update BIOS atau perubahan setelan**, koleksi diulang dan catatan ditandatangani ulang. Launch ditolak sampai keduanya dilakukan.
+10. **Setelah update BIOS atau perubahan setelan**, koleksi diulang dan catatan ditandatangani ulang. Sejak §24 launch mendeteksi perubahan daftar signature XSDT (langkah 8) dan jumlah LP yang divalidasi (langkah 11). Perubahan lain (identitas firmware, PCI, non-RAM, _CRS, hot-plug) baru terdeteksi sesudah perbandingan Q18 ada (§24.9); sampai itu butir ini prosedur pemilik.
 
 ### 16.7 Urutan implementasi host-side
 
@@ -1840,10 +1841,10 @@ Langkah 1 sampai 3 tidak menunggu pemilik.
 1. **Capture register zona.** Tambahkan TOP_MEM dan IORR, lalu periksa MtrrVarDramEn, keseragaman dan IORR V = 0, dan tetapkan batas zona DRAM/MMIO (R2 per LP, R3). C001_0058h menunggu PPR 56214. Selesai host-side di §17.
 2. **Lantai MSRPM untuk baca MTRR** (D3 R5). Selesai di §17.7.
 3. **Pengklasifikasi memory map.** Memory map dipetakan menjadi range sumber untuk RAM, FIRMWARE_DATA, LEGACY dan LOW_MMIO, ditambah potongan yang tidak bergantung pada catatan platform. Penolakan memory map R13 termasuk di sini. Selesai host-side di §19; pengikatannya ke launch di §20.
-4. **Format catatan platform dan pencocokannya.** Data nyatanya butuh tindakan pemilik 2–4, tetapi formatnya dapat diuji dengan data sintetis. Potongan ini juga membawa aturan (g) (§16.3) dan pencocokan signature XSDT persis (R13). Snapshot ACPI yang akan dicocokkan sudah diperiksa launch sejak §21.
+4. **Format catatan platform dan pencocokannya.** Data nyatanya butuh tindakan pemilik 2–4, tetapi formatnya dapat diuji dengan data sintetis. Potongan ini juga membawa aturan (g) (§16.3) dan pencocokan signature XSDT persis (R13). Snapshot ACPI yang akan dicocokkan sudah diperiksa launch sejak §21. Selesai host-side di §24 untuk format, pencocokan XSDT dan aturan (g); perbandingan bagian catatan lainnya ditunda (§24.9).
 5. **CONFIG dan PORT_ALIAS**, setelah PPR 56214 diperiksa. §8.8 sudah diputuskan (A, §18), jadi keduanya hanya READ.
 6. **Handler bayangan MTRR (D3).** Butuh EVENTINJ #GP(0) di `check_control` (selesai di §22) dan jalur fatal runtime.
-7. **Tahap IOMMU**, yang berada di jalur kritis (§16.5). Tahap ini tidak boleh melonggarkan penolakan IOMMU launch (§21) sebelum pencocokan catatan dengan aturan (g) ada.
+7. **Tahap IOMMU**, yang berada di jalur kritis (§16.5). Tahap ini tidak boleh melonggarkan penolakan IOMMU launch (§21) sebelum setiap perbandingan Q18 ada di C (§24.3). Aturan (g) ada sejak §24 dan wajib tetap berlaku untuk setiap konfigurasi tanpa IVRS.
 
 ### 16.8 Yang belum diverifikasi
 
@@ -2417,10 +2418,10 @@ Satu penyimpangan dari rancangan penilai, diputuskan saat implementasi: pemeriks
 
 Yang tidak dibuktikan:
 
-- **Asal salinan.** Tidak dibuktikan bahwa salinan sama dengan memori firmware atau dengan tabel yang kelak dilihat Windows. Tabel yang dipasang sesudah snapshot (misalnya saat ExitBootServices), SSDT yang dimuat AML, tabel yang hanya ada di RSDT, dan perangkat yang hanya dideskripsikan di namespace (misalnya TPM MSFT0101) tidak dinilai. Pengikatan jumlah, alamat, checksum dan nama mengurangi risiko ini, tetapi tidak menghapusnya. Pengikatan ke catatan platform bertanda tangan adalah aturan (g) potongan berikutnya.
-- **Denylist dan namespace.** Penolakan hanya melihat signature tabel yang dinamai XSDT. Tidak terlihat: TPM atau IOMMU yang hanya dideskripsikan namespace ACPI (DSDT atau SSDT, misalnya MSFT0101 atau PNP0C31), yang memakai signature yang tidak didefinisikan ACPICA a918446f, atau yang tabelnya dipasang sesudah snapshot. Kontrak `acpi_tables.h` dan `vmcb.h` langkah 10 kini menyebutnya (temuan DG3). Tabel masa depan dengan signature baru lolos sampai pencocokan signature XSDT persis terhadap catatan platform ada (R13 "Catatan platform").
+- **Asal salinan.** Tidak dibuktikan bahwa salinan sama dengan memori firmware atau dengan tabel yang kelak dilihat Windows. Tabel yang dipasang sesudah snapshot (misalnya saat ExitBootServices), SSDT yang dimuat AML, tabel yang hanya ada di RSDT, dan perangkat yang hanya dideskripsikan di namespace (misalnya TPM MSFT0101) tidak dinilai. Pengikatan jumlah, alamat, checksum dan nama mengurangi risiko ini, tetapi tidak menghapusnya. Sejak §24 XSDT juga harus menamai persis signature catatan platform bertanda tangan. Itu mengikat daftar tabel ke deskripsi pemilik, bukan salinan ke memori firmware.
+- **Denylist dan namespace.** Penolakan hanya melihat signature tabel yang dinamai XSDT. Tidak terlihat: TPM atau IOMMU yang hanya dideskripsikan namespace ACPI (DSDT atau SSDT, misalnya MSFT0101 atau PNP0C31), yang memakai signature yang tidak didefinisikan ACPICA a918446f, atau yang tabelnya dipasang sesudah snapshot. Kontrak `acpi_tables.h` dan `vmcb.h` langkah 10 kini menyebutnya (temuan DG3). Sejak §24 tabel dengan signature baru ditolak di langkah 8 (`AUDIT_REQUIRED`) kecuali catatan bertanda tangan menamainya, dan alat hanya menandatangani signature di luar ACPICA a918446f bila penanda tangan menyebutnya dengan `--accept-unknown-signature` (§24.4).
 - **Isi IVRS dan TPM2.** Tidak di-parse. Setiap kehadiran ditolak.
-- **Aturan (g).** Sampai potongan catatan platform, platform x2APIC tanpa tabel TPM dan tanpa deskripsi IOMMU lolos `check_launch`. Guest yang keluar dari x2APIC kelak dihentikan aturan APIC_BASE runtime; runtime itu belum ada. Begitu (g) ada, kasus `OK` fixture di `test_vmcb_check_launch_acpi` (x2APIC di kedua LP, tanpa deskripsi IOMMU, tanpa catatan validasi native) harus menjadi `AUDIT_REQUIRED`. Komentar test itu kini menyebutnya (temuan F9/DG4).
+- **Aturan (g).** Diterapkan sejak §24 (Q8). Kasus fixture di `test_vmcb_check_launch_acpi` (x2APIC di kedua LP, tanpa deskripsi IOMMU) kini `AUDIT_REQUIRED` untuk LP tidak dikenal bila catatan tidak memuat validasi untuk kedua LP, dan `OK` dengan validasi itu (Q19). Guest yang keluar dari x2APIC kelak dihentikan aturan APIC_BASE runtime; runtime itu belum ada.
 
 ### 21.6 Kewajiban platform layer
 
@@ -2473,15 +2474,15 @@ Yang tidak dibuktikan:
 ### 21.8 Yang belum
 
 - **Platform layer** yang mengambil RSDP, menyalin tabel dan mengisi bukti (§21.6).
-- **Catatan platform dan aturan (g)** (§16.7 langkah 4): pencocokan signature XSDT persis, identitas firmware, dan atestasi konfigurasi x2APIC tanpa IOMMU.
-- **Handler TPM** (E4) dan **tahap IOMMU** (§16.5). Tahap IOMMU tidak boleh melonggarkan penolakan IOMMU sebelum pencocokan catatan dengan (g) ada.
+- **Catatan platform dan aturan (g)** (§16.7 langkah 4): pencocokan signature XSDT persis dan atestasi (g) selesai host-side di §24. Identitas firmware dan bagian catatan lainnya menunggu (§24.9).
+- **Handler TPM** (E4) dan **tahap IOMMU** (§16.5). Tahap IOMMU tidak boleh melonggarkan penolakan IOMMU sebelum setiap perbandingan Q18 ada (§24.3).
 - **Pertanyaan terbuka**, tidak memblokir pekerjaan host-side:
   - apakah firmware lab tetap menerbitkan IVRS saat IOMMU dimatikan;
   - apakah XSDT lab lolos aturan ketat ini (Revision 2 dan Length 36, setiap checksum, nama valid, tanpa FACS di XSDT, paling banyak 256 entri). Hanya run koleksi pemilik (§16.6 butir 2) yang dapat menjawabnya sebelum dry run pertama;
   - bila entri GUID ACPI 1.0 dan 2.0 menunjuk RSDP berbeda, apakah platform layer juga harus menolak;
   - apakah RSDP Revision di atas 2 tetap `AUDIT_REQUIRED` atau diterima seperti ACPICA;
   - berapa lama salinan disimpan dan di tipe memori apa;
-  - apa persisnya yang diikat atestasi (g);
+  - apa persisnya yang diikat atestasi (g) (dijawab §24.3 Q9);
   - apakah BDS vendor lab memberi sinyal ReadyToBoot sebelum memuat boot option, seperti EDK2. Jawabannya membatasi seberapa lambat snapshot dapat diambil.
 
 ## 22. Langkah 5 (persiapan) — allowlist EVENTINJ #GP(0) dan #DB di `check_control` (`src/vmm/svm/vmcb.{h,c}`)
@@ -2614,7 +2615,7 @@ Potongan ini menutup sisi host-side protokol itu:
 
 ### 23.2 Keputusan delegasi (RV1–RV20)
 
-Rancangan dipilih lewat panel tiga desain independen dan seorang penilai, yang memeriksa setiap klaim desain terhadap repo. Ketiga desain itu: minimal, protokol lengkap, dan risk-first. Risk-first menang dengan skor 47 dari 60, protokol lengkap 42 dan minimal 41, dan dipakai dengan cangkokan dari dua yang lain. Fakta APM dan UEFI yang menjadi dasarnya diperiksa terpisah sebelum kode ditulis (§23.9). Prefiks RV (rendezvous) dipakai untuk keputusan dan GW untuk jendela GIF 0, karena D, E, J, K, L, M, N, S, U dan W sudah dipakai di dokumen ini, dan Q dicadangkan untuk catatan platform (potongan berikutnya). Langkah A1–A11 dan B1–B6 di §23.3 adalah langkah protokol, bukan ID mutan; mutan run 29 disebut "mutan" beserta ID-nya.
+Rancangan dipilih lewat panel tiga desain independen dan seorang penilai, yang memeriksa setiap klaim desain terhadap repo. Ketiga desain itu: minimal, protokol lengkap, dan risk-first. Risk-first menang dengan skor 47 dari 60, protokol lengkap 42 dan minimal 41, dan dipakai dengan cangkokan dari dua yang lain. Fakta APM dan UEFI yang menjadi dasarnya diperiksa terpisah sebelum kode ditulis (§23.9). Prefiks RV (rendezvous) dipakai untuk keputusan dan GW untuk jendela GIF 0, karena D, E, J, K, L, M, N, S, U dan W sudah dipakai di dokumen ini, dan Q dicadangkan untuk catatan platform (§24). Langkah A1–A11 dan B1–B6 di §23.3 adalah langkah protokol, bukan ID mutan; mutan run 29 disebut "mutan" beserta ID-nya.
 
 | ID | Keputusan | Alasan |
 |---|---|---|
@@ -2996,3 +2997,196 @@ Sebelum kode ditulis, fakta yang dipakai rancangan diperiksa terhadap APM Vol. 2
 - **Stress test seqlock multi-thread** di luar gate freestanding, dan pengukuran mask NMI sesudah exit SHUTDOWN di hardware.
 - **Pasangan VMX** protokol ini, dengan bagian generik dipindah ke core.
 - **Entri TLB ASID 1** yang tersisa sesudah teardown dry run.
+
+## 24. Langkah 4 (desain B) — catatan platform bertanda tangan, pencocokan XSDT dan aturan (g) di launch (`src/firmware/platform_record/platform_record.{h,c}`, `src/vmm/svm/vmcb.{h,c}`, `tools/lapisid_platform_records.py`)
+
+Status 2026-12-17: **host-side saja.** Bagian ini menyelesaikan §16.7 langkah 4 untuk format catatan platform, pencocokan signature XSDT persis (R13) dan aturan (g) (§16.3). Tidak ada catatan nyata yang dikumpulkan atau ditandatangani, tidak ada tabel ACPI firmware yang dibaca, dan C tidak memeriksa MAC apa pun. Keputusan desainnya didelegasikan pemilik (§14.1) dan dicatat di §24.3. Tidak ada yang memerlukan tindakan pemilik sekarang. Keputusan pemilik kelak ada di §24.7.
+
+### 24.1 Celah yang ditutup
+
+Sebelumnya launch tidak membandingkan snapshot ACPI dengan deskripsi platform apa pun, dan aturan (g) ditunda (§21.4 J12, §21.5). Akibatnya:
+
+- tabel dengan signature yang tidak ada di denylist langkah 10 lolos launch, misalnya deskripsi DMA remapping atau TPM dengan signature baru (§21.5 "Denylist dan namespace");
+- tabel yang ditambah atau dihilangkan firmware, misalnya sesudah update BIOS atau perubahan setelan, tidak terlihat oleh launch;
+- platform x2APIC tanpa deskripsi IOMMU lolos launch tanpa validasi native bahwa Windows tetap di x2APIC tanpa interrupt remapping (§16.3 (g)).
+
+Sekarang `check_launch`:
+
+- menolak bukti tanpa catatan platform di langkah 2 (`INVALID_ARGUMENT`, Q5);
+- di langkah 8, tepat sesudah `lapisid_acpi_snapshot_check`, mewajibkan XSDT menamai persis signature yang dicatat, berurutan dan dengan jumlah yang sama. Selisih memberi `AUDIT_REQUIRED` dan catatan yang bentuknya rusak memberi `INVALID_ARGUMENT`, keduanya terhadap LP tidak dikenal;
+- di langkah 11, tepat sesudah pemeriksaan mode x2APIC, mewajibkan catatan mengatestasi validasi native x2APIC tanpa deskripsi IOMMU untuk persis `logical_processor_count` LP (`AUDIT_REQUIRED`, LP tidak dikenal).
+
+Signature yang tidak dinamai catatan kini ditolak. Signature yang dinamai catatan tetap melewati denylist langkah 10: catatan adalah allowlist signature yang diiris dengan denylist itu, dan tidak pernah mengalahkannya (Q7).
+
+### 24.2 Struktur dan API
+
+- **`lapisid_platform_record`** (`platform_record.h`, 1032 byte tanpa padding):
+  - `xsdt_signature_count`, 1–256;
+  - `x2apic_validated_lp_count`, 0 bila tidak ada validasi (g) dan selain itu 1–4096;
+  - `xsdt_signatures[256][4]`. Slot k memuat signature tabel yang dinamai entri XSDT bukan nol ke-(k+1), yaitu record snapshot k+1. Setiap byte slot mulai dari `xsdt_signature_count` harus 0, agar satu daftar punya satu bentuk di memori.
+
+  Struct ini hanya bagian catatan yang dinilai C. Catatan lengkap R2 ada di format alat (§24.4).
+- **`lapisid_platform_record_validate`** memeriksa bentuk saja: NULL, jumlah 0 atau di atas 256, jumlah LP di atas 4096, dan byte bukan nol di ekor (slot berurutan, lalu byte). Semuanya `INVALID_ARGUMENT`. Nama di slot terpakai tidak dinilai (Q11).
+- **`lapisid_platform_record_check_xsdt`**, kegagalan pertama menang:
+  0. laporan tumpang tindih dengan input: `*record`, `*snapshot`, byte RSDP, array `tables` dalam entri utuh (juga di atas setiap batas), atau byte salah satu dari paling banyak 257 tabel pertama. Hasilnya `INVALID_ARGUMENT` tanpa tulisan;
+  1. `record` atau `snapshot` NULL: `INVALID_ARGUMENT`, alasan `INVALID_ARGUMENT`;
+  2. `validate` menolak catatan: `INVALID_ARGUMENT`, alasan `MALFORMED`;
+  3. `lapisid_acpi_snapshot_check` menolak snapshot: status pemeriksaan itu, alasan `ACPI_INVALID`, dengan indeks tabel dari laporannya. Snapshot diperiksa ulang di sini, tidak dipercaya (Q12);
+  4. `table_count − 1` bukan `xsdt_signature_count`: `AUDIT_REQUIRED`, `XSDT_COUNT`;
+  5. tabel pertama dalam urutan XSDT yang signature-nya berbeda dari slotnya: `AUDIT_REQUIRED`, `XSDT_SIGNATURE`, dengan indeks tabelnya.
+
+  Laporan `{reason, table}` (8 byte) boleh NULL, dan bila tidak NULL ditulis pada setiap return kecuali langkah 0. Alasannya `OK` 0, `INVALID_ARGUMENT` 1, `MALFORMED` 2, `ACPI_INVALID` 3, `XSDT_COUNT` 4 dan `XSDT_SIGNATURE` 5 (Q10).
+- **Bukti launch** (`lapisid_svm_launch_evidence`) mendapat pointer kesembilan `platform_record` dan kini 88 byte tanpa padding. `check_launch` memberi laporan NULL (J14). Langkah 9 kini menyebut tiga pemeriksaan ACPI di langkah 8, semuanya dicatat terhadap LP tidak dikenal.
+
+### 24.3 Keputusan delegasi (Q1–Q21)
+
+Rancangan dipilih lewat panel tiga desain independen (minimal-first, format-first dan adversary-first) dan seorang penilai yang memeriksa setiap klaim desain terhadap repo. Minimal-first menang dengan skor 33 dari 40, format-first 29 dan adversary-first 27. Dari format-first diambil isi catatan, laporan dan pengikatan jumlah LP. Dari adversary-first diambil digest konfigurasi, penolakan kunci publik dan analisis jangkar runtime. Fakta eksternal (ACPICA, EDK2, panduan AMD) dan klaim kode diperiksa terpisah, dan cacat desain yang ditemukan verifikator diterapkan sebelum kode ditulis. Q1–Q20 berasal dari penilai, dengan koreksi verifikator pada Q7, Q18 dan Q20; Q21 diputuskan saat implementasi. Prefiks Q dicadangkan untuk potongan ini (§23.2).
+
+| ID | Keputusan | Alasan |
+|---|---|---|
+| Q1 | Cakupan potongan pertama: C hanya menilai daftar signature XSDT dan jumlah LP aturan (g). Format bertanda tangan membawa seluruh catatan R2 | §16.7 langkah 4 meminta format, pencocokan, aturan (g) dan pencocokan XSDT persis, dan snapshot yang dicocokkan sudah ada (§21). Identitas firmware butuh SHA-256 atau salinan SMBIOS di C. Perbandingan PCI, _CRS, non-RAM dan hot-plug butuh bukti yang belum dikumpulkan platform layer. Struct C untuk data yang tidak dibandingkan hanya menambah byte mati di TCB tanpa test yang dapat gagal |
+| Q2 | Modul freestanding baru `src/firmware/platform_record/platform_record.{h,c}`, dipanggil `check_launch` | Catatan akan tumbuh melampaui ACPI (PCI, SMBIOS, non-RAM). Modul dengan alasan dan laporannya sendiri dapat diuji terpisah, seperti `acpi_tables` dan `madt` |
+| Q3 | Struct tetap 1032 byte tanpa pointer; slot yang tidak terpakai nol; kapasitas `LAPISID_ACPI_TABLE_MAX` | Tanpa alokasi, dan tanpa permukaan NULL atau tumpang tindih tambahan. 256 slot memuat setiap snapshot yang diterima pemeriksaan ACPI. Ekor nol memberi satu bentuk per daftar |
+| Q4 | Pencocokan XSDT di langkah 8, tepat sesudah `lapisid_acpi_snapshot_check` dan sebelum `lapisid_madt_check`; statusnya diteruskan dan dicatat terhadap LP tidak dikenal | Selisih dengan catatan bertanda tangan berarti bukti bertentangan dengan deskripsi pemilik (`AUDIT_REQUIRED`, J3). Di tempat ini selisih itu tidak dapat tertutup `UNSUPPORTED` dari `madt_check` (wakeup mailbox, kapasitas) atau dari pencocokan daftar firmware (MP disabled atau unhealthy, Online Capable). Hanya `UNSUPPORTED` pemeriksaan snapshot sendiri (RSDP Revision 0, kapasitas) yang datang lebih dulu, karena pencocokan butuh snapshot yang sudah diperiksa |
+| Q5 | Catatan NULL ditolak di langkah 2 (`INVALID_ARGUMENT`). Penolakan R13 untuk catatan yang tidak ada, tidak bertanda tangan atau gagal autentikasi menjadi kewajiban platform layer (§24.6) | C tidak pernah melihat MAC, jadi tidak dapat membedakan catatan bertanda tangan dari yang tidak. Satu-satunya penolakan ketiadaan yang jujur di C adalah pemeriksaan argumen, dan setiap pointer bukti lain kecuali `device_cuts` sudah ditolak di langkah 2 |
+| Q6 | Pencocokan persis: jumlah dulu, lalu byte setiap slot dengan tabel yang dinamai entri XSDT bukan nol ke-j, berurutan. Entri nol dilewati (J5). Selisih pertama dilaporkan | R13 meminta pencocokan persis. EDK2 memasang tabel dengan menambahkannya di akhir, dengan FADT selalu di entri 0, jadi urutan mencerminkan pemasangan dan urutan yang berubah berarti ada yang berubah. Kelipatan juga dihitung, karena platform dapat punya dua SSDT. Alamat, field OEM dan panjang tidak termasuk, karena berubah oleh sebab yang dicakup identitas firmware. Bila run koleksi berulang menunjukkan urutan tidak stabil, cadangannya perbandingan multiset, yang diputuskan dan dicatat saat itu |
+| Q7 | Catatan adalah allowlist signature yang diiris dengan denylist langkah 10, dan tidak pernah mengalahkannya. Catatan menamai apa pun yang dinamai XSDT, termasuk TPM2 | Dengan fTPM menyala (E4), XSDT lab menamai TPM2. Catatan nyata harus menamainya agar cocok, dan launch tetap `UNSUPPORTED` di langkah 10 sampai handler TPM ada. docs/02 §6 melarang passthrough TPM, dan tahap IOMMU belum ada. Test urutan menunjukkan pembagiannya: TPM2 hanya di snapshot memberi `AUDIT_REQUIRED` dari pencocokan, TPM2 di keduanya memberi `UNSUPPORTED` dari denylist |
+| Q8 | Aturan (g) inline di langkah 11, tepat sesudah pemeriksaan x2APIC: `x2apic_validated_lp_count` yang bukan `logical_processor_count` memberi `AUDIT_REQUIRED` terhadap LP tidak dikenal. Aturan ini tanpa syarat, karena langkah 10 sudah menolak setiap deskripsi IOMMU. Langkah yang kelak melonggarkan langkah 10 wajib mempertahankan (g) untuk setiap konfigurasi tanpa IVRS | J12 dan §16.3 menetapkan tempat dan statusnya. Validasi yang tidak ada adalah celah audit yang ditutup validasi tercatat, bukan konfigurasi yang tidak ditangani. Satu perbandingan mencakup "tidak ada validasi" (0 tidak pernah sama dengan 1–4096) dan "validasi untuk jumlah LP lain" (SMT atau core diubah). Syarat `acpi.iommu` akan selalu benar sekarang, jadi mutannya ekuivalen |
+| Q9 | Yang diikat atestasi (g). Di C: catatan secara utuh (yang diautentikasi platform layer), daftar XSDT persisnya (bersama langkah 10 berarti tanpa deskripsi IOMMU) dan jumlah LP grup. Di alat: `x2apic_validation` = `{validation_id, logical_processor_count, configuration_sha256}`, dengan `configuration_sha256` = SHA-256(`LAPISID-PLATFORM-CONFIG-V1\0` ‖ konfigurasi kanonik) dari payload yang sama. Alat menolak validasi di catatan yang menamai IVRS, DMAR, IORT, RIMT, IOVT atau VIOT | Menjawab §21.8 "apa persisnya yang diikat atestasi (g)": "konfigurasi persis itu" berarti seluruh konfigurasi. Pemilik mencatat digest saat validasi dengan `config-digest`, sehingga penandatanganan ulang konfigurasi yang berubah tidak dapat diam-diam membawa atestasi lama. Digest membuktikan konfigurasi mana yang dinamai atestasi, bukan bahwa validasi terjadi; itu tetap tindakan pemilik §16.6 butir 6 |
+| Q10 | Alasan dan laporan seperti §24.2. Laporan ditulis pada setiap return kecuali tumpang tindih. Helper tumpang tindih disalin dari `acpi_tables.c`, seperti `acpi_tables.c` menyalin milik `madt.c` | Konvensi repo (`acpi_tables.h`, `madt.h`, `firmware_lp_match.h`). Alasan membedakan `XSDT_COUNT` dari `XSDT_SIGNATURE`, yang statusnya sama: tanpa itu mutan yang menghapus perbandingan jumlah lolos pada catatan yang kurang satu entri |
+| Q11 | `validate` memeriksa struktur saja | Nama tidak valid, "FACS", "S3PT" atau empat byte nol di slot terpakai tidak pernah sama dengan tabel yang diterima pemeriksaan snapshot (J8, J16), jadi `check_xsdt` tidak pernah memberi `OK` untuk catatan yang memuatnya. Alasannya `XSDT_SIGNATURE` bila snapshot dan jumlahnya lolos; bila tidak, alasan pemeriksaan yang lebih awal yang dilaporkan: `INVALID_ARGUMENT` untuk snapshot NULL, `MALFORMED` untuk catatan yang juga rusak, `ACPI_INVALID` atau `XSDT_COUNT` (review QC-3, QD-7; verifikasi ronde 2, F6). Alat menolak nama seperti itu sebelum menandatangani. Aturan ekor menangkap decoder yang menulis melewati jumlah |
+| Q12 | `check_xsdt` menjalankan `lapisid_acpi_snapshot_check` sendiri atas inventaris dan laporan lokal | `OK`-nya berdiri sendiri, dan modul aman dipanggil sendirian (L1). Biayanya satu pass checksum tambahan atas tabel saat launch, dan frame `check_xsdt` sendiri (§24.8) |
+| Q13 | Envelope `{schema_version 1, payload, authentication {algorithm "HMAC-SHA256", key_id, mac}}`. MAC = HMAC-SHA256(K, `LAPISID-PLATFORM-RECORD-V1\0` ‖ payload kanonik), dengan JSON kanonik dan pembaca ketat yang sama dengan bundle CPU | Pola bundle CPU v2 (docs/16 §1). Domainnya berbeda dari `LAPISID-CPU-REFERENCE-V2\0` mulai byte 8, jadi tidak ada MAC yang berlaku lintas jenis bundle. Kedua bundle dipisah karena berubah oleh sebab berbeda: referensi CPU oleh microcode, catatan platform oleh firmware dan perangkat |
+| Q14 | Payload = `{record_id, sensitivity, firmware, acpi, root_bridges, pnp0c02, non_ram, pci_functions, hotplug_ports, tunnel_hosts, x2apic_validation}` | Persis enam butir R2 ditambah (g): jendela _CRS per root bridge seperti yang dievaluasi Windows (R8 butuh jendela per bridge), resource PNP0C02 sebagai himpunan kanonik, non-RAM yang dibagi menjadi bagian memory map dan bagian GCD, identitas PCI tanpa serial (tanpa DSN dan subsystem ID), serta port hot-plug dan host tunnel sebagai rujukan ke inventaris. Kasus R13 "tanpa jendela _CRS" ditolak alat lewat syarat minimal satu jendela memori |
+| Q15 | Tidak ada jalur runtime yang memercayai HMAC catatan. Sebelum launcher ada, pemilik memilih jangkarnya (§24.7). Kunci HMAC tidak pernah berada di tempat yang dapat dibaca administrator guest: tidak di ESP, tidak di USB, dan tidak di variabel boot services selama Secure Boot mati | HMAC simetris: siapa pun yang dapat membaca kunci dapat memalsukan catatan apa pun, dan administrator guest adalah lawan yang dihadapi LapisID. Jadi `OK` dari C hanya berarti "catatan yang diserahkan ke LapisID mendeskripsikan snapshot ini". Secure Boot dan penanganan kunci butuh persetujuan pemilik |
+| Q16 | `sensitivity` bernilai `synthetic-public` atau `host-private`. `host-private` mewajibkan `firmware_sha256` bukan nol. Alat menolak menandatangani atau memverifikasi catatan `host-private` dengan kunci test publik (byte 00h–1Fh) atau dengan key id fixture `lab-platform-signer-v1`. Fixture sintetis memakai ulang `tests/fixtures/cpu-reference-signing.lab.hex` | Mencerminkan alat CPU dan mencegah data nyata ditandatangani dengan kunci publik. Satu file kunci publik cukup karena domainnya berbeda |
+| Q17 | Angka adalah integer JSON. Setiap range alamat berukuran minimal 1 dan berakhir paling tinggi di 2^52; range I/O paling tinggi di 10000h. Daftar harus kanonik: terurut, disjoint, dan tetangga bertipe sama sudah digabung. Alat menolak input yang tidak kanonik, tidak menormalkannya | Integer sesuai skema CPU, dan batas 2^52 membuat setiap nilai eksak di double IEEE-754. Bentuk kanonik memberi satu encoding per himpunan, jadi satu MAC per himpunan. Penanda tangan yang menormalkan akan menandatangani sesuatu yang tidak ditulis kolektor. Skema memakai minimum/maximum sebagai dokumentasi; Python yang menegakkan rentangnya |
+| Q18 | Tidak ada relaksasi langkah 10 (handler TPM, tahap IOMMU), dan tidak ada catatan nyata dengan `x2apic_validation` bukan null, sebelum C membandingkan setiap bagian yang dicakup atestasi (g): identitas firmware, daftar non-RAM, inventaris PCI dengan port hot-plug dan host tunnel, cakupan _CRS (R8), dan pengikatan CPU (Q21). Kontrak `vmcb.h` langkah 10 dan 11 menyebutnya, sesudah koreksi review QC-1 | Tanpa itu, platform yang perangkat atau resource-nya berubah sementara daftar XSDT, identitas firmware dan jumlah LP tetap sama (kartu PCIe atau host USB4 ditambah, Above-4G decoding diubah, perangkat onboard dimatikan) akan lolos `check_launch`, termasuk (g), dengan atestasi untuk konfigurasi lain. Penandatanganan ulang sesudah update BIOS (§16.6 butir 10) hanya prosedur. Langkah 10 bukan penjaga (g): ia hanya membaca signature XSDT, jadi di platform yang XSDT-nya tidak menamai tabel TPM atau IOMMU ia tidak menolak apa pun. Yang menahan atestasi basi atau sintetis kini ada di luar C: alat tidak menandatangani atau memverifikasi catatan `host-private` yang membawa atestasi (Q21), dan platform layer wajib menolak catatan sintetis dan catatan di bawah kunci publik (§24.6). Di PC lab fTPM tetap menyala (E4), jadi langkah 10 tetap `UNSUPPORTED` di sana |
+| Q19 | Catatan fixture launch menamai "FACP", "APIC", "HPET" dan memvalidasi 2 LP, sehingga setiap `OK` yang ada tetap `OK`. Kasus J12 tanpa validasi kini `AUDIT_REQUIRED`. `launch_acpi_add` ikut menambah nama ke catatan, dan pertukaran MADT-pertama ikut menukar catatan | Churn minimal di test CRLF yang besar, sambil memenuhi kewajiban J12 (§21.5) secara eksplisit. `launch_expect_with` sudah membandingkan `launch_data` dengan memcmp, jadi imutabilitas catatan ikut teruji |
+| Q20 | Uji mutasi run 31 untuk C dan run 30 untuk alat, dengan prediksi ditulis sebelum run dan verdict Clang 16 dan GCC 13 dibandingkan. Keputusan dicatat sebagai Q1–Q21 di §24, dan R12, R13, §16.3, §16.5–§16.7, §21.5 dan §21.8 merujuk ke sini | Praktik repo (§21.7, §22.6, §23.8). Rancangan penilai menyebut run 29, yang ternyata sudah dipakai §23 |
+| Q21 | Diputuskan saat implementasi: semua bagian yang dicakup atestasi (`ATTESTED_PARTS`, yaitu setiap bagian konfigurasi ditambah CPU) harus sudah dibandingkan C (`C_COMPARED_PARTS`, kini hanya `acpi`) sebelum catatan `host-private` boleh membawa atestasi. Format v1 tidak mengikat CPU | Menegakkan Q18 di alat, bukan hanya di prosedur: alat menolak menandatangani atau memverifikasi catatan `host-private` dengan `x2apic_validation` bukan null. Atestasi (g) di C mengikat jumlah LP saja, jadi penggantian CPU dengan jumlah LP yang sama, atau SMT mati dibanding separuh core dengan jumlah yang sama, akan mewarisi atestasi, sementara bundle CPU ditandatangani ulang terpisah dari catatan platform. Pengikatan CPU (misalnya signature model dan Fn8000_0008_ECX dibandingkan dengan profil di langkah 11) menjadi bagian perbandingan yang ditunda. Commit yang mendaratkan perbandingan terakhir memperbarui `C_COMPARED_PARTS` |
+
+### 24.4 Format catatan, alat dan fixture
+
+- **Skema** `schemas/platform-record.schema.json` dan **alat** `tools/lapisid_platform_records.py` (hanya stdlib dan pembaca JSON proyek). Alat tidak mengakses hardware dan tidak membaca path `lab-output` dengan sendirinya. Perintahnya:
+  - `sign PAYLOAD --key-file K --key-id ID --output OUT [--force] [--accept-unknown-signature SIG ...]`: memvalidasi payload, menandatangani dan memverifikasinya kembali, lalu menulis bundle utuh atau tidak sama sekali (review QT-5, verifikasi ronde 2 QF-1 sampai QF-6):
+    - `--output` yang tidak menamai file ditolak sebelum apa pun ditulis: nama kosong (juga `.`), `..`, folder yang sudah ada, dan di Windows nama dengan `:`, yang menunjuk stream NTFS file lain;
+    - teksnya ditulis ke file baru `.lapisid-<128 bit acak dalam hex>.tmp` di folder output, yang dibuat eksklusif. Panjang namanya tetap, jadi nama output sampai 255 karakter tetap dapat ditulis. Teks di-flush dari buffer Python dan di-fsync ke disk, baru kemudian file itu diberi nama akhir;
+    - tanpa `--force` file yang sudah ada tidak pernah diganti. Di Windows dipakai `os.rename`, yang menolak nama yang sudah ada. Di luar Windows dipakai hard link. Di filesystem tanpa hard link (`EPERM`, `ENOTSUP` atau `EOPNOTSUPP`: FAT, exFAT, sebagian share jaringan) teksnya ditulis ke file baru yang hanya dibuat bila namanya bebas, dan file itu dihapus lagi bila penulisannya gagal;
+    - dengan `--force` bundle lama baru diganti sesudah yang baru lengkap (`os.replace`);
+    - penggantian nama dan penghapusan yang ditolak Windows karena file sedang dibuka proses lain dicoba hingga 10 kali seluruhnya (9 percobaan ulang berjeda 0,1 detik);
+    - pada kegagalan apa pun, termasuk interupsi, file sementara dihapus. Bila penghapusan itu juga gagal, baris `[FAIL]` menyebut nama file yang tertinggal, hanya bila file itu memang ada;
+    - bundle baru bermode 0600 di sistem yang memakai mode, dan bundle yang diganti `--force` mempertahankan mode bundle lama di POSIX. Di Windows keduanya mendapat ACL warisan folder, bukan ACL yang dipasang manual pada bundle lama (QF-1);
+  - `verify BUNDLE --key-file K [--key-id ID]`: autentikasi lalu validasi. Tanpa `--key-id` key id apa pun diterima, kecuali key id fixture untuk catatan `host-private`;
+  - `config-digest PAYLOAD`: mencetak digest konfigurasi untuk atestasi (g), tanpa kunci. Payload `host-private` ditolak selama catatan nyata belum boleh membawa atestasi (Q21), karena digestnya sidik jari platform yang belum berguna (review QT-4). Teks bantuannya menyebut penolakan itu (QF-7).
+
+  Pada payload yang membawa atestasi, alasan cakupan (Q21) dilaporkan lebih dulu daripada deskripsi IOMMU dan digest yang berbeda, karena `config-digest` menolak payload seperti itu sehingga digest-nya tidak dapat diperbaiki pemilik (QF-8). Alat-alat Python ini butuh Python 3.11 atau lebih baru (`BaseException.add_note`, QF-9).
+
+  File kunci berisi tepat 64 digit hex yang boleh dikelilingi spasi, dan boleh diawali BOM UTF-8 (yang ditulis Windows PowerShell 5.1 dengan `-Encoding utf8`) sebelum spasi apa pun. BOM sesudah spasi ditolak (verifikasi ronde 2, F9). File yang tidak dapat dibaca dilaporkan sebagai itu, tanpa isinya (review QT-8).
+- **Payload** (Q14): `firmware.firmware_sha256`; `acpi.xsdt_signatures`; `root_bridges` dengan segment, rentang bus, jendela memori dan I/O; `pnp0c02` (memori dan I/O); `non_ram` (`memory_map` bertipe UEFI non-RAM dan selaras halaman, serta `gcd`); `pci_functions` (segment, bus, device, function, vendor, device, class, revision, header type); `hotplug_ports` dan `tunnel_hosts` sebagai rujukan ke inventaris; dan `x2apic_validation` (Q9) atau null. `firmware_sha256` adalah digest SMBIOS type 0 dari docs/16 §1: SHA-256 atas `LAPISID-FIRMWARE-SMBIOS0-V1\0`, lalu Vendor, BIOS Version dan BIOS Release Date yang masing-masing diikuti NUL. Nilainya sama dengan yang dihitung `tools/lapisid_lab_reference.py` untuk bundle CPU v2 dari firmware yang sama (review QT-7).
+- **Aturan alat** di luar skema:
+  - integer dan daftar kanonik (Q17);
+  - signature XSDT: empat karakter nama ACPI, tanpa "FACS" dan "S3PT" (J16), paling banyak 256. Signature di luar 84 nama entri XSDT yang didefinisikan ACPICA a918446f (`actbl.h`, `actbl1.h`–`actbl3.h`: 91 nilai empat karakter tanpa `ACPI_UNDEFINED_TABLES`, dipaku utuh oleh test, dikurangi DSDT, RSDT, XSDT, XXXX, FACS, S3PT dan CDAT). CDAT dilaporkan perangkat CXL lewat mailbox DOE dan tidak punya header ACPI (`ACPI_TABLE_CDAT` diawali Length), dan `utcksum.c` menyatakan CDAT tidak ada di RSDT/XSDT (review QT-3) hanya ditandatangani bila penanda tangan menyebutnya dengan `--accept-unknown-signature` sesudah menilai tabelnya. Penerimaan yang tidak sesuai satu pun signature tak dikenal di payload juga ditolak, agar tidak ada daftar penerimaan tetap. Tujuannya agar catatan tidak dapat meloloskan tabel yang tidak dikenal denylist (§21.5) tanpa penilaian;
+  - tepat satu "APIC" di daftar XSDT, seperti J9;
+  - root bridge naik menurut segment lalu bus awal, dengan rentang bus disjoint per segment. Jendela memori dan I/O kanonik per bridge, disjoint antar bridge, setiap jendela memori, PNP0C02 dan non-RAM berakhir paling tinggi di 2^52 dan setiap range I/O paling tinggi di 10000h. Minimal satu jendela memori di seluruh root bridge (R13 "tanpa jendela _CRS");
+  - fungsi PCI naik ketat menurut BDF (jadi unik), dengan vendor 0001h–FFFEh, layout header 0, 1 atau 2, dan bus di dalam rentang root bridge segment-nya. Rujukan hot-plug dan tunnel naik, unik dan menunjuk fungsi yang ada; port hot-plug harus berlayout header 1 (bridge PCI-ke-PCI);
+  - `x2apic_validation` (Q9, Q21) dan sensitivitas (Q16).
+- **Fixture** `tests/fixtures/platform-record.lab.json`: keluaran `make_lab_payload()` yang ditandatangani kunci publik dengan key id `lab-platform-signer-v1`, `sensitivity` `synthetic-public`: 6 signature XSDT, satu root bridge, empat fungsi PCI dengan vendor 1234h, satu port hot-plug, dan validasi x2APIC untuk 4 LP. Test `test_committed_fixture_matches_generator` memastikan isinya sama persis dengan generator. Regenerasi dari root repo:
+
+  ```
+  python -c "import sys; sys.path.insert(0, 'tools'); from lapisid_platform_records import make_lab_payload, build_signed_record, load_platform_key, FIXTURE_KEY_ID; from lapisid_profiles import write_json_lf; write_json_lf('tests/fixtures/platform-record.lab.json', build_signed_record(make_lab_payload(), load_platform_key('tests/fixtures/cpu-reference-signing.lab.hex'), FIXTURE_KEY_ID))"
+  ```
+
+  Perintah ini menghasilkan file yang identik byte demi byte dengan fixture yang di-commit (diperiksa 2026-12-17). Verifikasinya: `python tools/lapisid_platform_records.py verify tests/fixtures/platform-record.lab.json --key-file tests/fixtures/cpu-reference-signing.lab.hex --key-id lab-platform-signer-v1`.
+- **Privasi.** Catatan nyata berisi BDF, ID perangkat dan alamat jendela, jadi bersifat `host-private`: hanya di `lab-output`, tidak pernah di Git, test, dokumen atau prompt. Keluaran `config-digest` atas payload nyata adalah sidik jari platform yang stabil dan diperlakukan seperti identifier. Selama Q21 menolak atestasi di catatan nyata, `config-digest` menolak payload `host-private` sama sekali. Agen tidak membaca catatan nyata maupun kunci penandatanganannya.
+
+### 24.5 Yang dibuktikan dan yang tidak
+
+`OK` dari `check_launch` kini juga berarti:
+
+- bukti membawa catatan platform yang bentuknya valid;
+- XSDT snapshot menamai, lewat entri bukan nolnya dan berurutan, persis signature catatan, termasuk yang berulang;
+- catatan mencatat validasi (g) untuk persis jumlah LP grup.
+
+Yang tidak dibuktikan:
+
+- **Keaslian catatan.** C tidak memeriksa MAC. Sampai jangkar runtime ada (Q15, §24.7), catatan hanya sepercaya penyimpanan kuncinya, dan `OK` hanya berarti catatan yang diserahkan ke LapisID mendeskripsikan snapshot ini.
+- **Bagian catatan lainnya.** Identitas firmware, daftar non-RAM, inventaris PCI, port hot-plug, host tunnel, cakupan _CRS dan pengikatan CPU belum dibandingkan (Q1, Q18, Q21).
+- **Asal snapshot.** Pencocokan mempersempit, tetapi tidak menutup, celah §21.5: tabel yang dipasang sesudah snapshot dan perangkat yang hanya ada di namespace tetap tidak terlihat.
+- **Bahwa validasi terjadi.** Digest konfigurasi membuktikan konfigurasi mana yang dinamai atestasi, bukan bahwa validasi native dilakukan (§16.6 butir 6).
+
+### 24.6 Kewajiban platform layer
+
+- Autentikasi catatan sebelum mendekode bagian C-nya, dan tolak dengan `AUDIT_REQUIRED` sebelum `check_launch`: catatan yang tidak ada, tidak bertanda tangan atau gagal autentikasi; catatan `synthetic-public`; catatan yang MAC-nya berlaku di bawah kunci test publik (byte 00h–1Fh); dan catatan dengan key id fixture `lab-platform-signer-v1` (Q5, Q16). Catatan nyata wajib memakai key id lain.
+- Dekode bagian C apa adanya: signature dalam urutan `acpi.xsdt_signatures`, ekor nol, dan `x2apic_validated_lp_count` dari `x2apic_validation.logical_processor_count`, atau 0 bila null.
+- Jangan mengubah catatan sampai `check_launch` selesai.
+- Sampai jangkar Q15 ada, tidak ada jalur runtime yang boleh memperlakukan MAC yang lolos sebagai bukti keaslian.
+
+### 24.7 Keputusan pemilik kelak: jangkar runtime (Q15)
+
+Tidak diputuskan di potongan ini dan tidak memblokir pekerjaan host-side. Pilihannya, untuk dinilai pemilik sebelum launcher ada:
+
+1. catatan dikompilasi ke loader yang ditandatangani Secure Boot;
+2. tanda tangan asimetris yang diverifikasi loader;
+3. kunci yang di-seal ke TPM pada PCR 7 (Secure Boot) dan pengukuran loader, dengan PCR di-extend sesudah unseal.
+
+Satu keputusan harus mencakup kedua jenis bundle: decoder runtime bundle CPU v2 (§12.7) punya kelemahan kunci simetris yang sama, sehingga pengikatan topologi GATE4-01 tetap dapat dipalsukan walaupun catatan platform sudah berjangkar. Ketiga pilihan menyentuh Secure Boot, TPM atau kunci, jadi masing-masing butuh persetujuan pemilik.
+
+### 24.8 Bukti
+
+- **Test native.** `REQUIRE` naik dari 4127 ke 4257, dan fungsi test dari 92 ke 98. Yang diuji:
+  - `test_platform_record_layout`: ukuran 1032 dan 8 byte, offset, konstanta dan nilai alasan;
+  - `test_platform_record_validate`: jumlah 1, 255 dan 256 diterima, 0, 257 dan UINT32_MAX ditolak; jumlah LP 0, 1 dan 4096 diterima, 4097 dan UINT32_MAX ditolak; setiap byte slot pertama sesudah jumlah, byte 3 slot terakhir, dan byte 0 slot terakhir pada jumlah 255; catatan nol dan NULL. Setiap kasus juga memeriksa bahwa tidak ada yang ditulis;
+  - `test_platform_record_match`, atas fixture snapshot ACPI tujuh record (§21.7) dan catatan enam nama: entri XSDT nol di awal, tengah, akhir dan ketiganya; nama berulang; jumlah kurang satu dan lebih satu, dan tabel ketujuh yang belum dinamai catatan; bit 0 setiap byte setiap nama; urutan tertukar di catatan, di snapshot, dan di keduanya; dua nama berbeda (yang pertama dilaporkan); tabel snapshot yang berganti nama dengan checksum benar; nama yang tidak dinilai `validate` ("FACS", huruf kecil, empat byte nol); serta 256 tabel, nama terakhir berbeda, 255 nama, dan entri XSDT ke-257 yang ditolak pemeriksaan snapshot. Setiap kasus diperiksa dengan dan tanpa laporan, beserta alasan, indeks tabel dan imutabilitas input;
+  - `test_platform_record_refusals`: NULL, catatan rusak, penolakan snapshot dengan status dan indeksnya, serta urutan (snapshot NULL sebelum catatan rusak, catatan rusak sebelum XSDT rusak, XSDT rusak sebelum jumlah yang berbeda, jumlah sebelum nama). Sesudah analisis mutan ditambah: array tabel NULL dengan jumlah tabel fixture (7; dengan jumlah 0 loop tumpang tindih tidak pernah membaca array itu, jadi R13 run 31 lolos), dan laporan yang berada 4 byte sebelum tabel pertama pada jumlah 0;
+  - `test_platform_record_overlaps`, dengan penempatan selaras 4 byte: laporan yang masuk 4 byte ke setiap input dari depan dan dari belakang ditolak tanpa tulisan, dan yang bersentuhan di kedua ujungnya ditulis. Inputnya catatan (1032 byte utuh), record snapshot, RSDP menurut `rsdp_length`, record tabel, XSDT dan MADT menurut panjang record-nya. Record tabel dihitung dalam entri utuh juga di atas batas (laporan di record 257 dari hitungan 300 ditolak), dan byte paling banyak 257 record dibaca (pada hitungan UINT32_MAX, laporan di byte record 256 ditolak, di byte record 257 mendapat penolakan hitungan dari pemeriksaan snapshot);
+  - launch: catatan NULL di langkah 2 untuk grup VMX dan SVM; selisih jumlah dan nama (`AUDIT_REQUIRED`) dan catatan rusak (`INVALID_ARGUMENT`) di langkah 8; aturan (g) dengan 0, 1, 3, 4096 dan 4097 LP; urutan (g) terhadap penolakan TPM, zona, x2APIC dan VMCB; TPM2 di catatan dan snapshot (`UNSUPPORTED`) dibanding hanya di snapshot (`AUDIT_REQUIRED`); serta rollback setiap LP pada setiap penolakan. Sesudah review ditambah: struktur MADT ketiga dengan Flags 0 (prosesor yang tidak ada), sehingga daftar MADT berisi 3 untuk grup 2 LP, dengan validasi 2 LP yang diluncurkan dan 3 LP yang ditolak (QC-2); dan catatan tanpa nama (jumlah 0) untuk grup SVM di langkah 8 (`INVALID_ARGUMENT`, QD-5).
+- **Test Python.** 44 test baru di `tests/unit/test_platform_records.py` (total 232; empat ditambah verifikasi ronde 2, di bawah): fixture dan generator, pemisahan domain MAC, tamper, kunci, skema ketat, signature XSDT, integer, range I/O, daftar kanonik pada granularitas byte, batas daftar, tipe memory map dan GCD, root bridge, inventaris PCI, rujukan, validasi x2APIC, digest konfigurasi, `host-private`, CLI, pembaca ketat, bentuk kanonik, konstanta yang sama dengan C, tidak ada field identifier di payload, cakupan atestasi (Q21), key id fixture, daftar signature ACPICA, signature tak dikenal, payload hasil verify yang terlepas dari dokumen input, dan input rusak yang ditolak tanpa traceback. Delapan di antaranya ditambah sesudah review: kunci test publik yang sama dengan file kunci yang di-commit (QT-1), `config-digest` yang menolak payload `host-private` (QT-4), bundle yang ditulis utuh atau tidak sama sekali di bawah kegagalan yang disuntikkan (QT-5), percobaan ulang saat file dipegang proses lain, batas setiap integer skema yang dibaca dari skema itu sendiri (QT-6), `record_id` (QT-6), key id fixture tanpa `--key-id` (QD-3), serta pola digest firmware dan minimum inventaris PCI (QD-4). Test lama ikut diperketat: `verify` lewat CLI dengan key id lain (QT-2), BOM dan file kunci yang tidak terbaca (QT-8), CDAT dan teks NOTE (QT-3), serta seluruh daftar ACPICA (QT-6).
+- **Stack**, -O1 x86-64 (`lapisid-work/round17/stack/measure.sh`):
+  - rantai lewat `lapisid_platform_record_check_xsdt` 2808 byte (GCC 13.2) dan 2624 (Clang 16, juga target MSVC): frame `check_launch` 2416 dan 2392, ditambah `check_xsdt` 392 dan 232 (frame sendiri 144 dan 88, ditambah `lapisid_acpi_snapshot_check`);
+  - rantai terdalam tidak berubah, lewat `lapisid_mtrr_map_build`: 5896 (GCC) dan 5912 (Clang);
+  - tidak ada frame yang mencapai 4 KiB.
+- **Review.** Tiga reviewer independen (kontrak C, alat dan skema, test dan dokumen) memeriksa potongan ini dengan mutan dan harness sendiri di salinan terpisah, dan setiap temuan diuji verifikator yang mencoba membantahnya. Yang diterapkan:
+  - **QC-1** (terbukti sebagian, rendah): kontrak langkah 10 `vmcb.h` mengklaim langkah 10 mencegah peluncuran dengan atestasi untuk konfigurasi lain. Itu salah, karena langkah 10 hanya membaca signature XSDT. Kontrak langkah 10 dan 11 serta Q18 kini menyebut penjaga yang sebenarnya, yaitu alat dan platform layer. Opsi kedua reviewer, kata "bagian yang diatestasi" di struct C, ditunda (§24.9): opsi itu mengubah layout 1032 byte yang dipaku, sementara C belum membandingkan bagian non-ACPI apa pun;
+  - **QC-2/QD-2** (terbukti): aturan (g) yang dibandingkan dengan `madt_processor_count` lolos seluruh test, karena setiap kasus memakai MADT dua struktur untuk dua LP. Test baru memakai struktur ketiga dengan Flags 0;
+  - **QC-3, QD-7, QD-8** (terbukti, info): kalimat kontrak yang kurang tepat di `platform_record.h`, `vmcb.h` langkah 2 dan README fixture. Kewajiban platform layer kini ditulis sebagai kewajiban yang belum dibangun;
+  - **QD-1**: sudah tertutup oleh test celah R13 run 31, karena reviewer memeriksa pohon sebelum test itu. Test gandanya tidak dipertahankan;
+  - **QD-3 sampai QD-6**: key id fixture tanpa `--key-id`, pola `firmware_sha256` dan minimum `pci_functions`, catatan tanpa nama untuk grup SVM, serta teks bantuan CLI;
+  - **QT-1 sampai QT-8** (terbukti, kecuali QT-7 yang terbukti sebagian dan tertutup oleh §24 ini): §24.4 dan test Python di atas. Repro: test review ini dijalankan terhadap alat sebelum perbaikan dan gagal 13 kali (9 failure dan 4 error), tepat di CDAT, `config-digest`, penulisan bundle (termasuk percobaan ulangnya) dan pemuat kunci (verifikasi ronde 2, F3).
+
+  Kelemahan yang sama dengan QT-5 dan QT-8 juga ada di `tools/lapisid_reference_profiles.py` (`_write_new_json` dan `load_reference_key`). Kelemahan itu sudah ada sebelum potongan ini dan dicatat di §24.9.
+- **Verifikasi ronde 2.** Tiga pemeriksa independen (perbaikan kode, dokumen, test) memeriksa perbaikan review di atas, masing-masing dengan verifikator yang mencoba membantah temuannya. Semua temuan terbukti, dan tidak ada yang dibantah. Yang diterapkan:
+  - **QF-1 sampai QF-6** (rendah dan info, penulisan bundle): file sementara `.<output>.<hex>.tmp` dari perbaikan QT-5 membuat nama output 218 sampai 255 karakter gagal (QF-3), `--output .` berakhir dengan traceback (QF-4), catatan sisa file muncul juga untuk file yang tidak pernah dibuat dan nama stream NTFS lolos (QF-2), filesystem POSIX tanpa hard link menolak setiap bundle baru (QF-5), dan folder sebagai output mendapat petunjuk `--force` yang menyesatkan (QF-6). Penulisnya kini seperti di §24.4. Mode dan ACL bundle yang diganti `--force` (QF-1) didokumentasikan di sana: mode lama dipertahankan di POSIX, sedangkan di Windows ACL warisan folder yang berlaku;
+  - **QF-7 dan QF-8**: teks bantuan `config-digest`, dan alasan cakupan yang dilaporkan lebih dulu;
+  - **QF-9**: `BUILD.md` kini menyebut Python 3.11. Syarat itu sudah ada sebelum potongan ini, karena `tools/lapisid_lab_reference.py` juga memakai `add_note`;
+  - **F1 dan QF-10** (rendah dan info): perbaikan QC-1 tanpa sengaja melemahkan kontrak langkah 10 `vmcb.h` menjadi "selama C hanya membandingkan bagian XSDT", syarat yang gugur pada perbandingan kedua, yaitu identitas firmware. Kontrak itu kembali ke syarat Q18, yaitu setiap bagian yang dicakup atestasi. Komentar struct bukti kini menyebut platform layer sebagai lapisan yang belum dibangun;
+  - **F2 sampai F6** (info, dokumen): angka dan mekanisme di Q11 dan di bukti ini;
+  - **celah test F1 sampai F9**: flush sebelum fsync, cabang POSIX, jeda dan jumlah percobaan ulang untuk rename dan hapus, interupsi, catatan sisa file, `multipleOf` skema, komentar test celah R13, dan BOM dengan spasi. Test baru: `test_cli_sign_output_names`, `test_cli_sign_long_output_name`, `test_cli_sign_posix_publish` dan `test_create_new_closes_its_descriptor_on_failure`. Test POSIX menjalankan cabang hard link di host mana pun lewat proxy `os` yang bernama "posix" (NTFS juga punya hard link). Test penulisan, percobaan ulang, kunci, batas skema, cakupan atestasi dan `config-digest` diperketat.
+
+  Repro: terhadap alat sebelum ronde 2, test baru gagal 18 kali (16 failure dan 2 error) di delapan fungsi test, tepat di temuan di atas. `test_keys` dan `test_schema_integer_bounds` lulus di alat lama, karena keduanya menutup celah test, bukan defect; buktinya mutan K1 dan S23 sampai S26 run 30c. Saat mutan disiapkan, dua kode mati ikut dibuang: klausa `"."` di pemeriksaan output (pathlib memberi nama kosong untuk `.`) dan klausa `FileExistsError` di `_link_new` (EEXIST tidak termasuk `NO_LINK_ERRNOS`, jadi galat itu sudah diteruskan).
+- **Uji mutasi** (`lapisid-work/round17/mutation/run30-prec-tool*`, `run30b-prec-tool*`, `run30c-prec-tool*`, `run30d-gap2.txt`, `run31-sliceQ-*`, `run31b-sliceQ-*`; prediksi setiap run ditulis sebelum run-nya; analisis di `run31-sliceQ-analysis.txt`). ID mutan hanya unik per run: mutan R13 run 31 bukan aturan R13.
+  - **Run 30**, alat Python: 94 mutan atas alat dan skema. 93 mati, dan setiap test yang diprediksi termasuk test yang membunuh mutannya. Satu-satunya yang bertahan, T70 (sign tanpa verifikasi balik), diprediksi ekuivalen: verify memeriksa subset dari yang sudah diperiksa `build_signed_record`, dengan kunci dan key id yang sama.
+  - **Run 31**, C: 61 mutan, R01–R46 atas `platform_record.c` dan L01–L15 atas `vmcb.c`. Verdict Clang 16.0.6 dan GCC 13.2.0 identik: 59 mati, 54 oleh `REQUIRE` dan 5 oleh crash access violation yang diprediksi, tanpa timeout: akses NULL (R09, R13, R18, R21) dan baca di luar batas pada slot UINT32_MAX, sekitar 16 GiB sesudah catatan (R41; verifikasi ronde 2, F4). Setiap kill terjadi di fungsi test yang diprediksi. Kedua yang bertahan diprediksi ekuivalen: R02, karena pada alamat sama dengan basis kedua cabang melaporkan tumpang tindih; dan L15, karena langkah 2 sudah menolak grup yang jumlah LP-nya bukan `logical_processor_count`.
+  - **Bukti celah.** Analisis sebelum run menemukan dua celah: array tabel NULL dengan jumlah bukan nol (R13; verifikasi ronde 2, F2) dan array kosong yang ikut dihitung dalam pemeriksaan tumpang tindih (R01). Pada test sebelum penutupan keduanya bertahan, dan dengan dua test baru keduanya mati.
+  - **Probe header**, H01–H07 atas `platform_record.h` dan susunan bukti di `vmcb.h`: 7 dari 7 mati. H01 (kapasitas 255) dihentikan Clang saat build oleh `-Warray-bounds` di `test_platform_record_validate`, sebelum `REQUIRE` layout yang diprediksi sempat berjalan. Dengan GCC, H01 mati di `REQUIRE` layout itu, seperti diprediksi.
+  - **Run 31b** (sesudah review, C): R47 (urutan `validate` dan pemeriksaan snapshot ditukar), L16 (aturan (g) terhadap jumlah struktur MADT) dan L17 (langkah 8 melewati catatan tanpa nama). Ketiganya mati di Clang dan GCC, di fungsi test yang diprediksi. Bukti celah: L16 dan L17 bertahan di pohon sebelum test review dan mati dengan test baru.
+  - **Run 30b** (sesudah review, alat Python di pohon akhir): 122 mutan. Isinya 90 mutan run 30 yang kodenya masih ada, T59b (T59 untuk himpunan pengecualian yang kini memuat CDAT), dan 31 mutan baru untuk perbaikan review; T63, T64 dan T67 dipensiunkan karena kodenya diganti perbaikan. 120 mati, setiap test yang diprediksi termasuk pembunuhnya, dan 35 juga dibunuh test lain. Dua yang bertahan diprediksi ekuivalen: T70, seperti di run 30, dan T102 (file sementara dibuka tanpa create eksklusif), karena nama file sementara membawa 128 bit acak sehingga tidak ada test yang bertemu file yang sudah ada.
+  - **Run 30c** (sesudah verifikasi ronde 2, alat Python di pohon akhir, `run_mutants_platform_tool3.py`): 158 mutan. Isinya 114 mutan run 30b yang kodenya masih ada, dan 44 mutan baru atas penulis bundle, pemeriksaan output, urutan pemuat kunci, langkah `multipleOf` skema, urutan alasan cakupan dan bantuan `config-digest`. Delapan mutan penulis lama (T91, T92, T94–T96, T98, T101, T102) dipensiunkan karena kodenya ditulis ulang; padanannya di kode baru ikut di 44 mutan itu. 156 mati, semuanya sesuai prediksi, dan setiap test yang diprediksi termasuk pembunuhnya. Dua yang bertahan diprediksi ekuivalen: T70, seperti sebelumnya, dan D2 (penghapusan yang menolak file yang tidak ada), karena `_discard` lalu memberi False tetapi `_note_leftover` hanya mencatat nama yang ada. T102 run 30b kini mati sebagai T3 (tanpa `O_EXCL`), karena test POSIX memeriksa flag pembuatan file.
+  - **Bukti celah ronde 2** (`run_mutants_platform_gap2.py`): bentuk kode ronde 1 dari 13 mutan run 30c (W1, R2, R4, P2, D1, W6, M2, P4, K1, S23–S26) dijalankan dengan test ronde 1, di pohon sebelum ronde 2. Ke-13 bertahan di sana, dan padanannya mati di run 30c. Jadi celah test F1 sampai F7 dan F9 nyata dan tertutup.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 24.9 Yang belum
+
+- **Platform layer**: koleksi catatan oleh pemilik (§16.6 butir 2–4), autentikasi dan dekode (§24.6).
+- **Perbandingan C yang ditunda** (Q18): identitas firmware, daftar non-RAM, inventaris PCI dengan port hot-plug dan host tunnel, cakupan _CRS (R8), dan pengikatan CPU (Q21). Ketika daftar non-RAM dibandingkan, range ledger LapisID sendiri harus dikecualikan, dan deskriptor bukti harus dikanonikkan (tetangga bertipe sama digabung) agar setara dengan daftar alat.
+- **Jangkar runtime** (Q15, §24.7), keputusan pemilik.
+- **Kata bagian yang diatestasi di C** (opsi kedua review QC-1): ditambahkan bersama perbandingan non-ACPI pertama, agar C sendiri menolak atestasi yang mencakup bagian yang belum dibandingkannya.
+- **Alat CPU** (`tools/lapisid_reference_profiles.py`): `_write_new_json` dan `load_reference_key` punya kelemahan yang sama dengan QT-5 dan QT-8, yang sudah ada sebelum potongan ini. Perbaikannya, sebaiknya dengan helper bersama untuk ketiga alat, menyusul.
+- **Pemicu format v2**: nomor urut anti-rollback; string identitas firmware bila digest tidak cukup; atribut _CRS dan memory map; field yang dibutuhkan perbandingan yang ditunda.
+- **Pertanyaan terbuka**, tidak memblokir pekerjaan host-side:
+  - apakah urutan dan keanggotaan XSDT lab stabil antar boot, warm reset, S3 dan S4 (run koleksi berulang, §16.6 butir 2). Bila tidak, beralih ke perbandingan multiset (Q6);
+  - apakah firmware lab tetap menerbitkan IVRS saat IOMMU dimatikan. Catatan tanpa IVRS, dan karena itu (g), hanya ada bila tidak;
+  - apakah atestasi (g) juga mencatat baris BCD `x2apicpolicy` dan `uselegacyapicmode` (§16.6 butir 1);
+  - bagaimana C kelak mendapat identitas firmware: SHA-256 di C atas salinan SMBIOS tipe 0, atau string di catatan;
+  - bagaimana Windows mengevaluasi _CRS dan PNP0C02 di firmware lab, dan apa persisnya yang dibaca kolektor sisi Windows (§16.8);
+  - apakah papan lab punya port Hot-Plug Capable atau host USB4/Thunderbolt sama sekali.
