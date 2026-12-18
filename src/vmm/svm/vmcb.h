@@ -198,8 +198,9 @@ typedef struct {
  *   guest's handler. One way that needs neither: after CLGI, send this LP an
  *   NMI IPI addressed to its own APIC ID (Table 16-4 allows NMI only with a
  *   destination or all-excluding-self). It is held until VMRUN sets GIF and
- *   is then taken in the guest like any NMI, with the usual NMI blocking
- *   (Table 15-13). That blocking is the processor's NMI mask, which is not
+ *   is then taken in the guest like any NMI (Table 15-13 says only that it
+ *   is taken normally), with the usual NMI blocking (section 8.2.3). That
+ *   blocking is the processor's NMI mask, which is not
  *   part of the state VMRUN and #VMEXIT switch (sections 15.5.1 and 15.6) and
  *   which any IRET clears (section 8.2.3). So after an exit taken inside the
  *   guest's NMI handler the host executes no IRET before the next VMRUN: its
@@ -273,7 +274,14 @@ typedef struct {
  *   15.16.1 allows only 011b or 001b there, never 07h. It writes 00h only
  *   after a VMRUN has consumed that flush. At launch,
  *   lapisid_vmcb_check_launch requires exactly npt_change_tlb_control in
- *   every LP's VMCB.
+ *   every LP's VMCB, and the launch probe's VMRUN consumes that first
+ *   flush (launch_rendezvous.h). VMRUN flushes nothing when it loads
+ *   another CR0, CR3, CR4 or EFER, so the runtime writes
+ *   npt_change_tlb_control again before the VMRUN that continues with
+ *   Windows' state, and before the VMRUN after every INIT it emulates (the
+ *   APM disagrees on whether INIT flushes the TLB: Table 14-1 against
+ *   section 5.5.3); it writes 00h only after that VMRUN has consumed the
+ *   flush (docs/18 section 23).
  */
 
 /*
@@ -298,8 +306,12 @@ typedef struct {
  *   VMRUN does not clear TLB_CONTROL; resetting it is the caller's job.
  * The capability must be one the SVM capability gate could produce
  * (UNSUPPORTED otherwise). The layout must be valid (INVALID_ARGUMENT
- * otherwise). The guest state-save area stays zero until Windows handoff.
- * Both inputs are read before the page is written, so either may lie
+ * otherwise). The guest state-save area is left zero:
+ * lapisid_svm_launch_probe_write writes the launch probe's image there
+ * before the launch check, and after the probe's #VMEXIT it holds the
+ * probe's saved state until the runtime loads Windows' state
+ * (launch_rendezvous.h). Both inputs are read before the page is written,
+ * so either may lie
  * inside *vmcb. On failure *vmcb is unchanged.
  * Nothing here executes VMRUN or touches EFER, VM_HSAVE_PA or the TLB.
  */
@@ -543,12 +555,17 @@ typedef struct {
  * checks at most 2712 bytes (docs/18 sections 21.7 and 22.4). No frame
  * reaches the 4 KiB at which the MSVC target
  * probes the stack (docs/18 section 20.5). After
- * OK the caller releases every LP, each with host_pat in its PAT MSR; each
- * LP marks itself active only after its own first VMRUN succeeded, and the
- * runtime writes TLB_CONTROL 00h only after that VMRUN has consumed the
- * flush. The IPIs, the wait with its timeout and the serialization of the
- * reports into the group are the runtime launcher's, which does not exist
- * yet.
+ * OK the BSP releases every LP at once through the launch rendezvous
+ * (launch_rendezvous.h, lapisid_svm_launch_release), each LP with host_pat
+ * in its PAT MSR. Each LP checks its own entry and runs the launch probe,
+ * a first VMRUN that consumes the flush and exits at its VMMCALL; only
+ * when every LP's probe exit checks out does the BSP mark every LP active
+ * (lapisid_svm_launch_commit), and any failure before that rolls back
+ * every LP before Windows runs a guest instruction. The slots that carry
+ * the reports into the group, the decision word and the checks of each
+ * LP's entry and exit are launch_rendezvous.h's; the IPIs, the MSR writes,
+ * the VMRUNs and the wait loop with its timeout are the runtime
+ * launcher's, which does not exist yet (docs/18 section 23).
  */
 lapisid_status lapisid_vmcb_check_launch(
     const lapisid_svm_capability *capability,

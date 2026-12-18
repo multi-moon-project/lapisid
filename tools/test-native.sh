@@ -17,6 +17,7 @@ trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
     "$ROOT/src/vmm/svm/svm_capability.c" \
     "$ROOT/src/vmm/svm/vmcb.c" \
     "$ROOT/src/vmm/svm/permission_maps.c" \
+    "$ROOT/src/vmm/svm/launch_rendezvous.c" \
     "$ROOT/src/vmm/svm/npt_space.c" \
     "$ROOT/src/vmm/svm/mtrr_map.c" \
     "$ROOT/src/vmm/svm/npt_regions.c" \

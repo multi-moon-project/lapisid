@@ -2246,3 +2246,97 @@ Proses penyalinan ke live:
 - Keenam file live lama dicadangkan ke `lapisid-work/live_backup_39` beserta SHA-256-nya. Checksum cocok untuk 6 file, baik terhadap cadangan maupun terhadap live sebelum penyalinan.
 - `diff -rq` antara salinan kerja dan live (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
 - Scan privasi atas baris yang ditambahkan, termasuk bagian PROGRESS ini (hanya hitungan), menemukan 0 UUID, 0 MAC, 0 hex panjang, 0 email dan 0 nama host.
+
+## Langkah 4 (desain B) — rendezvous peluncuran seluruh LP dan VMRUN probe (2026-12-17)
+
+Potongan ini menulis sisi host-side protokol launch seluruh LP untuk desain B: slot laporan per LP, word keputusan BSP, pelepasan, pemeriksaan setiap LP tepat sebelum dan sesudah VMRUN pertamanya (VMRUN probe), serta commit atau rollback untuk semua LP sekaligus. Rancangannya, keputusan RV1–RV20, protokol runtime, review dan mutasi ada di `docs/18` §23. Tidak ada yang menunggu pemilik.
+
+### Ringkasan untuk pemilik (bahasa awam)
+
+- Sebelum LapisID boleh menjalankan Windows di bawahnya, ke-16 prosesor logis harus sepakat: semuanya mulai bersama, atau tidak satu pun. Potongan ini menulis "aturan rapat" itu sebagai kode. Setiap prosesor mengisi kotak laporannya sendiri, lalu prosesor utama membaca semua kotak dan memutuskan lanjut atau batal untuk semuanya sekaligus.
+- Sebelum benar-benar masuk, setiap prosesor menjalankan langkah uji kecil: satu instruksi yang langsung kembali ke LapisID. Peluncuran baru dianggap sah bila semua prosesor melaporkan langkah uji itu berakhir persis seperti seharusnya. Bila satu saja meleset, semua prosesor kembali ke keadaan semula.
+- Review menemukan satu celah yang sudah ditutup. Alamat tempat prosesor menyimpan keadaannya saat masuk ke guest (VM_HSAVE_PA) dulu dapat menunjuk ke halaman milik LapisID sendiri, atau ke "alamat bayangan" pada mesin dengan enkripsi memori. Sekarang keduanya ditolak.
+- Semua ini masih kode yang diuji di komputer biasa dengan data contoh. Belum ada yang dijalankan di prosesor sungguhan, dan tidak ada yang menyentuh BIOS, TPM, disk atau kunci.
+
+### Pemeriksaan sebelum perubahan
+
+- `docs/18` §9.4 dan §9.7 menyisakan protokol launch tanpa kode: serialisasi laporan LP ke grup P7a, cara setiap LP mengetahui keputusan BSP, definisi VMRUN pertama yang "berhasil", host save area (VM_HSAVE_PA), serta kewajiban host EFER.NXE, CR4.LA57 dan PAT (`docs/18` §23.1).
+- Dependensi dibaca lebih dulu: `lp_state.{h,c}` (grup P7a dan rollback), `vmcb.{h,c}` (`check_control`, `check_launch`, layout), `npt_space.{h,c}` (lookup) dan `permission_maps.{h,c}`.
+- Rancangan dipilih lewat panel tiga desain independen dan seorang penilai. Fakta APM Vol. 2 rev 3.46, Vol. 3 rev 3.39 dan EDK2 (`MpInitLib`, `MpService.h`) diperiksa sebelum kode ditulis (`docs/18` §23.9).
+
+### Yang diimplementasikan
+
+- **`src/vmm/svm/launch_rendezvous.{h,c}` (baru).** Fungsinya hanya menghitung pemeriksaan dan keputusan atas memori yang diberikan pemanggil. Tidak ada IPI, akses MSR, CLGI, STGI, VMRUN atau loop tunggu.
+  - `initialize`, `probe_write`: rendezvous, slot 64 byte per LP dan image state-save probe;
+  - `publish`, `classify`, `wait`: laporan ber-seal per LP dan verdict tahapnya;
+  - `apply_prepared`, `release`, `commit`, `abort`, `lp_decision`: word keputusan BSP, dengan interlock (release hanya dari COLLECTING, commit hanya dari RELEASE, abort tidak pernah di atas COMMIT) dan kode yang berjarak Hamming paling sedikit 4;
+  - `check_entry`: state host (EFER.SVME dan NXE, CR4.LA57, PAT, VM_HSAVE_PA), VMCB (`check_control`, flush pertama, EVENTINJ 0, field exit nol, image probe) dan byte probe, tepat sebelum VMRUN probe;
+  - `check_exit`: tepat #VMEXIT VMMCALL di RIP probe;
+  - `cleanup_check`: prasyarat callback rollback seluruh LP.
+- **Komentar `vmcb.h` dan `lp_state.h`:** rujukan ke rendezvous, flush TLB sesudah VMRUN probe dan INIT, dan catatan NMI. Tidak ada perubahan kode di keduanya.
+- **Build:** `tools/test-native.sh`, `tools/test-native-msvc-target.sh` dan `tools/compile-check.sh` memuat modul baru.
+- **`tests/unit/test_native.c`:** 16 test baru dan satu payung, `test_svm_launch_rendezvous`.
+- **Dokumen:** `docs/18` §23 baru, serta rujukan di §3 (TLB_CONTROL), §8.5 langkah 3, §9.4 langkah 2–4, §9.5 dan §9.7; `CHECKPOINT.md`.
+
+### Review dan perbaikan
+
+Tiga reviewer independen (protokol dan APM, kontrak dan kode, test dan dokumen), masing-masing dengan verifikator yang mencoba membantah setiap temuan dengan harness sendiri di Clang 16 dan GCC 13. Hasilnya 21 temuan. Rinciannya di `docs/18` §23.8.
+
+- **F1, terkonfirmasi.** Di space dengan SME, VM_HSAVE_PA dengan bit di atas lebar efektif lolos `check_entry`, padahal alamat itu alias dari halaman yang dipetakan guest. Perbaikan: bit di atau di atas lebar efektif space ditolak.
+- **D-PROT-4, diterapkan.** VM_HSAVE_PA di N_CR3, halaman pool NPT, atau halaman VMCB, MSRPM atau IOPM LP itu lolos, karena halaman itu memang tidak dipetakan NPT. Perbaikan: semuanya ditolak. Klaim HOST_STATE dan halaman LP lain tetap OQ8.
+- **F2, terkonfirmasi.** Tidak ada test yang gagal bila `wait` berhenti di slot gagal pertama. Test kini memeriksa `published_ok` di setiap `wait`.
+- **F3, dibantah, tetap diperkeras.** `check_exit` kini juga menolak bukti yang menimpa array slot atau byte probe.
+- **F4, D-PROT-1, D-PROT-2, D-PROT-3:** perbaikan teks header dan §23.3 (jalan BSP bila `check_entry`-nya menolak, rujukan §15.25.8, dan #MC serta SMI di probe).
+- **TD-1 sampai TD-13:** celah test dan dokumen. Semuanya ditutup.
+
+### Bukti
+
+- **Test lama dan baru.** Modul ini baru, jadi tidak ada test lama yang berubah. Untuk setiap perbaikan review, kasus baru gagal terhadap kode sebelum perbaikan: dibuktikan oleh mutan run 29b yang mengembalikan aturan lama (E01–E19, X15–X19, W04).
+- **Jumlah test.** `REQUIRE` naik dari 3507 ke 4127, dan fungsi test dari 75 ke 92. Test Python tetap 188.
+- **Mutasi.** Alatnya `lapisid-work/round17/mutation/run_mutants_sliceD.py` dan `run_mutants_sliceD2.py`. Prediksi ditulis sebelum setiap run. Verdict Clang 16.0.6 dan GCC 13.2.0 identik di setiap run.
+  - Run 29: 461 mutan, 436 mati. Ke-23 yang bertahan sudah diprediksi: 13 mutan urutan memori yang tidak dapat dibunuh test satu thread, dan 10 ekuivalen. Dua celah test (A11, P21) ditutup, lalu 12 mutan di sekitarnya dijalankan ulang dan mati semua. 37 mutan mati karena crash akses NULL, bukan `REQUIRE`; 33 di antaranya memang diprediksi crash.
+  - Probe header: 30 dari 30 mati.
+  - Run 29b sesudah review: 41 dari 41 mutan mati, semuanya di fungsi test yang diprediksi, tanpa crash.
+- **Stack** (`lapisid-work/round17/stack/measure.sh`, -O1 x86-64): rantai terdalam dari setiap fungsi baru paling tinggi 472 byte (`release`, GCC 13.2) dan 304 (Clang 16). Rantai `check_launch` tidak berubah: 5896 (GCC) dan 5912 (Clang dan target MSVC). Tidak ada frame yang mencapai 4 KiB.
+- **Privasi.** Semua nilai sintetis. Tidak ada evidence lab, key atau bundle yang dibaca.
+
+### Risiko dan belum diimplementasikan
+
+- Runtime launcher (`docs/18` §23.3): `StartupAllAPs`, prosedur LP, tulisan MSR, CLGI, VMRUN, STGI, poll dengan TSC dan halt untuk hasil fatal. Pilihan halt atau ResetSystem untuk hasil fatal adalah keputusan pemilik (OQ3), tetapi belum dibutuhkan sebelum runtime ada.
+- Klaim HOST_STATE untuk VM_HSAVE_PA, halaman VMCB LP lain dan halaman rendezvous (OQ8); alokasi dan pembersihan halaman probe (OQ11); nilai deadline yang diukur di lab (OQ2).
+- Urutan memori hanya dijamin oleh TSO x86-64 dan review. Stress test seqlock multi-thread di luar gate freestanding belum ada.
+- Cakupan event di probe (INTR, NMI, #MC, INIT, SMI) dan RIP tersimpan disimpulkan dari APM, belum diukur di hardware. Bila salah, `check_exit` gagal tertutup.
+- P8: continuation Windows, flush kedua dan TLB_CONTROL 00h, serta teardown seluruh LP sesudah commit.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja potongan ini (salinan live `b45ab15` ditambah perubahan ini), pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+
+Setelah penyalinan ke live, prosesnya sebagai berikut:
+
+- Kesembilan file live lama yang berubah dicadangkan ke `lapisid-work/live_backup_40` beserta SHA-256-nya. Checksum diperiksa terhadap cadangan dan terhadap live sebelum penyalinan, dan hasilnya OK untuk 9 file. Dua file baru (`launch_rendezvous.{h,c}`) tidak punya versi lama.
+- File potongan ini disalin. `diff -rq` antara salinan kerja dan live (di luar `.git`, `lab-output`, `__pycache__` dan `.vscode`) tidak menunjukkan perbedaan.
+- Gate dijalankan ulang di live `lapisid`, cabang `p7c-step4-npt-design-b`.
+- Scan privasi atas 4708 baris yang ditambahkan, termasuk kedua file baru dan bagian PROGRESS ini (hanya hitungan), menemukan 0 UUID, 0 MAC, 0 hex panjang, 0 email dan 0 nama host.
+
+Hasil gate di live:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 188 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |

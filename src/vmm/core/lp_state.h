@@ -79,7 +79,10 @@ lapisid_status lapisid_lp_group_mark_prepared(
     uint64_t control_page_pa);
 
 /* Marks a previously prepared LP active only after its real launch succeeded.
- * The group becomes ACTIVE only when every LP has been marked active. */
+ * The group becomes ACTIVE only when every LP has been marked active. For
+ * SVM, the launch succeeded when lapisid_svm_launch_commit
+ * (vmm/svm/launch_rendezvous.h) marks every LP active, after every LP's
+ * probe exit checked out; nothing else marks an SVM LP active. */
 lapisid_status lapisid_lp_group_mark_active(
     lapisid_lp_group *group, uint32_t logical_processor_index);
 
@@ -98,7 +101,10 @@ lapisid_status lapisid_lp_group_fail(
  * cleanup of it succeeds, also across retries. The callback supplies backend
  * operations; this state machine itself has no IPI, rendezvous, VMXOFF or
  * processor-state functionality. A runtime launcher must provide those
- * operations and its all-LP synchronization separately. */
+ * operations and its all-LP synchronization separately; for SVM the
+ * rendezvous and the cleanup callback's preconditions are
+ * vmm/svm/launch_rendezvous.h's (lapisid_svm_launch_abort and
+ * lapisid_svm_launch_cleanup_check). */
 lapisid_status lapisid_lp_group_rollback(
     lapisid_lp_group *group, lapisid_lp_cleanup_fn cleanup, void *context);
 

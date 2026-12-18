@@ -25,6 +25,7 @@ for src in \
     vmm/svm/svm_capability.c \
     vmm/svm/vmcb.c \
     vmm/svm/permission_maps.c \
+    vmm/svm/launch_rendezvous.c \
     vmm/svm/npt_space.c \
     vmm/svm/mtrr_map.c \
     vmm/svm/npt_regions.c \

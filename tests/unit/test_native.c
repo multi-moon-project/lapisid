@@ -16,6 +16,7 @@
 #include "../../src/vmm/svm/memory_zones.h"
 #include "../../src/vmm/svm/npt_sources.h"
 #include "../../src/vmm/svm/permission_maps.h"
+#include "../../src/vmm/svm/launch_rendezvous.h"
 #include "../../src/vmm/vmexit/dispatch_policy.h"
 #include "../../src/vmm/vmexit/latency_policy.h"
 #include "../../src/tpm/identity_mediator/tpm_command_policy.h"
@@ -16465,6 +16466,2773 @@ static int test_npt_sources(void)
     return 0;
 }
 
+/* The design B launch rendezvous (launch_rendezvous.h, docs/18 section
+ * 23) over the launch fixture's two LPs: epoch 01020304h, the probe at
+ * 7000h (RAM, READ|WRITE|EXECUTE) in a page of its own filled with CCh,
+ * three slots (one beyond the two LPs), 4096 slots for the largest group,
+ * and the fixture's VMCBs, LP records, host PAT and permission maps. */
+#define RV_EPOCH UINT32_C(0x01020304)
+#define RV_RIP UINT64_C(0x7000)
+#define RV_PROBE_FILL 0xcc
+#define RV_SENTINEL 0xa5
+#define RV_INVALID_VARIANTS 11u
+static lapisid_svm_launch_slot launch_slots[3];
+static lapisid_svm_launch_slot launch_many_slots[LAPISID_LP_MAX_COUNT];
+static uint8_t launch_probe_page[4096];
+static lapisid_svm_launch_rendezvous launch_rv;
+static lapisid_svm_msrpm launch_msrpm;
+static lapisid_svm_iopm launch_iopm;
+static const lapisid_svm_launch_exit rv_probe_exit = {
+    UINT64_C(0x81), 0, UINT64_C(0x7000), UINT64_C(0x7003)
+};
+/* What rv_save keeps: the fixture's VMCBs, the rendezvous, its slots, the
+ * first 40 of launch_many_slots (scratch memory for some cases), the probe
+ * page, a group and the fixture's LP records. */
+static struct {
+    lapisid_vmcb vmcbs[2];
+    lapisid_svm_launch_rendezvous rv;
+    lapisid_svm_launch_slot slots[3];
+    lapisid_svm_launch_slot many[40];
+    uint8_t probe[4096];
+    lapisid_lp_group group;
+    lapisid_lp_state states[2];
+} rv_before;
+
+static uint64_t rv_word(uint32_t code)
+{
+    return LAPISID_SVM_LAUNCH_WORD(RV_EPOCH, code);
+}
+
+static uint64_t rv_seal(uint32_t lp, uint32_t kind)
+{
+    return LAPISID_SVM_LAUNCH_SEAL(RV_EPOCH, lp, kind);
+}
+
+static uint64_t rv_vmcb_pa(uint32_t lp)
+{
+    return UINT64_C(0x08020000) + UINT64_C(0x1000) * lp;
+}
+
+/* launch_rv over count of slots, the probe at rip in the probe page,
+ * which is filled with RV_PROBE_FILL first. */
+static int rv_init(lapisid_svm_launch_slot *slots, uint32_t count,
+                   uint64_t rip)
+{
+    memset(launch_probe_page, RV_PROBE_FILL, sizeof(launch_probe_page));
+    REQUIRE(lapisid_svm_launch_initialize(&launch_rv, slots, count, RV_EPOCH,
+            &launch_probe_page[rip & 0xfffu], rip, launch_pat) ==
+            LAPISID_STATUS_OK);
+    return 0;
+}
+
+/* The payload LP lp reports with kind in these tests: PREPARED and
+ * ENTERED its VMCB, PREPARE_FAILED UNSUPPORTED, ENTRY_FAILED AUDIT_REQUIRED
+ * with its VMCB and a shutdown exit, CLEANUP_FAILED AUDIT_REQUIRED, ENTERED
+ * the probe's exit; zero otherwise. */
+static void rv_payload(uint32_t lp, uint32_t kind, uint32_t *status,
+                       uint64_t *vmcb_pa, lapisid_svm_launch_exit *exit)
+{
+    memset(exit, 0, sizeof(*exit));
+    *status = LAPISID_STATUS_OK;
+    *vmcb_pa = 0;
+    if (kind == LAPISID_SVM_LAUNCH_KIND_PREPARED ||
+        kind == LAPISID_SVM_LAUNCH_KIND_ENTERED ||
+        kind == LAPISID_SVM_LAUNCH_KIND_ENTRY_FAILED)
+        *vmcb_pa = rv_vmcb_pa(lp);
+    if (kind == LAPISID_SVM_LAUNCH_KIND_PREPARE_FAILED)
+        *status = LAPISID_STATUS_UNSUPPORTED;
+    if (kind == LAPISID_SVM_LAUNCH_KIND_ENTRY_FAILED ||
+        kind == LAPISID_SVM_LAUNCH_KIND_CLEANUP_FAILED)
+        *status = LAPISID_STATUS_AUDIT_REQUIRED;
+    if (kind == LAPISID_SVM_LAUNCH_KIND_ENTERED)
+        *exit = rv_probe_exit;
+    if (kind == LAPISID_SVM_LAUNCH_KIND_ENTRY_FAILED) {
+        exit->exit_code = UINT64_C(0x7f);
+        exit->guest_rip = RV_RIP;
+    }
+}
+
+/* Writes slot lp of launch_rv as kind with that payload, both seals
+ * included, as the LP's publish would leave it. */
+static void rv_write(uint32_t lp, uint32_t kind)
+{
+    lapisid_svm_launch_slot *slot = &launch_rv.slots[lp];
+    rv_payload(lp, kind, &slot->status, &slot->vmcb_pa, &slot->exit);
+    slot->reserved = 0;
+    slot->seal_head = rv_seal(lp, kind);
+    slot->seal_tail = slot->seal_head;
+}
+
+/* Seals slot lp at both ends with seal, leaving its payload. */
+static void rv_seal_both(uint32_t lp, uint64_t seal)
+{
+    launch_rv.slots[lp].seal_head = seal;
+    launch_rv.slots[lp].seal_tail = seal;
+}
+
+static int rv_has_exit(uint32_t kind)
+{
+    return kind == LAPISID_SVM_LAUNCH_KIND_ENTERED ||
+        kind == LAPISID_SVM_LAUNCH_KIND_ENTRY_FAILED;
+}
+
+/* LP lp publishes kind with that payload. */
+static lapisid_status rv_publish(uint32_t lp, uint32_t kind)
+{
+    lapisid_svm_launch_exit exit;
+    uint32_t status;
+    uint64_t vmcb_pa;
+    rv_payload(lp, kind, &status, &vmcb_pa, &exit);
+    return lapisid_svm_launch_publish(&launch_rv, lp,
+            (lapisid_svm_launch_kind)kind, (lapisid_status)status, vmcb_pa,
+            rv_has_exit(kind) ? &exit : (const lapisid_svm_launch_exit *)0);
+}
+
+/* Slot lp holds exactly kind with that payload. */
+static int rv_slot_is(uint32_t lp, uint32_t kind)
+{
+    const lapisid_svm_launch_slot *slot = &launch_rv.slots[lp];
+    lapisid_svm_launch_exit exit;
+    uint32_t status;
+    uint64_t vmcb_pa;
+    rv_payload(lp, kind, &status, &vmcb_pa, &exit);
+    REQUIRE(slot->seal_head == rv_seal(lp, kind) &&
+            slot->seal_tail == rv_seal(lp, kind));
+    REQUIRE(slot->status == status && slot->reserved == 0 &&
+            slot->vmcb_pa == vmcb_pa);
+    REQUIRE(slot->exit.exit_code == exit.exit_code &&
+            slot->exit.exit_int_info == exit.exit_int_info &&
+            slot->exit.guest_rip == exit.guest_rip &&
+            slot->exit.next_rip == exit.next_rip);
+    return 0;
+}
+
+static void rv_save(const lapisid_lp_group *group)
+{
+    memcpy(rv_before.vmcbs, launch_vmcbs, sizeof(launch_vmcbs));
+    memcpy(&rv_before.rv, &launch_rv, sizeof(launch_rv));
+    memcpy(rv_before.slots, launch_slots, sizeof(launch_slots));
+    memcpy(rv_before.many, launch_many_slots, sizeof(rv_before.many));
+    memcpy(rv_before.probe, launch_probe_page, sizeof(launch_probe_page));
+    if (group != (const lapisid_lp_group *)0)
+        memcpy(&rv_before.group, group, sizeof(*group));
+    memcpy(rv_before.states, launch_states, sizeof(launch_states));
+}
+
+/* Since rv_save nothing changed, but in group, when recorded is not OK, the
+ * failure record: failed_lp and recorded with the group ROLLBACK_REQUIRED,
+ * unless it had failed before and keeps its first failure. */
+static int rv_after(const lapisid_lp_group *group, lapisid_status recorded,
+                    uint32_t failed_lp)
+{
+    if (group != (const lapisid_lp_group *)0) {
+        lapisid_lp_group expected;
+        memcpy(&expected, &rv_before.group, sizeof(expected));
+        if (recorded != LAPISID_STATUS_OK &&
+            expected.phase == LAPISID_LP_GROUP_PREPARING) {
+            expected.phase = LAPISID_LP_GROUP_ROLLBACK_REQUIRED;
+            expected.failed_logical_processor = failed_lp;
+            expected.launch_failure = recorded;
+        }
+        REQUIRE(memcmp(group, &expected, sizeof(expected)) == 0);
+    }
+    REQUIRE(memcmp(rv_before.vmcbs, launch_vmcbs, sizeof(launch_vmcbs)) == 0);
+    REQUIRE(memcmp(&rv_before.rv, &launch_rv, sizeof(launch_rv)) == 0);
+    REQUIRE(memcmp(rv_before.slots, launch_slots, sizeof(launch_slots)) == 0);
+    REQUIRE(memcmp(rv_before.many, launch_many_slots,
+                   sizeof(rv_before.many)) == 0);
+    REQUIRE(memcmp(rv_before.probe, launch_probe_page,
+                   sizeof(launch_probe_page)) == 0);
+    REQUIRE(memcmp(rv_before.states, launch_states,
+                   sizeof(launch_states)) == 0);
+    return 0;
+}
+
+/* A copy of launch_rv that initialize could not have written, in one way
+ * per variant: no slots, slots 8 bytes off, LP count 0 or 4097, epoch 0,
+ * no probe bytes, the probe RIP below the minimum (at a page offset the
+ * probe fits at), above the maximum or two bytes before a page end, and a
+ * PAT byte of 02h or 08h. */
+static void rv_invalid(uint32_t variant, lapisid_svm_launch_rendezvous *copy)
+{
+    memcpy(copy, &launch_rv, sizeof(*copy));
+    if (variant == 0u)
+        copy->slots = (lapisid_svm_launch_slot *)0;
+    else if (variant == 1u)
+        copy->slots = (lapisid_svm_launch_slot *)(void *)
+            ((uint8_t *)launch_rv.slots + 8);
+    else if (variant == 2u)
+        copy->logical_processor_count = 0;
+    else if (variant == 3u)
+        copy->logical_processor_count = LAPISID_LP_MAX_COUNT + 1u;
+    else if (variant == 4u)
+        copy->epoch = 0;
+    else if (variant == 5u)
+        copy->probe_code = (uint8_t *)0;
+    else if (variant == 6u)
+        copy->probe_rip = UINT64_C(0xffd);
+    else if (variant == 7u)
+        copy->probe_rip = UINT64_C(0xfffffffd);
+    else if (variant == 8u)
+        copy->probe_rip = UINT64_C(0x7ffe);
+    else if (variant == 9u)
+        copy->host_pat = (launch_pat & ~UINT64_C(0xff00)) | UINT64_C(0x0200);
+    else
+        copy->host_pat = (launch_pat & ~UINT64_C(0xff)) | UINT64_C(0x08);
+}
+
+/* A rendezvous and a slot array at offset bytes into launch_many_slots,
+ * the scratch memory of the overlap cases. */
+static lapisid_svm_launch_rendezvous *rv_scratch_rv(uint32_t offset)
+{
+    return (lapisid_svm_launch_rendezvous *)(void *)
+        ((uint8_t *)launch_many_slots + offset);
+}
+
+static lapisid_svm_launch_slot *rv_scratch_slots(uint32_t offset)
+{
+    return (lapisid_svm_launch_slot *)(void *)
+        ((uint8_t *)launch_many_slots + offset);
+}
+
+static void *rv_scratch_at(uint32_t offset)
+{
+    return (void *)((uint8_t *)launch_many_slots + offset);
+}
+
+/* A rendezvous at byte 1024 of the scratch memory over two slots at byte
+ * 2048, for placing a caller's output on either side of it; NULL if
+ * initialize refuses. */
+static lapisid_svm_launch_rendezvous *rv_scratch(void)
+{
+    lapisid_svm_launch_rendezvous *rv = rv_scratch_rv(1024);
+    if (lapisid_svm_launch_initialize(rv, rv_scratch_slots(2048), 2,
+            RV_EPOCH, launch_probe_page, RV_RIP, launch_pat) !=
+        LAPISID_STATUS_OK)
+        return (lapisid_svm_launch_rendezvous *)0;
+    return rv;
+}
+
+static int test_svm_launch_layout(void)
+{
+    static const uint32_t codes[4] = {
+        LAPISID_SVM_LAUNCH_WORD_COLLECTING, LAPISID_SVM_LAUNCH_WORD_RELEASE,
+        LAPISID_SVM_LAUNCH_WORD_COMMIT, LAPISID_SVM_LAUNCH_WORD_ABORT
+    };
+    static const uint32_t distances[6] = {4, 4, 8, 8, 4, 4};
+    uint32_t i;
+    uint32_t j;
+    uint32_t k = 0;
+    REQUIRE(sizeof(lapisid_svm_launch_exit) == 32 &&
+            offsetof(lapisid_svm_launch_exit, exit_code) == 0x00 &&
+            offsetof(lapisid_svm_launch_exit, exit_int_info) == 0x08 &&
+            offsetof(lapisid_svm_launch_exit, guest_rip) == 0x10 &&
+            offsetof(lapisid_svm_launch_exit, next_rip) == 0x18);
+    REQUIRE(sizeof(lapisid_svm_launch_slot) == 64 &&
+            _Alignof(lapisid_svm_launch_slot) == 64 &&
+            offsetof(lapisid_svm_launch_slot, seal_head) == 0x00 &&
+            offsetof(lapisid_svm_launch_slot, status) == 0x08 &&
+            offsetof(lapisid_svm_launch_slot, reserved) == 0x0c &&
+            offsetof(lapisid_svm_launch_slot, vmcb_pa) == 0x10 &&
+            offsetof(lapisid_svm_launch_slot, exit) == 0x18 &&
+            offsetof(lapisid_svm_launch_slot, seal_tail) == 0x38);
+    REQUIRE(sizeof(lapisid_svm_launch_rendezvous) == 48 &&
+            offsetof(lapisid_svm_launch_rendezvous, slots) == 0x00 &&
+            offsetof(lapisid_svm_launch_rendezvous, decision) == 0x08 &&
+            offsetof(lapisid_svm_launch_rendezvous, probe_code) == 0x10 &&
+            offsetof(lapisid_svm_launch_rendezvous, probe_rip) == 0x18 &&
+            offsetof(lapisid_svm_launch_rendezvous, host_pat) == 0x20 &&
+            offsetof(lapisid_svm_launch_rendezvous,
+                     logical_processor_count) == 0x28 &&
+            offsetof(lapisid_svm_launch_rendezvous, epoch) == 0x2c);
+    REQUIRE(sizeof(lapisid_svm_launch_view) == 56 &&
+            offsetof(lapisid_svm_launch_view, exit) == 0x00 &&
+            offsetof(lapisid_svm_launch_view, vmcb_pa) == 0x20 &&
+            offsetof(lapisid_svm_launch_view, kind) == 0x28 &&
+            offsetof(lapisid_svm_launch_view, status) == 0x2c &&
+            offsetof(lapisid_svm_launch_view, verdict) == 0x30 &&
+            offsetof(lapisid_svm_launch_view, reserved) == 0x34);
+    REQUIRE(sizeof(lapisid_svm_launch_progress) == 16 &&
+            offsetof(lapisid_svm_launch_progress, verdict) == 0x0 &&
+            offsetof(lapisid_svm_launch_progress, published_ok) == 0x4 &&
+            offsetof(lapisid_svm_launch_progress,
+                     failed_logical_processor) == 0x8 &&
+            offsetof(lapisid_svm_launch_progress, failure) == 0xc);
+    REQUIRE(sizeof(lapisid_svm_launch_host_view) == 32 &&
+            offsetof(lapisid_svm_launch_host_view, efer) == 0x00 &&
+            offsetof(lapisid_svm_launch_host_view, cr4) == 0x08 &&
+            offsetof(lapisid_svm_launch_host_view, pat) == 0x10 &&
+            offsetof(lapisid_svm_launch_host_view, vm_hsave_pa) == 0x18);
+    REQUIRE(LAPISID_SVM_LAUNCH_SEAL(UINT32_C(0x01020304), 4095u, 7u) ==
+            UINT64_C(0x01020304000fff07) &&
+            LAPISID_SVM_LAUNCH_SEAL(UINT32_C(0xffffffff), 0u, 1u) ==
+            UINT64_C(0xffffffff00000001));
+    REQUIRE(LAPISID_SVM_LAUNCH_WORD(1u, 0x3cu) ==
+            UINT64_C(0x000000010000003c) &&
+            LAPISID_SVM_LAUNCH_WORD(UINT32_C(0xffffffff), 0xc3u) ==
+            UINT64_C(0xffffffff000000c3));
+    REQUIRE(codes[0] == 0x3c && codes[1] == 0x5a && codes[2] == 0xa5 &&
+            codes[3] == 0xc3);
+    for (i = 0; i < 4u; ++i) {
+        for (j = i + 1u; j < 4u; ++j) {
+            uint32_t bits = codes[i] ^ codes[j];
+            uint32_t count = 0;
+            while (bits != 0) {
+                count += bits & 1u;
+                bits >>= 1;
+            }
+            REQUIRE(count == distances[k]);
+            ++k;
+        }
+    }
+    REQUIRE(LAPISID_SVM_LAUNCH_PROBE_RIP_MIN == UINT64_C(0x1000) &&
+            LAPISID_SVM_LAUNCH_PROBE_RIP_MAX == UINT64_C(0xfffffffc) &&
+            LAPISID_SVM_LAUNCH_PROBE_OFFSET_MAX == UINT64_C(0xffd) &&
+            LAPISID_SVM_EXIT_VMMCALL == UINT64_C(0x81) &&
+            LAPISID_SVM_EXITINTINFO_VALID == UINT64_C(0x80000000) &&
+            LAPISID_SVM_LAUNCH_PA_LIMIT == UINT64_C(0x0010000000000000) &&
+            LAPISID_EFER_NXE == UINT64_C(0x800) &&
+            LAPISID_CR4_LA57 == UINT64_C(0x1000));
+    REQUIRE(LAPISID_SVM_LAUNCH_KIND_EMPTY == 1 &&
+            LAPISID_SVM_LAUNCH_KIND_PREPARED == 2 &&
+            LAPISID_SVM_LAUNCH_KIND_PREPARE_FAILED == 3 &&
+            LAPISID_SVM_LAUNCH_KIND_ENTERED == 4 &&
+            LAPISID_SVM_LAUNCH_KIND_ENTRY_FAILED == 5 &&
+            LAPISID_SVM_LAUNCH_KIND_CLEANED == 6 &&
+            LAPISID_SVM_LAUNCH_KIND_CLEANUP_FAILED == 7);
+    REQUIRE(LAPISID_SVM_LAUNCH_STAGE_PREPARE == 1 &&
+            LAPISID_SVM_LAUNCH_STAGE_ENTRY == 2 &&
+            LAPISID_SVM_LAUNCH_STAGE_CLEANED == 3 &&
+            LAPISID_SVM_LAUNCH_SLOT_UNPUBLISHED == 1 &&
+            LAPISID_SVM_LAUNCH_SLOT_PUBLISHED_OK == 2 &&
+            LAPISID_SVM_LAUNCH_SLOT_PUBLISHED_FAILED == 3 &&
+            LAPISID_SVM_LAUNCH_SLOT_MALFORMED == 4);
+    REQUIRE(LAPISID_SVM_LAUNCH_WAIT_CONTINUE == 1 &&
+            LAPISID_SVM_LAUNCH_WAIT_COMPLETE == 2 &&
+            LAPISID_SVM_LAUNCH_WAIT_EXPIRED == 3 &&
+            LAPISID_SVM_LAUNCH_WAIT_FAILED == 4 &&
+            LAPISID_SVM_LAUNCH_AT_RELEASE == 1 &&
+            LAPISID_SVM_LAUNCH_AT_COMMIT == 2 &&
+            LAPISID_SVM_LAUNCH_AT_ABORT == 3 &&
+            LAPISID_SVM_LAUNCH_ACT_WAIT == 1 &&
+            LAPISID_SVM_LAUNCH_ACT_PROCEED == 2 &&
+            LAPISID_SVM_LAUNCH_ACT_ABORT == 3);
+    return 0;
+}
+
+/* initialize refuses these arguments and writes nothing. */
+static int rv_init_refused(lapisid_svm_launch_rendezvous *rv,
+                           lapisid_svm_launch_slot *slots, uint32_t count,
+                           uint32_t epoch, uint8_t *probe, uint64_t rip,
+                           uint64_t pat)
+{
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_initialize(rv, slots, count, epoch, probe, rip,
+            pat) == LAPISID_STATUS_INVALID_ARGUMENT);
+    return rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK, 0);
+}
+
+static int rv_init_accepted(lapisid_svm_launch_rendezvous *rv,
+                            lapisid_svm_launch_slot *slots, uint32_t count,
+                            uint8_t *probe, uint64_t rip, uint64_t pat)
+{
+    REQUIRE(lapisid_svm_launch_initialize(rv, slots, count, RV_EPOCH, probe,
+            rip, pat) == LAPISID_STATUS_OK);
+    REQUIRE(rv->slots == slots && rv->probe_code == probe &&
+            rv->probe_rip == rip && rv->host_pat == pat &&
+            rv->logical_processor_count == count && rv->epoch == RV_EPOCH &&
+            rv->decision == UINT64_C(0x010203040000003c));
+    return 0;
+}
+
+static int test_svm_launch_initialize(void)
+{
+    /* Below the minimum with a page offset the probe fits at (0 and
+     * FFDh), its bytes across a page end (FFFh, 1FFEh) and above the
+     * maximum (FFFF_FFFDh, 1_0000_0000h). */
+    static const uint64_t bad_rips[6] = {
+        UINT64_C(0x0), UINT64_C(0xffd), UINT64_C(0xfff), UINT64_C(0x1ffe),
+        UINT64_C(0xfffffffd), UINT64_C(0x100000000)
+    };
+    static const uint64_t good_rips[3] = {
+        UINT64_C(0x1000), UINT64_C(0x1ffd), UINT64_C(0xfffffffc)
+    };
+    static const uint8_t bad_types[4] = {0x02, 0x03, 0x08, 0x86};
+    static const uint8_t good_types[6] = {0x00, 0x01, 0x04, 0x05, 0x06, 0x07};
+    lapisid_svm_launch_rendezvous *const rv = &launch_rv;
+    uint8_t *const probe = launch_probe_page;
+    uint8_t *const scratch = (uint8_t *)launch_many_slots;
+    uint32_t i;
+    uint32_t j;
+    memset(launch_slots, RV_SENTINEL, sizeof(launch_slots));
+    memset(&launch_rv, RV_SENTINEL, sizeof(launch_rv));
+    memset(launch_many_slots, 0, sizeof(launch_many_slots));
+    memset(launch_probe_page, RV_PROBE_FILL, sizeof(launch_probe_page));
+    /* Each refusal, in the order section 23.5 gives, writes nothing. */
+    REQUIRE(rv_init_refused((lapisid_svm_launch_rendezvous *)0, launch_slots,
+            2, RV_EPOCH, probe, RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv, (lapisid_svm_launch_slot *)0, 2, RV_EPOCH,
+            probe, RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv, launch_slots, 2, RV_EPOCH, (uint8_t *)0,
+            RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv, launch_slots, 0, RV_EPOCH, probe, RV_RIP,
+            launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv, launch_many_slots, LAPISID_LP_MAX_COUNT + 1u,
+            RV_EPOCH, probe, RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv, launch_slots, 2, 0, probe, RV_RIP,
+            launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv, (lapisid_svm_launch_slot *)(void *)
+            ((uint8_t *)launch_slots + 8), 2, RV_EPOCH, probe, RV_RIP,
+            launch_pat) == 0);
+    for (i = 0; i < 6u; ++i)
+        REQUIRE(rv_init_refused(rv, launch_slots, 2, RV_EPOCH,
+                &probe[bad_rips[i] & 0xfffu], bad_rips[i], launch_pat) == 0);
+    for (i = 0; i < 8u; ++i) {
+        for (j = 0; j < 4u; ++j) {
+            const uint64_t pat = (launch_pat & ~(UINT64_C(0xff) << (8u * i))) |
+                ((uint64_t)bad_types[j] << (8u * i));
+            REQUIRE(rv_init_refused(rv, launch_slots, 2, RV_EPOCH, probe,
+                    RV_RIP, pat) == 0);
+        }
+    }
+    REQUIRE(rv_init_refused(rv, launch_slots, 2, RV_EPOCH, probe, RV_RIP,
+            ~UINT64_C(0)) == 0);
+    /* Overlaps among the slot array, *rv and the probe bytes, at either
+     * end, and the adjacent placements, which are accepted. */
+    REQUIRE(rv_init_refused((lapisid_svm_launch_rendezvous *)(void *)
+            &launch_slots[1], launch_slots, 2, RV_EPOCH, probe, RV_RIP,
+            launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv_scratch_rv(1016), rv_scratch_slots(896), 2,
+            RV_EPOCH, probe, RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_accepted(rv_scratch_rv(1024), rv_scratch_slots(896), 2,
+            probe, RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv_scratch_rv(1048), rv_scratch_slots(1088), 2,
+            RV_EPOCH, probe, RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_accepted(rv_scratch_rv(1040), rv_scratch_slots(1088), 2,
+            probe, RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv, launch_slots, 2, RV_EPOCH,
+            (uint8_t *)&launch_slots[0] + 61, RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv, launch_slots, 2, RV_EPOCH,
+            (uint8_t *)&launch_slots[2] - 1, RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_accepted(rv, launch_slots, 2, (uint8_t *)&launch_slots[2],
+            RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv, rv_scratch_slots(2048), 1, RV_EPOCH,
+            &scratch[2046], RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_accepted(rv, rv_scratch_slots(2048), 1, &scratch[2045],
+            RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv_scratch_rv(1024), launch_slots, 2, RV_EPOCH,
+            &scratch[1024 + 47], RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_accepted(rv_scratch_rv(1024), launch_slots, 2,
+            &scratch[1024 + 48], RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_refused(rv_scratch_rv(1024), launch_slots, 2, RV_EPOCH,
+            &scratch[1022], RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_accepted(rv_scratch_rv(1024), launch_slots, 2,
+            &scratch[1021], RV_RIP, launch_pat) == 0);
+    REQUIRE(rv_init_accepted((lapisid_svm_launch_rendezvous *)(void *)
+            &launch_slots[2], launch_slots, 2, probe, RV_RIP,
+            launch_pat) == 0);
+    /* The accepted probe placements and memory types. */
+    for (i = 0; i < 3u; ++i)
+        REQUIRE(rv_init_accepted(rv, launch_slots, 2,
+                &probe[good_rips[i] & 0xfffu], good_rips[i], launch_pat) == 0);
+    for (i = 0; i < 6u; ++i)
+        REQUIRE(rv_init_accepted(rv, launch_slots, 2, probe, RV_RIP,
+                UINT64_C(0x0101010101010101) * (uint64_t)good_types[i]) == 0);
+    REQUIRE(rv_init_accepted(rv, launch_many_slots, LAPISID_LP_MAX_COUNT,
+            probe, RV_RIP, launch_pat) == 0);
+    /* The fixture's: both slots EMPTY with a zero payload, the slot beyond
+     * them and the probe page untouched. */
+    memset(launch_slots, RV_SENTINEL, sizeof(launch_slots));
+    memset(launch_probe_page, RV_PROBE_FILL, sizeof(launch_probe_page));
+    REQUIRE(rv_init_accepted(rv, launch_slots, 2, probe, RV_RIP,
+            launch_pat) == 0);
+    REQUIRE(launch_slots[0].seal_head == UINT64_C(0x0102030400000001) &&
+            launch_slots[0].seal_tail == UINT64_C(0x0102030400000001) &&
+            launch_slots[1].seal_head == UINT64_C(0x0102030400000101) &&
+            launch_slots[1].seal_tail == UINT64_C(0x0102030400000101));
+    REQUIRE(rv_slot_is(0, LAPISID_SVM_LAUNCH_KIND_EMPTY) == 0 &&
+            rv_slot_is(1, LAPISID_SVM_LAUNCH_KIND_EMPTY) == 0);
+    REQUIRE(sources_bytes_are(&launch_slots[2], sizeof(launch_slots[2]),
+                              RV_SENTINEL));
+    REQUIRE(sources_bytes_are(launch_probe_page, sizeof(launch_probe_page),
+                              RV_PROBE_FILL));
+    return 0;
+}
+
+/* publish with these arguments returns status; a refusal writes
+ * nothing. */
+static int rv_publish_is(uint32_t lp, uint32_t kind, uint32_t status,
+                         uint64_t vmcb_pa,
+                         const lapisid_svm_launch_exit *exit,
+                         lapisid_status expected)
+{
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_publish(&launch_rv, lp,
+            (lapisid_svm_launch_kind)kind, (lapisid_status)status, vmcb_pa,
+            exit) == expected);
+    if (expected != LAPISID_STATUS_OK)
+        return rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK, 0);
+    return 0;
+}
+
+static int test_svm_launch_publish(void)
+{
+    /* allowed[previous - 1][kind - 2]: PREPARED, PREPARE_FAILED, ENTERED,
+     * ENTRY_FAILED, CLEANED, CLEANUP_FAILED. */
+    static const uint8_t allowed[7][6] = {
+        {1, 1, 0, 0, 1, 1}, /* EMPTY */
+        {0, 0, 1, 1, 1, 1}, /* PREPARED */
+        {0, 0, 0, 0, 1, 1}, /* PREPARE_FAILED */
+        {0, 0, 0, 0, 1, 1}, /* ENTERED */
+        {0, 0, 0, 0, 1, 1}, /* ENTRY_FAILED */
+        {0, 0, 0, 0, 0, 0}, /* CLEANED */
+        {0, 0, 0, 0, 0, 0}  /* CLEANUP_FAILED */
+    };
+    /* A payload that breaks one rule of its kind (section 23.5). */
+    typedef struct {
+        uint32_t kind;
+        uint32_t status;
+        uint64_t vmcb_pa;
+        uint32_t with_exit;
+        lapisid_svm_launch_exit exit;
+    } bad_payload;
+    static const bad_payload bad[] = {
+        {2, 1, 0x08020000, 0, {0, 0, 0, 0}},
+        {2, 0, 0, 0, {0, 0, 0, 0}},
+        {2, 0, 0x08020001, 0, {0, 0, 0, 0}},
+        {2, 0, UINT64_C(0x0010000000000000), 0, {0, 0, 0, 0}},
+        {2, 0, 0x08020000, 1, {0, 0, 0, 0}},
+        {3, 0, 0, 0, {0, 0, 0, 0}},
+        {3, 2, 0, 0, {0, 0, 0, 0}},
+        {3, 5, 0, 0, {0, 0, 0, 0}},
+        {3, 6, 0, 0, {0, 0, 0, 0}},
+        {3, 3, 0x08020000, 0, {0, 0, 0, 0}},
+        {3, 3, 0, 1, {0, 0, 0, 0}},
+        {4, 1, 0x08020000, 1, {0x81, 0, 0x7000, 0x7003}},
+        {4, 0, 0, 1, {0x81, 0, 0x7000, 0x7003}},
+        {4, 0, 0x08020001, 1, {0x81, 0, 0x7000, 0x7003}},
+        {4, 0, UINT64_C(0x0010000000000000), 1, {0x81, 0, 0x7000, 0x7003}},
+        {4, 0, 0x08020000, 0, {0, 0, 0, 0}},
+        {4, 0, 0x08020000, 1, {0x80, 0, 0x7000, 0x7003}},
+        {4, 0, 0x08020000, 1, {UINT64_C(0x100000081), 0, 0x7000, 0x7003}},
+        {4, 0, 0x08020000, 1, {~UINT64_C(0), 0, 0x7000, 0x7003}},
+        {4, 0, 0x08020000, 1, {0x81, 0x80000000, 0x7000, 0x7003}},
+        {4, 0, 0x08020000, 1, {0x81, 0, 0x7001, 0x7003}},
+        {4, 0, 0x08020000, 1, {0x81, 0, 0x7000, 0x7002}},
+        {4, 0, 0x08020000, 1, {0x81, 0, 0x7000, 0x7004}},
+        {5, 0, 0x08020000, 1, {0x7f, 0, 0x7000, 0}},
+        {5, 2, 0x08020000, 1, {0x7f, 0, 0x7000, 0}},
+        {5, 5, 0x08020000, 1, {0x7f, 0, 0x7000, 0}},
+        {5, 4, 0, 1, {0x7f, 0, 0x7000, 0}},
+        {5, 4, 0x08020001, 1, {0x7f, 0, 0x7000, 0}},
+        {5, 4, UINT64_C(0x0010000000000000), 1, {0x7f, 0, 0x7000, 0}},
+        {5, 4, 0x08020000, 0, {0, 0, 0, 0}},
+        {6, 1, 0, 0, {0, 0, 0, 0}},
+        {6, 0, 0x08020000, 0, {0, 0, 0, 0}},
+        {6, 0, 0, 1, {0, 0, 0, 0}},
+        {7, 0, 0, 0, {0, 0, 0, 0}},
+        {7, 2, 0, 0, {0, 0, 0, 0}},
+        {7, 5, 0, 0, {0, 0, 0, 0}},
+        {7, 4, 0x08020000, 0, {0, 0, 0, 0}},
+        {7, 4, 0, 1, {0, 0, 0, 0}},
+        /* Aligned to 2 KBytes but not to 4 KBytes. */
+        {2, 0, 0x08020800, 0, {0, 0, 0, 0}},
+        {4, 0, 0x08020800, 1, {0x81, 0, 0x7000, 0x7003}},
+        {5, 4, 0x08020800, 1, {0x7f, 0, 0x7000, 0}}
+    };
+    static const lapisid_svm_launch_exit accepted_exits[3] = {
+        {0x81, 2, 0x7000, 0x7003},
+        {0x81, UINT64_C(0xffffffff7fffffff), 0x7000, 0x7003},
+        {0x7f, 0x80000b0d, 0x7001, 0}
+    };
+    lapisid_svm_launch_rendezvous copy;
+    uint32_t previous;
+    uint32_t kind;
+    uint32_t i;
+    /* The exact image of every kind, along each path. */
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    REQUIRE(rv_publish(0, LAPISID_SVM_LAUNCH_KIND_PREPARED) ==
+            LAPISID_STATUS_OK && rv_slot_is(0, 2) == 0);
+    REQUIRE(rv_publish(0, LAPISID_SVM_LAUNCH_KIND_ENTERED) ==
+            LAPISID_STATUS_OK && rv_slot_is(0, 4) == 0);
+    REQUIRE(rv_publish(0, LAPISID_SVM_LAUNCH_KIND_CLEANED) ==
+            LAPISID_STATUS_OK && rv_slot_is(0, 6) == 0);
+    REQUIRE(rv_publish(1, LAPISID_SVM_LAUNCH_KIND_PREPARE_FAILED) ==
+            LAPISID_STATUS_OK && rv_slot_is(1, 3) == 0);
+    REQUIRE(rv_publish(1, LAPISID_SVM_LAUNCH_KIND_CLEANUP_FAILED) ==
+            LAPISID_STATUS_OK && rv_slot_is(1, 7) == 0);
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    REQUIRE(rv_publish(1, LAPISID_SVM_LAUNCH_KIND_PREPARED) ==
+            LAPISID_STATUS_OK && rv_slot_is(1, 2) == 0);
+    REQUIRE(rv_publish(1, LAPISID_SVM_LAUNCH_KIND_ENTRY_FAILED) ==
+            LAPISID_STATUS_OK && rv_slot_is(1, 5) == 0 &&
+            rv_slot_is(0, 1) == 0);
+    /* Every edge of the predecessor table on LP 1. */
+    for (previous = 1; previous <= 7u; ++previous) {
+        for (kind = 2; kind <= 7u; ++kind) {
+            REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+            rv_write(1, previous);
+            rv_save((const lapisid_lp_group *)0);
+            if (allowed[previous - 1u][kind - 2u] != 0) {
+                REQUIRE(rv_publish(1, kind) == LAPISID_STATUS_OK);
+                REQUIRE(rv_slot_is(1, kind) == 0 && rv_slot_is(0, 1) == 0);
+            } else {
+                REQUIRE(rv_publish(1, kind) == LAPISID_STATUS_AUDIT_REQUIRED);
+                REQUIRE(rv_after((const lapisid_lp_group *)0,
+                                 LAPISID_STATUS_OK, 0) == 0);
+            }
+        }
+    }
+    /* Every payload rule, from a slot the kind may follow. */
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+        if (bad[i].kind >= LAPISID_SVM_LAUNCH_KIND_ENTERED)
+            rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARED);
+        REQUIRE(rv_publish_is(0, bad[i].kind, bad[i].status, bad[i].vmcb_pa,
+                bad[i].with_exit != 0 ? &bad[i].exit :
+                (const lapisid_svm_launch_exit *)0,
+                LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    }
+    for (i = 0; i < 3u; ++i) {
+        REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARED);
+        REQUIRE(rv_publish_is(0, i < 2u ? 4u : 5u, i < 2u ? 0u : 1u,
+                0x08020000, &accepted_exits[i], LAPISID_STATUS_OK) == 0);
+        REQUIRE(launch_slots[0].exit.exit_code ==
+                accepted_exits[i].exit_code &&
+                launch_slots[0].exit.exit_int_info ==
+                accepted_exits[i].exit_int_info &&
+                launch_slots[0].exit.guest_rip ==
+                accepted_exits[i].guest_rip &&
+                launch_slots[0].exit.next_rip == accepted_exits[i].next_rip &&
+                launch_slots[0].status == (i < 2u ? 0u : 1u));
+    }
+    /* Arguments: the kind, the LP, the rendezvous, the exit pointer. */
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    REQUIRE(rv_publish_is(0, 0, 0, 0, (const lapisid_svm_launch_exit *)0,
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    REQUIRE(rv_publish_is(0, 1, 0, 0, (const lapisid_svm_launch_exit *)0,
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    REQUIRE(rv_publish_is(0, 8, 0, 0, (const lapisid_svm_launch_exit *)0,
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    REQUIRE(rv_publish_is(2, 2, 0, 0x08022000,
+            (const lapisid_svm_launch_exit *)0,
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_publish((const lapisid_svm_launch_rendezvous *)0,
+            0, LAPISID_SVM_LAUNCH_KIND_PREPARED, LAPISID_STATUS_OK,
+            0x08020000, (const lapisid_svm_launch_exit *)0) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    for (i = 0; i < RV_INVALID_VARIANTS; ++i) {
+        rv_invalid(i, &copy);
+        REQUIRE(lapisid_svm_launch_publish(&copy, 0,
+                LAPISID_SVM_LAUNCH_KIND_PREPARED, LAPISID_STATUS_OK,
+                0x08020000, (const lapisid_svm_launch_exit *)0) ==
+                LAPISID_STATUS_INVALID_ARGUMENT);
+    }
+    REQUIRE(rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK, 0) == 0);
+    /* The exit inside the slot array or overlapping either end of it, and
+     * adjacent to it, which is accepted. Each refused exit reads as the
+     * probe's, so that only its placement refuses it. */
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARED);
+    memcpy(&launch_slots[1].exit, &rv_probe_exit, sizeof(rv_probe_exit));
+    REQUIRE(rv_publish_is(0, 4, 0, 0x08020000, &launch_slots[1].exit,
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    memcpy((uint8_t *)&launch_slots[2] - 8, &rv_probe_exit,
+           sizeof(rv_probe_exit));
+    REQUIRE(rv_publish_is(0, 4, 0, 0x08020000,
+            (const lapisid_svm_launch_exit *)(const void *)
+            ((const uint8_t *)&launch_slots[2] - 8),
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    memcpy(&launch_slots[2], &rv_probe_exit, sizeof(rv_probe_exit));
+    REQUIRE(rv_publish_is(0, 4, 0, 0x08020000,
+            (const lapisid_svm_launch_exit *)(const void *)&launch_slots[2],
+            LAPISID_STATUS_OK) == 0);
+    REQUIRE(rv_slot_is(0, LAPISID_SVM_LAUNCH_KIND_ENTERED) == 0);
+    REQUIRE(rv_init(&launch_many_slots[1], 2, RV_RIP) == 0);
+    rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARED);
+    memcpy((uint8_t *)&launch_many_slots[1] - 24, &rv_probe_exit,
+           sizeof(rv_probe_exit));
+    REQUIRE(rv_publish_is(0, 4, 0, 0x08020000,
+            (const lapisid_svm_launch_exit *)(const void *)
+            ((const uint8_t *)&launch_many_slots[1] - 24),
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARED);
+    memcpy((uint8_t *)&launch_many_slots[1] - 32, &rv_probe_exit,
+           sizeof(rv_probe_exit));
+    REQUIRE(rv_publish_is(0, 4, 0, 0x08020000,
+            (const lapisid_svm_launch_exit *)(const void *)
+            ((const uint8_t *)&launch_many_slots[1] - 32),
+            LAPISID_STATUS_OK) == 0);
+    REQUIRE(rv_slot_is(0, LAPISID_SVM_LAUNCH_KIND_ENTERED) == 0);
+    /* The own slot: torn, of another epoch, LP or kind (81h included,
+     * whose low bits are EMPTY), or with a payload that does not fit its
+     * kind. */
+    for (i = 0; i < 10u; ++i) {
+        REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+        if (i == 0u)
+            launch_slots[0].seal_tail = rv_seal(0, 2);
+        else if (i == 1u)
+            launch_slots[0].seal_head = rv_seal(0, 2);
+        else if (i == 2u)
+            rv_seal_both(0, LAPISID_SVM_LAUNCH_SEAL(RV_EPOCH - 1u, 0, 1));
+        else if (i == 3u)
+            rv_seal_both(0, rv_seal(1, 1));
+        else if (i == 4u)
+            rv_seal_both(0, rv_seal(0, 1) | (UINT64_C(1) << 20));
+        else if (i == 5u)
+            rv_seal_both(0, rv_seal(0, 0));
+        else if (i == 6u)
+            rv_seal_both(0, rv_seal(0, 8));
+        else if (i == 7u)
+            launch_slots[0].status = LAPISID_STATUS_INVALID_ARGUMENT;
+        else if (i == 8u)
+            launch_slots[0].reserved = 1;
+        else
+            rv_seal_both(0, rv_seal(0, 0x81));
+        REQUIRE(rv_publish_is(0, 2, 0, 0x08020000,
+                (const lapisid_svm_launch_exit *)0,
+                LAPISID_STATUS_AUDIT_REQUIRED) == 0);
+    }
+    /* The payload rules come before the own slot: a payload that breaks
+     * its kind's rule over a slot it may not follow is INVALID_ARGUMENT. */
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    rv_write(0, LAPISID_SVM_LAUNCH_KIND_CLEANED);
+    REQUIRE(rv_publish_is(0, 2, 1, 0x08020000,
+            (const lapisid_svm_launch_exit *)0,
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    return 0;
+}
+
+/* classify of slot lp at stage gives the payload of payload_kind (none for
+ * 0), kind and verdict, and writes nothing else. */
+static int rv_view_is(uint32_t lp, uint32_t stage, uint32_t payload_kind,
+                      uint32_t kind, uint32_t verdict)
+{
+    lapisid_svm_launch_view view;
+    lapisid_svm_launch_exit exit;
+    uint32_t status = 0;
+    uint64_t vmcb_pa = 0;
+    memset(&exit, 0, sizeof(exit));
+    if (payload_kind != 0)
+        rv_payload(lp, payload_kind, &status, &vmcb_pa, &exit);
+    memset(&view, RV_SENTINEL, sizeof(view));
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_classify(&launch_rv, lp,
+            (lapisid_svm_launch_stage)stage, &view) == LAPISID_STATUS_OK);
+    REQUIRE(view.kind == kind && view.verdict == verdict &&
+            view.reserved == 0 && view.status == status &&
+            view.vmcb_pa == vmcb_pa &&
+            view.exit.exit_code == exit.exit_code &&
+            view.exit.exit_int_info == exit.exit_int_info &&
+            view.exit.guest_rip == exit.guest_rip &&
+            view.exit.next_rip == exit.next_rip);
+    return rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK, 0);
+}
+
+/* classify refuses and writes nothing the fixture holds; a view of the
+ * caller's own the caller checks. */
+static int rv_classify_refused(const lapisid_svm_launch_rendezvous *rv,
+                               uint32_t lp, uint32_t stage,
+                               lapisid_svm_launch_view *view)
+{
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_classify(rv, lp,
+            (lapisid_svm_launch_stage)stage, view) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    return rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK, 0);
+}
+
+/* Every payload field of slot lp nonzero, as a torn read may see it. */
+static void rv_scramble(uint32_t lp)
+{
+    lapisid_svm_launch_slot *slot = &launch_rv.slots[lp];
+    slot->status = LAPISID_STATUS_AUDIT_REQUIRED;
+    slot->reserved = 1;
+    slot->vmcb_pa = rv_vmcb_pa(lp);
+    slot->exit.exit_code = UINT64_C(0x7f);
+    slot->exit.exit_int_info = UINT64_C(0x80000b0d);
+    slot->exit.guest_rip = RV_RIP + 1u;
+    slot->exit.next_rip = RV_RIP + 4u;
+}
+
+/* classify of slot 0 at stage gives kind with the verdict MALFORMED. */
+static int rv_malformed_is(uint32_t stage, uint32_t kind)
+{
+    lapisid_svm_launch_view view;
+    REQUIRE(lapisid_svm_launch_classify(&launch_rv, 0,
+            (lapisid_svm_launch_stage)stage, &view) == LAPISID_STATUS_OK);
+    REQUIRE(view.kind == kind &&
+            view.verdict == LAPISID_SVM_LAUNCH_SLOT_MALFORMED);
+    return 0;
+}
+
+static int test_svm_launch_classify(void)
+{
+    /* verdicts[kind - 1][stage - 1] */
+    static const uint32_t verdicts[7][3] = {
+        {1, 4, 1}, {2, 1, 1}, {3, 4, 1}, {4, 2, 1}, {4, 3, 1}, {4, 4, 2},
+        {4, 4, 3}
+    };
+    lapisid_svm_launch_rendezvous copy;
+    lapisid_svm_launch_rendezvous *scratch;
+    lapisid_svm_launch_view view;
+    uint32_t kind;
+    uint32_t stage;
+    uint32_t i;
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    for (kind = 1; kind <= 7u; ++kind) {
+        rv_write(1, kind);
+        for (stage = 1; stage <= 3u; ++stage)
+            REQUIRE(rv_view_is(1, stage, kind, kind,
+                               verdicts[kind - 1u][stage - 1u]) == 0);
+    }
+    for (stage = 1; stage <= 3u; ++stage) {
+        /* Torn either way: UNPUBLISHED with a zero view, whatever the
+         * payload held. */
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_ENTERED);
+        rv_scramble(0);
+        launch_slots[0].seal_tail = rv_seal(0, 2);
+        REQUIRE(rv_view_is(0, stage, 0, 0, 1) == 0);
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_ENTERED);
+        rv_scramble(0);
+        launch_slots[0].seal_head = rv_seal(0, 6);
+        REQUIRE(rv_view_is(0, stage, 0, 0, 1) == 0);
+        /* Malformed seals: kind 0, the payload as read. */
+        for (i = 0; i < 7u; ++i) {
+            const uint64_t prepared = rv_seal(0, 2);
+            const uint64_t seals[7] = {
+                LAPISID_SVM_LAUNCH_SEAL(RV_EPOCH + 1u, 0, 2),
+                LAPISID_SVM_LAUNCH_SEAL(RV_EPOCH - 1u, 0, 2),
+                rv_seal(1, 2), prepared | (UINT64_C(1) << 20),
+                prepared | (UINT64_C(1) << 31), rv_seal(0, 0), rv_seal(0, 8)
+            };
+            rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARED);
+            rv_seal_both(0, seals[i]);
+            REQUIRE(rv_view_is(0, stage, 2, 0, 4) == 0);
+        }
+        /* The whole kind byte decides: 12h and 82h, whose low bits are
+         * PREPARED, are malformed too. */
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARED);
+        rv_seal_both(0, rv_seal(0, 0x12));
+        REQUIRE(rv_view_is(0, stage, 2, 0, 4) == 0);
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARED);
+        rv_seal_both(0, rv_seal(0, 0x82));
+        REQUIRE(rv_view_is(0, stage, 2, 0, 4) == 0);
+        /* Payloads that do not fit their kind: MALFORMED with the kind. */
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_EMPTY);
+        launch_slots[0].reserved = 1;
+        REQUIRE(lapisid_svm_launch_classify(&launch_rv, 0,
+                (lapisid_svm_launch_stage)stage, &view) ==
+                LAPISID_STATUS_OK && view.kind == 1 && view.verdict == 4);
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARE_FAILED);
+        launch_slots[0].status = LAPISID_STATUS_NOT_INITIALIZED;
+        REQUIRE(lapisid_svm_launch_classify(&launch_rv, 0,
+                (lapisid_svm_launch_stage)stage, &view) ==
+                LAPISID_STATUS_OK && view.kind == 3 && view.verdict == 4 &&
+                view.status == 2);
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_ENTRY_FAILED);
+        launch_slots[0].status = LAPISID_STATUS_BOOT_NOT_AVAILABLE;
+        REQUIRE(lapisid_svm_launch_classify(&launch_rv, 0,
+                (lapisid_svm_launch_stage)stage, &view) ==
+                LAPISID_STATUS_OK && view.kind == 5 && view.verdict == 4 &&
+                view.status == 5);
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_ENTERED);
+        launch_slots[0].exit.exit_code = 0x7f;
+        REQUIRE(lapisid_svm_launch_classify(&launch_rv, 0,
+                (lapisid_svm_launch_stage)stage, &view) ==
+                LAPISID_STATUS_OK && view.kind == 4 && view.verdict == 4 &&
+                view.exit.exit_code == 0x7f);
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_CLEANED);
+        launch_slots[0].vmcb_pa = 0x08020000;
+        REQUIRE(lapisid_svm_launch_classify(&launch_rv, 0,
+                (lapisid_svm_launch_stage)stage, &view) ==
+                LAPISID_STATUS_OK && view.kind == 6 && view.verdict == 4);
+        /* An exit in a kind that carries none, one field at a time. */
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_CLEANED);
+        launch_slots[0].exit.exit_code = LAPISID_SVM_EXIT_VMMCALL;
+        REQUIRE(rv_malformed_is(stage, 6) == 0);
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARED);
+        launch_slots[0].exit.exit_int_info = 1;
+        REQUIRE(rv_malformed_is(stage, 2) == 0);
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARE_FAILED);
+        launch_slots[0].exit.guest_rip = RV_RIP;
+        REQUIRE(rv_malformed_is(stage, 3) == 0);
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_EMPTY);
+        launch_slots[0].exit.next_rip = RV_RIP + 3u;
+        REQUIRE(rv_malformed_is(stage, 1) == 0);
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_CLEANUP_FAILED);
+        launch_slots[0].exit.exit_code = 1;
+        REQUIRE(rv_malformed_is(stage, 7) == 0);
+    }
+    /* Refusals leave the view alone. */
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    memset(&view, RV_SENTINEL, sizeof(view));
+    REQUIRE(rv_classify_refused((const lapisid_svm_launch_rendezvous *)0, 0, 1,
+            &view) == 0);
+    REQUIRE(rv_classify_refused(&launch_rv, 0, 1,
+            (lapisid_svm_launch_view *)0) == 0);
+    for (i = 0; i < RV_INVALID_VARIANTS; ++i) {
+        rv_invalid(i, &copy);
+        REQUIRE(rv_classify_refused(&copy, 0, 1, &view) == 0);
+    }
+    REQUIRE(rv_classify_refused(&launch_rv, 2, 1, &view) == 0);
+    REQUIRE(rv_classify_refused(&launch_rv, 0, 0, &view) == 0);
+    REQUIRE(rv_classify_refused(&launch_rv, 0, 4, &view) == 0);
+    REQUIRE(rv_classify_refused(&launch_rv, 0, 1,
+            (lapisid_svm_launch_view *)(void *)&launch_rv) == 0);
+    REQUIRE(rv_classify_refused(&launch_rv, 0, 1,
+            (lapisid_svm_launch_view *)(void *)
+            ((uint8_t *)&launch_slots[2] - 8)) == 0);
+    REQUIRE(rv_classify_refused(&launch_rv, 0, 1,
+            (lapisid_svm_launch_view *)(void *)&launch_slots[0]) == 0);
+    REQUIRE(sources_bytes_are(&view, sizeof(view), RV_SENTINEL));
+    /* A view just past the slot array is outside it. */
+    REQUIRE(lapisid_svm_launch_classify(&launch_rv, 1,
+            LAPISID_SVM_LAUNCH_STAGE_PREPARE,
+            (lapisid_svm_launch_view *)(void *)&launch_slots[2]) ==
+            LAPISID_STATUS_OK);
+    /* Views on either side of a rendezvous and just before its slot array:
+     * eight bytes of overlap are refused, adjacent views accepted. */
+    scratch = rv_scratch();
+    REQUIRE(scratch != (lapisid_svm_launch_rendezvous *)0);
+    REQUIRE(rv_classify_refused(scratch, 0, 1, rv_scratch_at(1024 - 48)) == 0);
+    REQUIRE(rv_classify_refused(scratch, 0, 1, rv_scratch_at(1024 + 40)) == 0);
+    REQUIRE(rv_classify_refused(scratch, 0, 1, rv_scratch_at(2048 - 48)) == 0);
+    REQUIRE(lapisid_svm_launch_classify(scratch, 0,
+            LAPISID_SVM_LAUNCH_STAGE_PREPARE, rv_scratch_at(1024 - 56)) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(lapisid_svm_launch_classify(scratch, 0,
+            LAPISID_SVM_LAUNCH_STAGE_PREPARE, rv_scratch_at(1024 + 48)) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(lapisid_svm_launch_classify(scratch, 0,
+            LAPISID_SVM_LAUNCH_STAGE_PREPARE, rv_scratch_at(2048 - 56)) ==
+            LAPISID_STATUS_OK);
+    return 0;
+}
+
+/* The fixture's slot kind for each verdict at each stage, [stage - 1]
+ * [verdict - 1]; 0 stands for a malformed seal. */
+static const uint32_t rv_kind_for[3][4] = {
+    {1, 2, 3, 4},
+    {2, 4, 5, 1},
+    {4, 6, 7, 0}
+};
+
+/* Writes slot lp of launch_rv to get verdict at stage. A failed report
+ * holds UNSUPPORTED at PREPARE and INVALID_ARGUMENT otherwise. */
+static void rv_write_verdict(uint32_t lp, uint32_t stage, uint32_t verdict)
+{
+    const uint32_t kind = rv_kind_for[stage - 1u][verdict - 1u];
+    rv_write(lp, kind == 0u ? 1u : kind);
+    if (kind == 0u)
+        rv_seal_both(lp, rv_seal(lp, 9));
+    if (verdict == 3u && stage != 1u)
+        launch_rv.slots[lp].status = LAPISID_STATUS_INVALID_ARGUMENT;
+}
+
+/* With slots 0..2 at verdicts v0, v1 and v2 for stage, one wait pass at now
+ * against deadline 100 gives verdict, published_ok, failed_lp and failure,
+ * and writes nothing else. */
+static int rv_wait_is(uint32_t stage, uint32_t v0, uint32_t v1, uint32_t v2,
+                      uint64_t now, uint32_t verdict, uint32_t published_ok,
+                      uint32_t failed_lp, uint32_t failure)
+{
+    lapisid_svm_launch_progress progress;
+    rv_write_verdict(0, stage, v0);
+    rv_write_verdict(1, stage, v1);
+    rv_write_verdict(2, stage, v2);
+    memset(&progress, RV_SENTINEL, sizeof(progress));
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_wait(&launch_rv, (lapisid_svm_launch_stage)stage,
+            now, 100, &progress) == LAPISID_STATUS_OK);
+    REQUIRE(progress.verdict == verdict &&
+            progress.published_ok == published_ok &&
+            progress.failed_logical_processor == failed_lp &&
+            progress.failure == failure);
+    return rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK, 0);
+}
+
+static int rv_wait_refused(const lapisid_svm_launch_rendezvous *rv,
+                           uint32_t stage,
+                           lapisid_svm_launch_progress *progress)
+{
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_wait(rv, (lapisid_svm_launch_stage)stage, 0, 1,
+            progress) == LAPISID_STATUS_INVALID_ARGUMENT);
+    return rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK, 0);
+}
+
+static int test_svm_launch_wait(void)
+{
+    const uint32_t unknown = LAPISID_LP_INDEX_UNKNOWN;
+    lapisid_svm_launch_rendezvous copy;
+    lapisid_svm_launch_rendezvous *scratch;
+    lapisid_svm_launch_progress progress;
+    uint32_t stage;
+    uint32_t i;
+    REQUIRE(rv_init(launch_slots, 3, RV_RIP) == 0);
+    for (stage = 1; stage <= 3u; ++stage) {
+        const uint32_t failure = stage == 1u ? 3u : 1u;
+        REQUIRE(rv_wait_is(stage, 1, 1, 1, 99, 1, 0, unknown, 0) == 0);
+        REQUIRE(rv_wait_is(stage, 1, 1, 1, 100, 3, 0, 0, 2) == 0);
+        REQUIRE(rv_wait_is(stage, 1, 1, 1, 101, 3, 0, 0, 2) == 0);
+        REQUIRE(rv_wait_is(stage, 2, 1, 2, 99, 1, 2, unknown, 0) == 0);
+        REQUIRE(rv_wait_is(stage, 2, 1, 2, 100, 3, 2, 1, 2) == 0);
+        REQUIRE(rv_wait_is(stage, 2, 1, 1, 100, 3, 1, 1, 2) == 0);
+        REQUIRE(rv_wait_is(stage, 1, 2, 2, 100, 3, 2, 0, 2) == 0);
+        REQUIRE(rv_wait_is(stage, 2, 2, 2, 0, 2, 3, unknown, 0) == 0);
+        REQUIRE(rv_wait_is(stage, 2, 2, 2, 200, 2, 3, unknown, 0) == 0);
+        REQUIRE(rv_wait_is(stage, 2, 1, 3, 0, 4, 1, 2, failure) == 0);
+        REQUIRE(rv_wait_is(stage, 2, 1, 3, 200, 4, 1, 2, failure) == 0);
+        REQUIRE(rv_wait_is(stage, 2, 4, 3, 0, 4, 1, 1, 4) == 0);
+        REQUIRE(rv_wait_is(stage, 1, 3, 3, 0, 4, 0, 1, failure) == 0);
+        REQUIRE(rv_wait_is(stage, 4, 1, 1, 200, 4, 0, 0, 4) == 0);
+        REQUIRE(rv_wait_is(stage, 2, 3, 4, 0, 4, 1, 1, failure) == 0);
+        /* Every slot is classified: published_ok still counts the slots
+         * after the first failing one. */
+        REQUIRE(rv_wait_is(stage, 4, 2, 2, 0, 4, 2, 0, 4) == 0);
+        REQUIRE(rv_wait_is(stage, 3, 2, 2, 0, 4, 2, 0, failure) == 0);
+    }
+    /* Refusals leave the progress alone. */
+    memset(&progress, RV_SENTINEL, sizeof(progress));
+    REQUIRE(rv_wait_refused((const lapisid_svm_launch_rendezvous *)0, 1,
+            &progress) == 0);
+    REQUIRE(rv_wait_refused(&launch_rv, 1,
+            (lapisid_svm_launch_progress *)0) == 0);
+    for (i = 0; i < RV_INVALID_VARIANTS; ++i) {
+        rv_invalid(i, &copy);
+        REQUIRE(rv_wait_refused(&copy, 1, &progress) == 0);
+    }
+    REQUIRE(rv_wait_refused(&launch_rv, 0, &progress) == 0);
+    REQUIRE(rv_wait_refused(&launch_rv, 4, &progress) == 0);
+    REQUIRE(rv_wait_refused(&launch_rv, 1,
+            (lapisid_svm_launch_progress *)(void *)
+            ((uint8_t *)&launch_rv + 32)) == 0);
+    REQUIRE(rv_wait_refused(&launch_rv, 1,
+            (lapisid_svm_launch_progress *)(void *)&launch_slots[2]) == 0);
+    REQUIRE(sources_bytes_are(&progress, sizeof(progress), RV_SENTINEL));
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    REQUIRE(lapisid_svm_launch_wait(&launch_rv,
+            LAPISID_SVM_LAUNCH_STAGE_PREPARE, 0, 1,
+            (lapisid_svm_launch_progress *)(void *)&launch_slots[2]) ==
+            LAPISID_STATUS_OK);
+    /* Progress records on either side of a rendezvous and just before its
+     * slot array: eight bytes of overlap, and four (the least a 4-byte
+     * aligned record can have), are refused; adjacency is accepted. */
+    scratch = rv_scratch();
+    REQUIRE(scratch != (lapisid_svm_launch_rendezvous *)0);
+    REQUIRE(rv_wait_refused(scratch, 1, rv_scratch_at(1024 - 8)) == 0);
+    REQUIRE(rv_wait_refused(scratch, 1, rv_scratch_at(1024 + 40)) == 0);
+    REQUIRE(rv_wait_refused(scratch, 1, rv_scratch_at(2048 - 8)) == 0);
+    REQUIRE(rv_wait_refused(scratch, 1, rv_scratch_at(1024 - 12)) == 0);
+    REQUIRE(rv_wait_refused(scratch, 1, rv_scratch_at(1024 + 44)) == 0);
+    REQUIRE(rv_wait_refused(scratch, 1, rv_scratch_at(2048 - 12)) == 0);
+    REQUIRE(lapisid_svm_launch_wait(scratch, LAPISID_SVM_LAUNCH_STAGE_PREPARE,
+            0, 1, rv_scratch_at(1024 - 16)) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_svm_launch_wait(scratch, LAPISID_SVM_LAUNCH_STAGE_PREPARE,
+            0, 1, rv_scratch_at(1024 + 48)) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_svm_launch_wait(scratch, LAPISID_SVM_LAUNCH_STAGE_PREPARE,
+            0, 1, rv_scratch_at(2048 - 16)) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+static int test_svm_launch_lp_decision(void)
+{
+    const uint64_t e = (uint64_t)RV_EPOCH << 32;
+    const uint64_t words[11] = {
+        rv_word(0x3c), rv_word(0x5a), rv_word(0xa5), rv_word(0xc3),
+        LAPISID_SVM_LAUNCH_WORD(RV_EPOCH + 1u, 0xc3u),
+        LAPISID_SVM_LAUNCH_WORD(RV_EPOCH - 1u, 0xa5u),
+        e | 0x3du, e | 0xe5u, e | 0x1c3u, 0, ~UINT64_C(0)
+    };
+    /* expected[point - 1][word]: 1 WAIT, 2 PROCEED, 3 ABORT. */
+    static const uint8_t expected[3][11] = {
+        {1, 2, 1, 3, 1, 1, 1, 1, 1, 1, 1},
+        {1, 1, 2, 3, 1, 1, 1, 1, 1, 1, 1},
+        {1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1}
+    };
+    lapisid_svm_launch_rendezvous copy;
+    uint32_t point;
+    uint32_t w;
+    uint32_t i;
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    for (w = 0; w < 11u; ++w) {
+        launch_rv.decision = words[w];
+        rv_save((const lapisid_lp_group *)0);
+        for (point = 0; point <= 4u; ++point) {
+            const uint32_t action = point >= 1u && point <= 3u ?
+                (uint32_t)expected[point - 1u][w] : 1u;
+            REQUIRE((uint32_t)lapisid_svm_launch_lp_decision(&launch_rv,
+                    (lapisid_svm_launch_point)point) == action);
+        }
+        REQUIRE(rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK,
+                         0) == 0);
+    }
+    REQUIRE(lapisid_svm_launch_lp_decision(
+            (const lapisid_svm_launch_rendezvous *)0,
+            LAPISID_SVM_LAUNCH_AT_ABORT) == LAPISID_SVM_LAUNCH_ACT_WAIT);
+    for (i = 0; i < RV_INVALID_VARIANTS; ++i) {
+        rv_invalid(i, &copy);
+        copy.decision = LAPISID_SVM_LAUNCH_WORD(copy.epoch, 0xc3u);
+        for (point = 1; point <= 3u; ++point)
+            REQUIRE(lapisid_svm_launch_lp_decision(&copy,
+                    (lapisid_svm_launch_point)point) ==
+                    LAPISID_SVM_LAUNCH_ACT_WAIT);
+    }
+    return 0;
+}
+
+/* The launch fixture: the space of variant 0 with the evidence, both LPs'
+ * layouts and control areas (launch_setup) and the permission maps. */
+static int rv_fixture(lapisid_svm_capability *capability,
+                      lapisid_vmcb_control_layout *layouts,
+                      const lapisid_vmcb **vmcbs, lapisid_lp_group *group)
+{
+    lapisid_svm_capability legacy;
+    REQUIRE(launch_space_fixture(0, 1, capability, &legacy) == 0);
+    REQUIRE(launch_setup(capability, layouts, vmcbs, group) == 0);
+    REQUIRE(lapisid_svm_msrpm_initialize(&launch_msrpm) ==
+            LAPISID_STATUS_OK &&
+            lapisid_svm_iopm_initialize(&launch_iopm) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+static void rv_host(uint32_t lp, lapisid_svm_launch_host_view *host)
+{
+    host->efer = UINT64_C(0x1d01);
+    host->cr4 = UINT64_C(0x06a0);
+    host->pat = launch_pat;
+    host->vm_hsave_pa = UINT64_C(0x08040000) + UINT64_C(0x1000) * lp;
+}
+
+/* Writes value at VMCB lp's offset, little-endian, as the processor would. */
+static void rv_put(uint32_t lp, uint32_t offset, uint64_t value)
+{
+    uint32_t i;
+    for (i = 0; i < 8u; ++i)
+        launch_vmcbs[lp].bytes[offset + i] = (uint8_t)(value >> (8u * i));
+}
+
+/* A fresh SVM group of both LPs at the space's root with the LPs in mask
+ * marked PREPARED, and a fresh launch_rv in which the LPs in published
+ * have published PREPARED. */
+static int rv_fresh(lapisid_lp_group *group,
+                    const lapisid_vmcb_control_layout *layouts,
+                    uint32_t mask, uint32_t published)
+{
+    uint32_t lp;
+    REQUIRE(launch_group(group, LAPISID_BACKEND_SVM, npt_test_space.root_pa,
+            mask, layouts) == 0);
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    for (lp = 0; lp < 2u; ++lp) {
+        if (((published >> lp) & 1u) != 0u)
+            REQUIRE(rv_publish(lp, LAPISID_SVM_LAUNCH_KIND_PREPARED) ==
+                    LAPISID_STATUS_OK);
+    }
+    return 0;
+}
+
+/* Both LPs prepared for a probe at rip: each cleared the exit its VMCB
+ * may hold from an earlier case, wrote the probe image and published
+ * PREPARED, the BSP's wait completed and apply_prepared marked both in a
+ * fresh group. */
+static int rv_prepare(lapisid_lp_group *group,
+                      const lapisid_vmcb_control_layout *layouts, uint64_t rip)
+{
+    lapisid_svm_launch_progress progress;
+    uint32_t lp;
+    REQUIRE(launch_group(group, LAPISID_BACKEND_SVM, npt_test_space.root_pa,
+            0, layouts) == 0);
+    REQUIRE(rv_init(launch_slots, 2, rip) == 0);
+    for (lp = 0; lp < 2u; ++lp) {
+        rv_put(lp, LAPISID_VMCB_EXITCODE, 0);
+        rv_put(lp, LAPISID_VMCB_EXITINTINFO, 0);
+        rv_put(lp, LAPISID_VMCB_NRIP, 0);
+        REQUIRE(lapisid_svm_launch_probe_write(&launch_rv,
+                &launch_vmcbs[lp]) == LAPISID_STATUS_OK);
+        REQUIRE(rv_publish(lp, LAPISID_SVM_LAUNCH_KIND_PREPARED) ==
+                LAPISID_STATUS_OK);
+    }
+    REQUIRE(lapisid_svm_launch_wait(&launch_rv,
+            LAPISID_SVM_LAUNCH_STAGE_PREPARE, 0, 1, &progress) ==
+            LAPISID_STATUS_OK &&
+            progress.verdict == LAPISID_SVM_LAUNCH_WAIT_COMPLETE &&
+            progress.published_ok == 2);
+    REQUIRE(lapisid_svm_launch_apply_prepared(&launch_rv, group) ==
+            LAPISID_STATUS_OK);
+    return 0;
+}
+
+static int rv_apply_is(const lapisid_svm_launch_rendezvous *rv,
+                       lapisid_lp_group *group, lapisid_status status,
+                       lapisid_status recorded, uint32_t failed_lp)
+{
+    rv_save(group);
+    REQUIRE(lapisid_svm_launch_apply_prepared(rv, group) == status);
+    return rv_after(group, recorded, failed_lp);
+}
+
+/* The forged group states the BSP-side functions refuse with
+ * AUDIT_REQUIRED against no LP: another backend, LP count, no records or
+ * policy, a failed phase, or other counts. */
+#define RV_GROUP_FORGERIES 7u
+static void rv_forge_group(lapisid_lp_group *group, uint32_t forgery)
+{
+    if (forgery == 0u)
+        group->backend = LAPISID_BACKEND_VMX;
+    else if (forgery == 1u)
+        group->logical_processor_count = 3;
+    else if (forgery == 2u)
+        group->states = (lapisid_lp_state *)0;
+    else if (forgery == 3u)
+        group->immutable_policy = (const void *)0;
+    else if (forgery == 4u)
+        (void)lapisid_lp_group_fail(group, 1, LAPISID_STATUS_UNSUPPORTED);
+    else if (forgery == 5u)
+        group->prepared_count = 1;
+    else
+        group->active_count = 1;
+}
+
+static int test_svm_launch_apply_prepared(void)
+{
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const uint32_t unknown = LAPISID_LP_INDEX_UNKNOWN;
+    static const uint32_t refused_words[4] = {0x5a, 0xa5, 0xc3, 0};
+    lapisid_svm_capability capability;
+    lapisid_vmcb_control_layout layouts[2];
+    const lapisid_vmcb *vmcbs[2];
+    lapisid_lp_group group;
+    lapisid_svm_launch_rendezvous copy;
+    lp_cleanup_log log;
+    uint32_t i;
+    REQUIRE(rv_fixture(&capability, layouts, vmcbs, &group) == 0);
+    /* Both LPs reported: both marked with their VMCBs, which the launch
+     * check accepts. */
+    REQUIRE(rv_fresh(&group, layouts, 0, 3) == 0);
+    rv_save(&group);
+    REQUIRE(lapisid_svm_launch_apply_prepared(&launch_rv, &group) == ok);
+    REQUIRE(group.phase == LAPISID_LP_GROUP_PREPARING &&
+            group.prepared_count == 2 && group.active_count == 0 &&
+            launch_states[0].phase == LAPISID_LP_PREPARED &&
+            launch_states[0].control_page_pa == UINT64_C(0x08020000) &&
+            launch_states[1].phase == LAPISID_LP_PREPARED &&
+            launch_states[1].control_page_pa == UINT64_C(0x08021000));
+    REQUIRE(memcmp(rv_before.slots, launch_slots, sizeof(launch_slots)) == 0 &&
+            memcmp(&rv_before.rv, &launch_rv, sizeof(launch_rv)) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, ok, 0) == 0);
+    /* No group, or an ACTIVE one: nothing written. */
+    REQUIRE(rv_fresh(&group, layouts, 0, 3) == 0);
+    rv_save(&group);
+    REQUIRE(lapisid_svm_launch_apply_prepared(&launch_rv,
+            (lapisid_lp_group *)0) == invalid);
+    REQUIRE(rv_after(&group, ok, 0) == 0);
+    group.phase = LAPISID_LP_GROUP_ACTIVE;
+    REQUIRE(rv_apply_is(&launch_rv, &group, audit, ok, 0) == 0);
+    /* The rendezvous, the decision and the group state. */
+    REQUIRE(rv_fresh(&group, layouts, 0, 3) == 0);
+    REQUIRE(rv_apply_is((const lapisid_svm_launch_rendezvous *)0, &group,
+            invalid, invalid, unknown) == 0);
+    for (i = 0; i < RV_INVALID_VARIANTS; ++i) {
+        REQUIRE(rv_fresh(&group, layouts, 0, 3) == 0);
+        rv_invalid(i, &copy);
+        REQUIRE(rv_apply_is(&copy, &group, invalid, invalid, unknown) == 0);
+    }
+    for (i = 0; i < 4u; ++i) {
+        REQUIRE(rv_fresh(&group, layouts, 0, 3) == 0);
+        launch_rv.decision = refused_words[i] == 0 ? 0 :
+            rv_word(refused_words[i]);
+        REQUIRE(rv_apply_is(&launch_rv, &group, audit, audit, unknown) == 0);
+    }
+    for (i = 0; i < RV_GROUP_FORGERIES; ++i) {
+        REQUIRE(rv_fresh(&group, layouts, 0, 3) == 0);
+        rv_forge_group(&group, i);
+        REQUIRE(rv_apply_is(&launch_rv, &group, audit, audit, unknown) == 0);
+    }
+    REQUIRE(rv_fresh(&group, layouts, 1, 3) == 0);
+    REQUIRE(rv_apply_is(&launch_rv, &group, audit, audit, unknown) == 0);
+    REQUIRE(rv_fresh(&group, layouts, 0, 3) == 0);
+    REQUIRE(rv_init(launch_slots, 3, RV_RIP) == 0);
+    REQUIRE(rv_apply_is(&launch_rv, &group, audit, audit, unknown) == 0);
+    REQUIRE(rv_fresh(&group, layouts, 0, 3) == 0);
+    memset(&log, 0, sizeof(log));
+    log.fail_index = UINT32_MAX;
+    REQUIRE(lapisid_lp_group_rollback(&group, record_lp_cleanup, &log) == ok &&
+            log.count == 0 && group.phase == LAPISID_LP_GROUP_ROLLED_BACK);
+    REQUIRE(rv_apply_is(&launch_rv, &group, audit, audit, unknown) == 0);
+    /* Per LP, in index order: the LPs before the refused one stay
+     * PREPARED and are rolled back like any other. */
+    REQUIRE(rv_fresh(&group, layouts, 0, 1) == 0);
+    REQUIRE(lapisid_svm_launch_apply_prepared(&launch_rv, &group) ==
+            LAPISID_STATUS_NOT_INITIALIZED);
+    REQUIRE(group.phase == LAPISID_LP_GROUP_ROLLBACK_REQUIRED &&
+            group.failed_logical_processor == 1 &&
+            group.launch_failure == LAPISID_STATUS_NOT_INITIALIZED &&
+            group.prepared_count == 1 &&
+            launch_states[0].phase == LAPISID_LP_PREPARED &&
+            launch_states[1].phase == LAPISID_LP_EMPTY);
+    memset(&log, 0, sizeof(log));
+    log.fail_index = UINT32_MAX;
+    REQUIRE(lapisid_lp_group_rollback(&group, record_lp_cleanup, &log) == ok &&
+            log.count == 1 && log.visited[0] == 0 &&
+            group.phase == LAPISID_LP_GROUP_ROLLED_BACK);
+    REQUIRE(rv_fresh(&group, layouts, 0, 2) == 0);
+    REQUIRE(rv_publish(0, LAPISID_SVM_LAUNCH_KIND_PREPARE_FAILED) == ok);
+    REQUIRE(rv_apply_is(&launch_rv, &group, LAPISID_STATUS_UNSUPPORTED,
+            LAPISID_STATUS_UNSUPPORTED, 0) == 0);
+    REQUIRE(rv_fresh(&group, layouts, 0, 3) == 0);
+    launch_slots[0].status = LAPISID_STATUS_INVALID_ARGUMENT;
+    rv_seal_both(0, rv_seal(0, 3));
+    launch_slots[0].vmcb_pa = 0;
+    REQUIRE(rv_apply_is(&launch_rv, &group, invalid, invalid, 0) == 0);
+    REQUIRE(rv_fresh(&group, layouts, 0, 1) == 0);
+    rv_write(1, LAPISID_SVM_LAUNCH_KIND_ENTERED);
+    REQUIRE(lapisid_svm_launch_apply_prepared(&launch_rv, &group) == audit &&
+            group.failed_logical_processor == 1 &&
+            group.launch_failure == audit &&
+            launch_states[0].phase == LAPISID_LP_PREPARED);
+    REQUIRE(rv_fresh(&group, layouts, 0, 3) == 0);
+    launch_slots[1].seal_tail = rv_seal(1, 1);
+    REQUIRE(lapisid_svm_launch_apply_prepared(&launch_rv, &group) ==
+            LAPISID_STATUS_NOT_INITIALIZED &&
+            group.failed_logical_processor == 1);
+    /* lapisid_lp_group_mark_prepared's refusals: one VMCB for both LPs, a
+     * VMCB at the translation root. */
+    REQUIRE(rv_fresh(&group, layouts, 0, 1) == 0);
+    REQUIRE(lapisid_svm_launch_publish(&launch_rv, 1,
+            LAPISID_SVM_LAUNCH_KIND_PREPARED, ok, UINT64_C(0x08020000),
+            (const lapisid_svm_launch_exit *)0) == ok);
+    REQUIRE(lapisid_svm_launch_apply_prepared(&launch_rv, &group) == invalid &&
+            group.failed_logical_processor == 1 &&
+            group.launch_failure == invalid &&
+            launch_states[0].phase == LAPISID_LP_PREPARED &&
+            launch_states[1].phase == LAPISID_LP_EMPTY);
+    REQUIRE(rv_fresh(&group, layouts, 0, 2) == 0);
+    REQUIRE(lapisid_svm_launch_publish(&launch_rv, 0,
+            LAPISID_SVM_LAUNCH_KIND_PREPARED, ok, npt_test_space.root_pa,
+            (const lapisid_svm_launch_exit *)0) == ok);
+    REQUIRE(rv_apply_is(&launch_rv, &group, invalid, invalid, 0) == 0);
+    return 0;
+}
+
+/* The probe image's 29 nonzero bytes for RIP 7000h, by VMCB offset. */
+static const uint16_t rv_image_offsets[29] = {
+    0x410, 0x412, 0x413, 0x414, 0x415, 0x416, 0x417, 0x420, 0x422, 0x423,
+    0x424, 0x425, 0x426, 0x427, 0x4d1, 0x558, 0x561, 0x568, 0x569, 0x56a,
+    0x56b, 0x570, 0x579, 0x668, 0x669, 0x66a, 0x66c, 0x66d, 0x66e
+};
+static const uint8_t rv_image_values[29] = {
+    0x08, 0x9b, 0x0c, 0xff, 0xff, 0xff, 0xff, 0x10, 0x93, 0x0c,
+    0xff, 0xff, 0xff, 0xff, 0x10, 0x11, 0x04, 0xf0, 0x0f, 0xff,
+    0xff, 0x02, 0x70, 0x06, 0x04, 0x07, 0x06, 0x04, 0x07
+};
+
+/* VMCB lp's state-save area is the probe image for RIP 7000h. */
+static int rv_image_is(uint32_t lp)
+{
+    uint32_t offset;
+    uint32_t j = 0;
+    for (offset = 0x400; offset < 0x1000; ++offset) {
+        uint8_t expected = 0;
+        if (j < 29u && rv_image_offsets[j] == offset)
+            expected = rv_image_values[j++];
+        REQUIRE(launch_vmcbs[lp].bytes[offset] == expected);
+    }
+    REQUIRE(j == 29u);
+    return 0;
+}
+
+static int rv_probe_write_is(const lapisid_svm_launch_rendezvous *rv,
+                             lapisid_vmcb *vmcb, lapisid_status status)
+{
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_probe_write(rv, vmcb) == status);
+    return rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK, 0);
+}
+
+static int test_svm_launch_probe_write(void)
+{
+    static const uint32_t refused_words[4] = {0x5a, 0xa5, 0xc3, 0};
+    static uint8_t control[0x400];
+    static lapisid_vmcb junk;
+    lapisid_svm_capability capability;
+    lapisid_vmcb_control_layout layouts[2];
+    const lapisid_vmcb *vmcbs[2];
+    lapisid_lp_group group;
+    lapisid_svm_launch_rendezvous copy;
+    lapisid_svm_launch_rendezvous *inner;
+    uint32_t lp;
+    uint32_t i;
+    REQUIRE(rv_fixture(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    for (lp = 0; lp < 2u; ++lp) {
+        memset(&launch_vmcbs[lp].bytes[0x400], RV_SENTINEL, 0xc00);
+        memcpy(control, launch_vmcbs[lp].bytes, sizeof(control));
+        REQUIRE(lapisid_svm_launch_probe_write(&launch_rv,
+                &launch_vmcbs[lp]) == LAPISID_STATUS_OK);
+        REQUIRE(memcmp(control, launch_vmcbs[lp].bytes, sizeof(control)) == 0);
+        REQUIRE(rv_image_is(lp) == 0);
+        REQUIRE(lapisid_vmcb_check_control(&capability, &layouts[lp],
+                &launch_vmcbs[lp]) == LAPISID_STATUS_OK);
+    }
+    REQUIRE(sources_bytes_are(launch_probe_page, sizeof(launch_probe_page),
+                              RV_PROBE_FILL));
+    /* The control area is not the probe's to write: a page whose control
+     * area is all 5Ah keeps every byte of it, 3FFh included, and gets the
+     * same image. */
+    memset(&junk, 0x5a, sizeof(junk));
+    REQUIRE(lapisid_svm_launch_probe_write(&launch_rv, &junk) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(sources_bytes_are(junk.bytes, 0x400, 0x5a));
+    REQUIRE(memcmp(&junk.bytes[0x400], &launch_vmcbs[0].bytes[0x400],
+                   0xc00) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, LAPISID_STATUS_OK, 0) == 0);
+    /* The RIP follows the rendezvous. */
+    REQUIRE(rv_init(launch_slots, 2, UINT64_C(0xfffffffc)) == 0);
+    REQUIRE(lapisid_svm_launch_probe_write(&launch_rv, &launch_vmcbs[1]) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(launch_vmcbs[1].bytes[0x578] == 0xfc &&
+            launch_vmcbs[1].bytes[0x579] == 0xff &&
+            launch_vmcbs[1].bytes[0x57a] == 0xff &&
+            launch_vmcbs[1].bytes[0x57b] == 0xff &&
+            launch_vmcbs[1].bytes[0x57c] == 0 &&
+            launch_vmcbs[1].bytes[0x577] == 0);
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    REQUIRE(lapisid_svm_launch_probe_write(&launch_rv, &launch_vmcbs[1]) ==
+            LAPISID_STATUS_OK && rv_image_is(1) == 0);
+    /* Refusals write nothing. */
+    REQUIRE(rv_probe_write_is((const lapisid_svm_launch_rendezvous *)0,
+            &launch_vmcbs[0], LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    REQUIRE(rv_probe_write_is(&launch_rv, (lapisid_vmcb *)0,
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    for (i = 0; i < RV_INVALID_VARIANTS; ++i) {
+        rv_invalid(i, &copy);
+        REQUIRE(rv_probe_write_is(&copy, &launch_vmcbs[0],
+                LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    }
+    for (i = 0; i < 4u; ++i) {
+        launch_rv.decision = refused_words[i] == 0 ? 0 :
+            rv_word(refused_words[i]);
+        REQUIRE(rv_probe_write_is(&launch_rv, &launch_vmcbs[0],
+                LAPISID_STATUS_AUDIT_REQUIRED) == 0);
+    }
+    launch_rv.decision = rv_word(0x3c);
+    /* The VMCB page against *rv, the slots and the probe bytes. */
+    inner = (lapisid_svm_launch_rendezvous *)(void *)
+        &launch_vmcbs[1].bytes[0x800];
+    memcpy(inner, &launch_rv, sizeof(*inner));
+    REQUIRE(rv_probe_write_is(inner, &launch_vmcbs[1],
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    memcpy(&copy, &launch_rv, sizeof(copy));
+    copy.slots = (lapisid_svm_launch_slot *)(void *)
+        &launch_vmcbs[1].bytes[0xf80];
+    REQUIRE(rv_probe_write_is(&copy, &launch_vmcbs[1],
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    copy.slots = launch_slots;
+    copy.probe_code = &launch_vmcbs[1].bytes[0xffd];
+    REQUIRE(rv_probe_write_is(&copy, &launch_vmcbs[1],
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    copy.probe_code = &launch_vmcbs[0].bytes[0xffe];
+    REQUIRE(rv_probe_write_is(&copy, &launch_vmcbs[1],
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    copy.probe_code = &launch_vmcbs[0].bytes[0xffd];
+    REQUIRE(lapisid_svm_launch_probe_write(&copy, &launch_vmcbs[1]) ==
+            LAPISID_STATUS_OK && rv_image_is(1) == 0);
+    /* A rendezvous or a slot array just before the VMCB page: eight bytes
+     * of overlap (64 for the slot array, one slot) are refused, adjacency
+     * is accepted. */
+    inner = (lapisid_svm_launch_rendezvous *)(void *)
+        &launch_vmcbs[0].bytes[0xfd8];
+    memcpy(inner, &launch_rv, sizeof(*inner));
+    REQUIRE(rv_probe_write_is(inner, &launch_vmcbs[1],
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    inner = (lapisid_svm_launch_rendezvous *)(void *)
+        &launch_vmcbs[0].bytes[0xfd0];
+    memcpy(inner, &launch_rv, sizeof(*inner));
+    REQUIRE(lapisid_svm_launch_probe_write(inner, &launch_vmcbs[1]) ==
+            LAPISID_STATUS_OK && rv_image_is(1) == 0);
+    memcpy(&copy, &launch_rv, sizeof(copy));
+    copy.slots = (lapisid_svm_launch_slot *)(void *)
+        &launch_vmcbs[0].bytes[0xfc0];
+    REQUIRE(rv_probe_write_is(&copy, &launch_vmcbs[1],
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    copy.slots = (lapisid_svm_launch_slot *)(void *)
+        &launch_vmcbs[0].bytes[0xf80];
+    REQUIRE(lapisid_svm_launch_probe_write(&copy, &launch_vmcbs[1]) ==
+            LAPISID_STATUS_OK && rv_image_is(1) == 0);
+    /* The same at the page's end: a rendezvous over its last eight bytes,
+     * a slot array over its last slot, the probe bytes from its last byte
+     * on. VMCB 1's first bytes, under the rendezvous, are restored. */
+    memcpy(control, launch_vmcbs[1].bytes, sizeof(*inner));
+    inner = (lapisid_svm_launch_rendezvous *)(void *)
+        &launch_vmcbs[0].bytes[0xff8];
+    memcpy(inner, &launch_rv, sizeof(*inner));
+    REQUIRE(rv_probe_write_is(inner, &launch_vmcbs[0],
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    memcpy(launch_vmcbs[1].bytes, control, sizeof(*inner));
+    memcpy(&copy, &launch_rv, sizeof(copy));
+    copy.slots = (lapisid_svm_launch_slot *)(void *)
+        &launch_vmcbs[0].bytes[0xfc0];
+    REQUIRE(rv_probe_write_is(&copy, &launch_vmcbs[0],
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    copy.slots = launch_slots;
+    copy.probe_code = &launch_vmcbs[0].bytes[0xfff];
+    REQUIRE(rv_probe_write_is(&copy, &launch_vmcbs[0],
+            LAPISID_STATUS_INVALID_ARGUMENT) == 0);
+    memcpy(&copy, &launch_rv, sizeof(copy));
+    copy.probe_code = &launch_vmcbs[1].bytes[0];
+    REQUIRE(lapisid_svm_launch_probe_write(&copy, &launch_vmcbs[0]) ==
+            LAPISID_STATUS_OK && rv_image_is(0) == 0);
+    return 0;
+}
+
+static int rv_release_is(lapisid_svm_launch_rendezvous *rv,
+                         lapisid_lp_group *group,
+                         const lapisid_npt_space *space,
+                         lapisid_status status, lapisid_status recorded,
+                         uint32_t failed_lp)
+{
+    rv_save(group);
+    REQUIRE(lapisid_svm_launch_release(rv, group, space, &launch_msrpm,
+            &launch_iopm) == status);
+    return rv_after(group, recorded, failed_lp);
+}
+
+/* The 4-KByte leaf entry that maps gpa in the launch space, walked from
+ * its root (pool[0]) through present non-leaf entries; NULL otherwise. */
+static uint64_t *rv_npt_leaf(uint64_t gpa)
+{
+    lapisid_translation_table *table = npt_test_space.pool[0].table;
+    uint32_t level;
+    for (level = 4; level > 1u; --level) {
+        const uint64_t entry =
+            table->entries[(gpa >> (12u + 9u * (level - 1u))) & 0x1ffu];
+        const uint64_t next = entry & UINT64_C(0x000ffffffffff000);
+        uint32_t i;
+        if ((entry & UINT64_C(0x81)) != UINT64_C(0x01))
+            return (uint64_t *)0;
+        table = (lapisid_translation_table *)0;
+        for (i = 0; i < npt_test_space.table_count; ++i) {
+            if (npt_test_space.pool[i].physical_address == next)
+                table = npt_test_space.pool[i].table;
+        }
+        if (table == (lapisid_translation_table *)0)
+            return (uint64_t *)0;
+    }
+    return &table->entries[(gpa >> 12) & 0x1ffu];
+}
+
+static int test_svm_launch_release(void)
+{
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const uint32_t unknown = LAPISID_LP_INDEX_UNKNOWN;
+    static const uint64_t refused_rips[3] = {
+        UINT64_C(0x9f000), UINT64_C(0x08000000), UINT64_C(0xd0000000)
+    };
+    static const uint64_t accepted_rips[2] = {
+        UINT64_C(0x1000), UINT64_C(0x9effd)
+    };
+    static const uint32_t refused_words[4] = {0x5a, 0xa5, 0xc3, 0};
+    lapisid_svm_capability capability;
+    lapisid_vmcb_control_layout layouts[2];
+    const lapisid_vmcb *vmcbs[2];
+    lapisid_lp_group group;
+    lapisid_svm_launch_rendezvous copy;
+    lapisid_npt_space space;
+    uint64_t *leaf;
+    uint64_t saved;
+    uint8_t map_byte;
+    uint32_t i;
+    REQUIRE(rv_fixture(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, ok, 0) == 0);
+    /* The probe bytes, then RELEASE, and nothing else. */
+    rv_save(&group);
+    REQUIRE(lapisid_svm_launch_release(&launch_rv, &group, &npt_test_space,
+            &launch_msrpm, &launch_iopm) == ok);
+    REQUIRE(launch_probe_page[0] == 0x0f && launch_probe_page[1] == 0x01 &&
+            launch_probe_page[2] == 0xd9 &&
+            launch_rv.decision == UINT64_C(0x010203040000005a));
+    rv_before.probe[0] = 0x0f;
+    rv_before.probe[1] = 0x01;
+    rv_before.probe[2] = 0xd9;
+    rv_before.rv.decision = UINT64_C(0x010203040000005a);
+    REQUIRE(rv_after(&group, ok, 0) == 0);
+    /* A second release. */
+    REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space, audit, audit,
+            unknown) == 0);
+    /* No group, or an ACTIVE one: nothing written. */
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    rv_save(&group);
+    REQUIRE(lapisid_svm_launch_release(&launch_rv, (lapisid_lp_group *)0,
+            &npt_test_space, &launch_msrpm, &launch_iopm) == invalid);
+    REQUIRE(rv_after(&group, ok, 0) == 0);
+    group.phase = LAPISID_LP_GROUP_ACTIVE;
+    REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space, audit, ok,
+            0) == 0);
+    /* The arguments, the decision and the group state. */
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    REQUIRE(rv_release_is((lapisid_svm_launch_rendezvous *)0, &group,
+            &npt_test_space, invalid, invalid, unknown) == 0);
+    for (i = 0; i < RV_INVALID_VARIANTS; ++i) {
+        REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+        rv_invalid(i, &copy);
+        REQUIRE(rv_release_is(&copy, &group, &npt_test_space, invalid, invalid,
+                unknown) == 0);
+    }
+    for (i = 0; i < 3u; ++i) {
+        /* Refused before the decision, which is RELEASE here. */
+        REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+        launch_rv.decision = rv_word(0x5a);
+        rv_save(&group);
+        REQUIRE(lapisid_svm_launch_release(&launch_rv, &group,
+                i == 0u ? (const lapisid_npt_space *)0 : &npt_test_space,
+                i == 1u ? (const lapisid_svm_msrpm *)0 : &launch_msrpm,
+                i == 2u ? (const lapisid_svm_iopm *)0 : &launch_iopm) ==
+                invalid);
+        REQUIRE(rv_after(&group, invalid, unknown) == 0);
+    }
+    for (i = 0; i < 4u; ++i) {
+        REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+        launch_rv.decision = refused_words[i] == 0 ? 0 :
+            rv_word(refused_words[i]);
+        REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space, audit,
+                audit, unknown) == 0);
+    }
+    for (i = 0; i < RV_GROUP_FORGERIES; ++i) {
+        REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+        rv_forge_group(&group, i);
+        REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space, audit,
+                audit, unknown) == 0);
+    }
+    /* Per LP: the slot, then the record. */
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    launch_slots[1].seal_tail = rv_seal(1, 1);
+    REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space,
+            LAPISID_STATUS_NOT_INITIALIZED, LAPISID_STATUS_NOT_INITIALIZED,
+            1) == 0);
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    rv_write(1, LAPISID_SVM_LAUNCH_KIND_PREPARE_FAILED);
+    launch_slots[1].status = LAPISID_STATUS_INVALID_ARGUMENT;
+    REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space, invalid,
+            invalid, 1) == 0);
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    rv_write(0, LAPISID_SVM_LAUNCH_KIND_ENTERED);
+    rv_write(1, LAPISID_SVM_LAUNCH_KIND_EMPTY);
+    REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space, audit, audit,
+            0) == 0);
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    launch_states[1].control_page_pa = UINT64_C(0x08022000);
+    REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space, audit, audit,
+            1) == 0);
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    launch_states[1].phase = LAPISID_LP_ACTIVE;
+    REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space, audit, audit,
+            1) == 0);
+    /* The space's root, the maps, the probe page. */
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    memcpy(&space, &npt_test_space, sizeof(space));
+    space.root_pa += UINT64_C(0x1000);
+    REQUIRE(rv_release_is(&launch_rv, &group, &space, audit, audit,
+            unknown) == 0);
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    map_byte = launch_msrpm.bytes[0];
+    launch_msrpm.bytes[0] = (uint8_t)(map_byte ^ 1u);
+    REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space, audit, audit,
+            unknown) == 0);
+    launch_msrpm.bytes[0] = map_byte;
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    map_byte = launch_iopm.bytes[0x100];
+    launch_iopm.bytes[0x100] = (uint8_t)(map_byte ^ 0x80u);
+    REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space, audit, audit,
+            unknown) == 0);
+    launch_iopm.bytes[0x100] = map_byte;
+    for (i = 0; i < 3u; ++i) {
+        REQUIRE(rv_prepare(&group, layouts, refused_rips[i]) == 0);
+        REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space, audit,
+                audit, unknown) == 0);
+    }
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    memcpy(&space, &npt_test_space, sizeof(space));
+    space.built = 0;
+    REQUIRE(rv_release_is(&launch_rv, &group, &space, invalid, invalid,
+            unknown) == 0);
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    leaf = rv_npt_leaf(RV_RIP);
+    REQUIRE(leaf != (uint64_t *)0 &&
+            (*leaf & UINT64_C(0x000ffffffffff000)) == RV_RIP);
+    saved = *leaf;
+    *leaf = (saved & ~UINT64_C(0x000ffffffffff000)) | UINT64_C(0x8000);
+    REQUIRE(rv_release_is(&launch_rv, &group, &npt_test_space, audit, audit,
+            unknown) == 0);
+    *leaf = saved;
+    for (i = 0; i < 2u; ++i) {
+        REQUIRE(rv_prepare(&group, layouts, accepted_rips[i]) == 0);
+        REQUIRE(lapisid_svm_launch_release(&launch_rv, &group, &npt_test_space,
+                &launch_msrpm, &launch_iopm) == ok);
+        REQUIRE(launch_rv.probe_code[0] == 0x0f &&
+                launch_rv.probe_code[1] == 0x01 &&
+                launch_rv.probe_code[2] == 0xd9);
+    }
+    REQUIRE(lapisid_npt_space_audit(&npt_test_space) == ok);
+    return 0;
+}
+
+/* LP lp's entry: it proceeds at AT_RELEASE and passes check_entry; the
+ * test plays the processor, whose #VMEXIT writes EXITCODE exit_code and
+ * nRIP 7003h, RIP staying at the instruction; check_exit judges the exit
+ * and the LP publishes ENTERED, or ENTRY_FAILED with check_exit's status. */
+static int rv_enter(uint32_t lp, const lapisid_svm_capability *capability,
+                    const lapisid_vmcb_control_layout *layouts,
+                    uint64_t exit_code)
+{
+    lapisid_svm_launch_host_view host;
+    lapisid_svm_launch_exit exit;
+    lapisid_status status;
+    rv_host(lp, &host);
+    REQUIRE(lapisid_svm_launch_lp_decision(&launch_rv,
+            LAPISID_SVM_LAUNCH_AT_RELEASE) == LAPISID_SVM_LAUNCH_ACT_PROCEED);
+    REQUIRE(lapisid_svm_launch_check_entry(&launch_rv, lp, capability,
+            &layouts[lp], &npt_test_space, &launch_vmcbs[lp], &host) ==
+            LAPISID_STATUS_OK);
+    rv_put(lp, LAPISID_VMCB_EXITCODE, exit_code);
+    rv_put(lp, LAPISID_VMCB_NRIP, RV_RIP + 3u);
+    status = lapisid_svm_launch_check_exit(&launch_rv, &launch_vmcbs[lp],
+                                           &exit);
+    REQUIRE(status == (exit_code == UINT64_C(0x81) ? LAPISID_STATUS_OK :
+                       LAPISID_STATUS_AUDIT_REQUIRED));
+    REQUIRE(lapisid_svm_launch_publish(&launch_rv, lp,
+            status == LAPISID_STATUS_OK ? LAPISID_SVM_LAUNCH_KIND_ENTERED :
+            LAPISID_SVM_LAUNCH_KIND_ENTRY_FAILED, status, layouts[lp].vmcb_pa,
+            &exit) == LAPISID_STATUS_OK);
+    return 0;
+}
+
+/* check_entry for LP lp returns status and writes nothing. */
+static int rv_entry_is(uint32_t lp, const lapisid_svm_capability *capability,
+                       const lapisid_vmcb_control_layout *layout,
+                       const lapisid_npt_space *space,
+                       const lapisid_svm_launch_host_view *host,
+                       lapisid_status status)
+{
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_check_entry(&launch_rv, lp, capability, layout,
+            space, &launch_vmcbs[lp], host) == status);
+    return rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK, 0);
+}
+
+/* check_entry for LP 0 refuses with AUDIT_REQUIRED once VMCB 0's byte at
+ * offset is value, and passes again once it is restored. */
+static int rv_entry_byte_refused(const lapisid_svm_capability *capability,
+                                 const lapisid_vmcb_control_layout *layouts,
+                                 const lapisid_svm_launch_host_view *host,
+                                 uint32_t offset, uint8_t value)
+{
+    const uint8_t saved = launch_vmcbs[0].bytes[offset];
+    launch_vmcbs[0].bytes[offset] = value;
+    REQUIRE(rv_entry_is(0, capability, &layouts[0], &npt_test_space, host,
+            LAPISID_STATUS_AUDIT_REQUIRED) == 0);
+    launch_vmcbs[0].bytes[offset] = saved;
+    return rv_entry_is(0, capability, &layouts[0], &npt_test_space, host,
+                       LAPISID_STATUS_OK);
+}
+
+/* With SME the space's effective width is 43, the reported 48 less the
+ * fixture's reduction of 5. A host save area with a bit at or above it,
+ * the mapped probe page's address with bit 43, 44 or 47 set (where some
+ * parts put the C-bit), is refused; the page just below 2^43, which the
+ * space does not map, is accepted. */
+static int rv_entry_sme(void)
+{
+    static const uint32_t bits[3] = {43, 44, 47};
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_vmcb_control_layout layouts[2];
+    const lapisid_vmcb *vmcbs[2];
+    lapisid_lp_group group;
+    lapisid_svm_launch_host_view host;
+    uint32_t i;
+    REQUIRE(launch_evidence_fixture(1, 1, &capability, &legacy) == 0);
+    REQUIRE(launch_space_build(0, &capability) == 0);
+    REQUIRE(capability.effective_physical_address_bits == 43u &&
+            npt_test_space.effective_physical_address_bits == 43u);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(lapisid_svm_msrpm_initialize(&launch_msrpm) ==
+            LAPISID_STATUS_OK &&
+            lapisid_svm_iopm_initialize(&launch_iopm) == LAPISID_STATUS_OK);
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    REQUIRE(lapisid_svm_launch_release(&launch_rv, &group, &npt_test_space,
+            &launch_msrpm, &launch_iopm) == LAPISID_STATUS_OK);
+    rv_host(0, &host);
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space, &host,
+            LAPISID_STATUS_OK) == 0);
+    for (i = 0; i < 3u; ++i) {
+        host.vm_hsave_pa = RV_RIP | (UINT64_C(1) << bits[i]);
+        REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space,
+                &host, LAPISID_STATUS_AUDIT_REQUIRED) == 0);
+    }
+    host.vm_hsave_pa = (UINT64_C(1) << 43) - UINT64_C(0x1000);
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space, &host,
+            LAPISID_STATUS_OK) == 0);
+    return 0;
+}
+
+static int test_svm_launch_check_entry(void)
+{
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    static const uint32_t refused_words[3] = {0x3c, 0xc3, 0xa5};
+    static const uint32_t exit_bytes[8] = {
+        0x068, 0x070, 0x078, 0x080, 0x088, 0x08f, 0x0c8, 0x0df
+    };
+    static const uint16_t image_offsets[11] = {
+        0x400, 0x412, 0x420, 0x4d1, 0x558, 0x560, 0x568, 0x571, 0x578,
+        0x668, 0xfff
+    };
+    static const uint8_t image_values[11] = {
+        0x01, 0x9a, 0x18, 0x11, 0x31, 0x01, 0xf1, 0x02, 0x01, 0x07, 0x01
+    };
+    static const uint8_t refused_probes[4][3] = {
+        {0x0f, 0x01, 0xd8}, {0x0f, 0x01, 0xda}, {0x0e, 0x01, 0xd9},
+        {0x0f, 0x00, 0xd9}
+    };
+    static const uint64_t refused_eventinj[3] = {
+        LAPISID_SVM_EVENTINJ_DB, LAPISID_SVM_EVENTINJ_GP0,
+        UINT64_C(0x000000008000030e)
+    };
+    lapisid_svm_capability capability;
+    lapisid_svm_capability flush_all;
+    lapisid_vmcb_control_layout layouts[2];
+    lapisid_vmcb_control_layout layout;
+    const lapisid_vmcb *vmcbs[2];
+    lapisid_lp_group group;
+    lapisid_svm_launch_rendezvous copy;
+    lapisid_svm_launch_host_view host;
+    lapisid_svm_launch_host_view other;
+    lapisid_npt_space space;
+    uint32_t i;
+    REQUIRE(rv_fixture(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    REQUIRE(lapisid_svm_launch_release(&launch_rv, &group, &npt_test_space,
+            &launch_msrpm, &launch_iopm) == ok);
+    rv_host(1, &host);
+    REQUIRE(rv_entry_is(1, &capability, &layouts[1], &npt_test_space, &host,
+            ok) == 0);
+    rv_host(0, &host);
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space, &host,
+            ok) == 0);
+    /* The decision and the LP's own slot. */
+    for (i = 0; i < 3u; ++i) {
+        launch_rv.decision = rv_word(refused_words[i]);
+        REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space,
+                &host, audit) == 0);
+    }
+    launch_rv.decision = rv_word(0x5a);
+    for (i = 0; i < 4u; ++i) {
+        if (i == 0u)
+            rv_write(0, LAPISID_SVM_LAUNCH_KIND_ENTERED);
+        else if (i == 1u)
+            rv_write(0, LAPISID_SVM_LAUNCH_KIND_EMPTY);
+        else if (i == 2u)
+            launch_slots[0].seal_tail = rv_seal(0, 4);
+        else
+            launch_slots[0].reserved = 1;
+        REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space,
+                &host, audit) == 0);
+        rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARED);
+    }
+    memcpy(&layout, &layouts[0], sizeof(layout));
+    layout.vmcb_pa = layouts[1].vmcb_pa;
+    REQUIRE(rv_entry_is(0, &capability, &layout, &npt_test_space, &host,
+            audit) == 0);
+    /* A torn slot, whose view has VMCB 0, against a layout with VMCB 0:
+     * refused at the slot's kind. */
+    launch_slots[0].seal_tail = rv_seal(0, 4);
+    layout.vmcb_pa = 0;
+    REQUIRE(rv_entry_is(0, &capability, &layout, &npt_test_space, &host,
+            audit) == 0);
+    rv_write(0, LAPISID_SVM_LAUNCH_KIND_PREPARED);
+    /* The host's state. */
+    for (i = 0; i < 9u; ++i) {
+        memcpy(&other, &host, sizeof(other));
+        if (i == 0u)
+            other.efer = UINT64_C(0x0d01);
+        else if (i == 1u)
+            other.efer = UINT64_C(0x1501);
+        else if (i == 2u)
+            other.cr4 = UINT64_C(0x16a0);
+        else if (i == 3u)
+            other.pat = launch_pat ^ UINT64_C(0x01);
+        else if (i == 4u)
+            other.pat = launch_pat ^ (UINT64_C(0x01) << 56);
+        else if (i == 5u)
+            other.vm_hsave_pa = 0;
+        else if (i == 6u)
+            other.vm_hsave_pa = UINT64_C(0x08040800);
+        else if (i == 7u)
+            other.vm_hsave_pa = UINT64_C(0x08040001);
+        else
+            other.vm_hsave_pa = RV_RIP;
+        REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space,
+                &other, audit) == 0);
+    }
+    memcpy(&other, &host, sizeof(other));
+    other.vm_hsave_pa = UINT64_C(0x0001000000000000);
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space, &other,
+            invalid) == 0);
+    other.vm_hsave_pa = UINT64_C(0x00000000d0000000);
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space, &other,
+            audit) == 0);
+    other.vm_hsave_pa = UINT64_C(0x0000000440000000);
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space, &other,
+            ok) == 0);
+    memcpy(&space, &npt_test_space, sizeof(space));
+    space.root_pa += UINT64_C(0x1000);
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &space, &host,
+            audit) == 0);
+    memcpy(&space, &npt_test_space, sizeof(space));
+    space.built = 0;
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &space, &host,
+            invalid) == 0);
+    /* A host save area at 0 is refused before the lookup. The case uses
+     * the unbuilt space, whose lookup would return INVALID_ARGUMENT: in
+     * the fixture's space page 0 is mapped, and the lookup's OK would give
+     * AUDIT_REQUIRED too, which would not tell the rule apart. */
+    memcpy(&other, &host, sizeof(other));
+    other.vm_hsave_pa = 0;
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &space, &other,
+            audit) == 0);
+    /* VMRUN's host-state write never lands on LapisID's own pages, none of
+     * which the space maps: N_CR3 and the rest of the pool (tables in use,
+     * then spare pages), this LP's VMCB page, MSRPM and IOPM. The page
+     * after each is accepted: for the VMCB LP 1's, as the page after LP
+     * 0's VMCB is LP 1's VMCB. */
+    REQUIRE(npt_test_space.table_count == LAUNCH_TEST_TABLES &&
+            npt_test_space.pool_capacity == LAUNCH_TEST_POOL &&
+            npt_test_space.pool[0].physical_address ==
+                npt_test_space.root_pa &&
+            npt_test_space.pool[LAUNCH_TEST_POOL - 1u].physical_address ==
+                UINT64_C(0x0801b000));
+    for (i = 0; i < 11u; ++i) {
+        memcpy(&other, &host, sizeof(other));
+        if (i == 0u)
+            other.vm_hsave_pa = npt_test_space.root_pa;
+        else if (i == 1u)
+            other.vm_hsave_pa = npt_test_space.pool[1].physical_address;
+        else if (i == 2u)
+            other.vm_hsave_pa = npt_test_space.pool[
+                LAUNCH_TEST_TABLES - 1u].physical_address;
+        else if (i == 3u)
+            other.vm_hsave_pa = npt_test_space.pool[
+                LAUNCH_TEST_TABLES].physical_address;
+        else if (i == 4u)
+            other.vm_hsave_pa = npt_test_space.pool[
+                LAUNCH_TEST_POOL - 1u].physical_address;
+        else if (i == 5u)
+            other.vm_hsave_pa = layouts[0].vmcb_pa;
+        else if (i == 6u)
+            other.vm_hsave_pa = layouts[0].msrpm_pa;
+        else if (i == 7u)
+            other.vm_hsave_pa = layouts[0].msrpm_pa + UINT64_C(0x1000);
+        else if (i == 8u)
+            other.vm_hsave_pa = layouts[0].iopm_pa;
+        else if (i == 9u)
+            other.vm_hsave_pa = layouts[0].iopm_pa + UINT64_C(0x1000);
+        else
+            other.vm_hsave_pa = layouts[0].iopm_pa + UINT64_C(0x2000);
+        REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space,
+                &other, audit) == 0);
+    }
+    memcpy(&other, &host, sizeof(other));
+    other.vm_hsave_pa = UINT64_C(0x0801c000);
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space, &other,
+            ok) == 0);
+    other.vm_hsave_pa = layouts[0].iopm_pa + LAPISID_SVM_IOPM_SIZE;
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space, &other,
+            ok) == 0);
+    rv_host(1, &other);
+    other.vm_hsave_pa = layouts[1].vmcb_pa;
+    REQUIRE(rv_entry_is(1, &capability, &layouts[1], &npt_test_space, &other,
+            audit) == 0);
+    other.vm_hsave_pa = layouts[1].vmcb_pa + UINT64_C(0x1000);
+    REQUIRE(rv_entry_is(1, &capability, &layouts[1], &npt_test_space, &other,
+            ok) == 0);
+    /* The page after the MSRPM, where this layout has the IOPM: accepted
+     * once the IOPM (layout and VMCB alike) moves to 08036000h. */
+    memcpy(&layout, &layouts[0], sizeof(layout));
+    layout.iopm_pa = UINT64_C(0x08036000);
+    rv_put(0, LAPISID_VMCB_IOPM_BASE_PA, layout.iopm_pa);
+    memcpy(&other, &host, sizeof(other));
+    other.vm_hsave_pa = layouts[0].msrpm_pa + LAPISID_SVM_MSRPM_SIZE;
+    REQUIRE(rv_entry_is(0, &capability, &layout, &npt_test_space, &other,
+            ok) == 0);
+    other.vm_hsave_pa = layout.iopm_pa;
+    REQUIRE(rv_entry_is(0, &capability, &layout, &npt_test_space, &other,
+            audit) == 0);
+    rv_put(0, LAPISID_VMCB_IOPM_BASE_PA, layouts[0].iopm_pa);
+    /* N_CR3 itself, in a space whose root is not its first table (which
+     * the audit refuses but the lookup does not see): refused at 08036000h,
+     * while the page after it passes every check. */
+    memcpy(&space, &npt_test_space, sizeof(space));
+    memcpy(&layout, &layouts[0], sizeof(layout));
+    space.root_pa = UINT64_C(0x08036000);
+    layout.nested_cr3_pa = space.root_pa;
+    rv_put(0, LAPISID_VMCB_N_CR3, space.root_pa);
+    other.vm_hsave_pa = space.root_pa;
+    REQUIRE(rv_entry_is(0, &capability, &layout, &space, &other,
+            audit) == 0);
+    other.vm_hsave_pa = space.pool[0].physical_address;
+    REQUIRE(rv_entry_is(0, &capability, &layout, &space, &other,
+            audit) == 0);
+    other.vm_hsave_pa = space.root_pa + UINT64_C(0x1000);
+    REQUIRE(rv_entry_is(0, &capability, &layout, &space, &other,
+            ok) == 0);
+    rv_put(0, LAPISID_VMCB_N_CR3, npt_test_space.root_pa);
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space, &host,
+            ok) == 0);
+    /* The control area: check_control's status, then the first flush, no
+     * injection and no exit recorded yet. */
+    memcpy(&layout, &layouts[0], sizeof(layout));
+    layout.guest_asid = 0;
+    REQUIRE(rv_entry_is(0, &capability, &layout, &npt_test_space, &host,
+            invalid) == 0);
+    rv_put(0, LAPISID_VMCB_EVENTINJ, UINT64_C(0x000000008000000e));
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space, &host,
+            audit) == 0);
+    for (i = 0; i < 3u; ++i) {
+        rv_put(0, LAPISID_VMCB_EVENTINJ, refused_eventinj[i]);
+        REQUIRE(lapisid_vmcb_check_control(&capability, &layouts[0],
+                &launch_vmcbs[0]) == (i < 2u ? ok : audit));
+        REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space,
+                &host, audit) == 0);
+    }
+    rv_put(0, LAPISID_VMCB_EVENTINJ, 0);
+    REQUIRE(rv_entry_byte_refused(&capability, layouts, &host,
+            LAPISID_VMCB_TLB_CONTROL, 0x00) == 0);
+    REQUIRE(rv_entry_byte_refused(&capability, layouts, &host,
+            LAPISID_VMCB_TLB_CONTROL, 0x01) == 0);
+    REQUIRE(rv_entry_byte_refused(&capability, layouts, &host,
+            LAPISID_VMCB_TLB_CONTROL, 0x07) == 0);
+    /* Without FlushByAsid the first flush is 01h: accepted, while 00h and
+     * 03h (reserved there) are refused. */
+    memcpy(&flush_all, &capability, sizeof(flush_all));
+    flush_all.svm_feature_edx &= ~LAPISID_SVM_EDX_FLUSH_BY_ASID;
+    flush_all.npt_change_tlb_control = 0x01;
+    launch_vmcbs[0].bytes[LAPISID_VMCB_TLB_CONTROL] = 0x01;
+    REQUIRE(rv_entry_is(0, &flush_all, &layouts[0], &npt_test_space, &host,
+            ok) == 0);
+    launch_vmcbs[0].bytes[LAPISID_VMCB_TLB_CONTROL] = 0x00;
+    REQUIRE(rv_entry_is(0, &flush_all, &layouts[0], &npt_test_space, &host,
+            audit) == 0);
+    launch_vmcbs[0].bytes[LAPISID_VMCB_TLB_CONTROL] = 0x03;
+    REQUIRE(rv_entry_is(0, &flush_all, &layouts[0], &npt_test_space, &host,
+            audit) == 0);
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space, &host,
+            ok) == 0);
+    for (i = 0; i < 8u; ++i)
+        REQUIRE(rv_entry_byte_refused(&capability, layouts, &host,
+                exit_bytes[i], 0x01) == 0);
+    /* The image, byte by byte, and the probe bytes. */
+    for (i = 0; i < 11u; ++i)
+        REQUIRE(rv_entry_byte_refused(&capability, layouts, &host,
+                image_offsets[i], image_values[i]) == 0);
+    for (i = 0; i < 4u; ++i) {
+        memcpy(launch_probe_page, refused_probes[i], 3);
+        REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space,
+                &host, audit) == 0);
+    }
+    launch_probe_page[0] = 0x0f;
+    launch_probe_page[1] = 0x01;
+    launch_probe_page[2] = 0xd9;
+    REQUIRE(rv_entry_is(0, &capability, &layouts[0], &npt_test_space, &host,
+            ok) == 0);
+    /* The arguments, refused before the decision, which is COLLECTING
+     * here. */
+    launch_rv.decision = rv_word(0x3c);
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_check_entry(
+            (const lapisid_svm_launch_rendezvous *)0, 0, &capability,
+            &layouts[0], &npt_test_space, &launch_vmcbs[0], &host) == invalid);
+    for (i = 0; i < RV_INVALID_VARIANTS; ++i) {
+        rv_invalid(i, &copy);
+        REQUIRE(lapisid_svm_launch_check_entry(&copy, 0, &capability,
+                &layouts[0], &npt_test_space, &launch_vmcbs[0], &host) ==
+                invalid);
+    }
+    REQUIRE(lapisid_svm_launch_check_entry(&launch_rv, 2, &capability,
+            &layouts[0], &npt_test_space, &launch_vmcbs[0], &host) == invalid);
+    REQUIRE(lapisid_svm_launch_check_entry(&launch_rv, 0,
+            (const lapisid_svm_capability *)0, &layouts[0], &npt_test_space,
+            &launch_vmcbs[0], &host) == invalid);
+    REQUIRE(lapisid_svm_launch_check_entry(&launch_rv, 0, &capability,
+            (const lapisid_vmcb_control_layout *)0, &npt_test_space,
+            &launch_vmcbs[0], &host) == invalid);
+    REQUIRE(lapisid_svm_launch_check_entry(&launch_rv, 0, &capability,
+            &layouts[0], (const lapisid_npt_space *)0, &launch_vmcbs[0],
+            &host) == invalid);
+    REQUIRE(lapisid_svm_launch_check_entry(&launch_rv, 0, &capability,
+            &layouts[0], &npt_test_space, (const lapisid_vmcb *)0, &host) ==
+            invalid);
+    REQUIRE(lapisid_svm_launch_check_entry(&launch_rv, 0, &capability,
+            &layouts[0], &npt_test_space, &launch_vmcbs[0],
+            (const lapisid_svm_launch_host_view *)0) == invalid);
+    REQUIRE(rv_after((const lapisid_lp_group *)0, ok, 0) == 0);
+    REQUIRE(rv_entry_sme() == 0);
+    return 0;
+}
+
+/* VMCB 0 holds EXITCODE code, EXITINTINFO info, RIP rip and nRIP nrip;
+ * check_exit returns status with exactly these in *exit and writes
+ * nothing else. */
+static int rv_exit_is(uint64_t code, uint64_t info, uint64_t rip,
+                      uint64_t nrip, lapisid_status status)
+{
+    lapisid_svm_launch_exit exit;
+    rv_put(0, LAPISID_VMCB_EXITCODE, code);
+    rv_put(0, LAPISID_VMCB_EXITINTINFO, info);
+    rv_put(0, LAPISID_VMCB_SAVE_RIP, rip);
+    rv_put(0, LAPISID_VMCB_NRIP, nrip);
+    memset(&exit, RV_SENTINEL, sizeof(exit));
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_check_exit(&launch_rv, &launch_vmcbs[0],
+            &exit) == status);
+    REQUIRE(exit.exit_code == code && exit.exit_int_info == info &&
+            exit.guest_rip == rip && exit.next_rip == nrip);
+    return rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK, 0);
+}
+
+static int rv_exit_refused(const lapisid_svm_launch_rendezvous *rv,
+                           const lapisid_vmcb *vmcb,
+                           lapisid_svm_launch_exit *exit)
+{
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_check_exit(rv, vmcb, exit) ==
+            LAPISID_STATUS_INVALID_ARGUMENT);
+    return rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK, 0);
+}
+
+static int test_svm_launch_check_exit(void)
+{
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    static const uint64_t refused_codes[6] = {
+        ~UINT64_C(0), 0x7f, 0x63, 0x400, UINT64_C(0x100000081), 0x80
+    };
+    lapisid_svm_launch_rendezvous copy;
+    lapisid_svm_launch_rendezvous *scratch;
+    lapisid_svm_launch_exit exit;
+    uint32_t i;
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    memset(launch_vmcbs, 0, sizeof(launch_vmcbs));
+    REQUIRE(lapisid_svm_launch_probe_write(&launch_rv, &launch_vmcbs[0]) ==
+            ok);
+    REQUIRE(rv_exit_is(0x81, 0, 0x7000, 0x7003, ok) == 0);
+    REQUIRE(rv_exit_is(0x81, 2, 0x7000, 0x7003, ok) == 0);
+    REQUIRE(rv_exit_is(0x81, UINT64_C(0xffffffff7fffffff), 0x7000, 0x7003,
+            ok) == 0);
+    for (i = 0; i < 6u; ++i)
+        REQUIRE(rv_exit_is(refused_codes[i], 0, 0x7000, 0x7003, audit) == 0);
+    REQUIRE(rv_exit_is(0x81, 0x80000000, 0x7000, 0x7003, audit) == 0);
+    REQUIRE(rv_exit_is(0x81, UINT64_C(0x0000000080000b0e), 0x7000, 0x7003,
+            audit) == 0);
+    REQUIRE(rv_exit_is(0x81, 0, 0x7001, 0x7003, audit) == 0);
+    REQUIRE(rv_exit_is(0x81, 0, 0x7000, 0x7002, audit) == 0);
+    REQUIRE(rv_exit_is(0x81, 0, 0x7000, 0x7004, audit) == 0);
+    REQUIRE(rv_exit_is(0x81, 0, 0x7000, 0, audit) == 0);
+    REQUIRE(rv_exit_is(0x81, 0, UINT64_C(0x100007000), 0x7003, audit) == 0);
+    /* Refusals leave *exit alone. */
+    REQUIRE(rv_exit_is(0x81, 0, 0x7000, 0x7003, ok) == 0);
+    memset(&exit, RV_SENTINEL, sizeof(exit));
+    REQUIRE(rv_exit_refused((const lapisid_svm_launch_rendezvous *)0,
+            &launch_vmcbs[0], &exit) == 0);
+    for (i = 0; i < RV_INVALID_VARIANTS; ++i) {
+        rv_invalid(i, &copy);
+        REQUIRE(rv_exit_refused(&copy, &launch_vmcbs[0], &exit) == 0);
+    }
+    REQUIRE(rv_exit_refused(&launch_rv, (const lapisid_vmcb *)0, &exit) == 0);
+    REQUIRE(rv_exit_refused(&launch_rv, &launch_vmcbs[0],
+            (lapisid_svm_launch_exit *)0) == 0);
+    REQUIRE(rv_exit_refused(&launch_rv, &launch_vmcbs[0],
+            (lapisid_svm_launch_exit *)(void *)
+            &launch_vmcbs[0].bytes[LAPISID_VMCB_EXITCODE]) == 0);
+    REQUIRE(rv_exit_refused(&launch_rv, &launch_vmcbs[1],
+            (lapisid_svm_launch_exit *)(void *)
+            &launch_vmcbs[0].bytes[0xfe8]) == 0);
+    REQUIRE(rv_exit_refused(&launch_rv, &launch_vmcbs[0],
+            (lapisid_svm_launch_exit *)(void *)
+            &launch_vmcbs[0].bytes[0xff8]) == 0);
+    REQUIRE(rv_exit_refused(&launch_rv, &launch_vmcbs[0],
+            (lapisid_svm_launch_exit *)(void *)
+            ((uint8_t *)&launch_rv + 16)) == 0);
+    REQUIRE(sources_bytes_are(&exit, sizeof(exit), RV_SENTINEL));
+    /* An exit record just outside the VMCB page is accepted. */
+    REQUIRE(lapisid_svm_launch_check_exit(&launch_rv, &launch_vmcbs[1],
+            (lapisid_svm_launch_exit *)(void *)
+            &launch_vmcbs[0].bytes[0xfe0]) == audit);
+    REQUIRE(lapisid_svm_launch_check_exit(&launch_rv, &launch_vmcbs[0],
+            (lapisid_svm_launch_exit *)(void *)&launch_vmcbs[1].bytes[0]) ==
+            ok);
+    /* Exit records on either side of a rendezvous: eight bytes of overlap
+     * are refused, adjacency accepted. */
+    scratch = rv_scratch();
+    REQUIRE(scratch != (lapisid_svm_launch_rendezvous *)0);
+    REQUIRE(rv_exit_refused(scratch, &launch_vmcbs[0],
+            rv_scratch_at(1024 - 24)) == 0);
+    REQUIRE(rv_exit_refused(scratch, &launch_vmcbs[0],
+            rv_scratch_at(1024 + 40)) == 0);
+    REQUIRE(lapisid_svm_launch_check_exit(scratch, &launch_vmcbs[0],
+            rv_scratch_at(1024 - 32)) == ok);
+    REQUIRE(lapisid_svm_launch_check_exit(scratch, &launch_vmcbs[0],
+            rv_scratch_at(1024 + 48)) == ok);
+    /* The slot array and the probe bytes: the same rendezvous with its
+     * probe bytes at byte 2214. Eight bytes over either end of the slots,
+     * the first two probe bytes, or the last one alone, are refused; the
+     * records beside them are accepted. */
+    REQUIRE(lapisid_svm_launch_initialize(rv_scratch_rv(1024),
+            rv_scratch_slots(2048), 2, RV_EPOCH,
+            (uint8_t *)rv_scratch_at(2214), RV_RIP, launch_pat) == ok);
+    scratch = rv_scratch_rv(1024);
+    REQUIRE(rv_exit_refused(scratch, &launch_vmcbs[0],
+            rv_scratch_at(2048 - 24)) == 0);
+    REQUIRE(rv_exit_refused(scratch, &launch_vmcbs[0],
+            rv_scratch_at(2048 + 128 - 8)) == 0);
+    REQUIRE(rv_exit_refused(scratch, &launch_vmcbs[0],
+            rv_scratch_at(2184)) == 0);
+    REQUIRE(rv_exit_refused(scratch, &launch_vmcbs[0],
+            rv_scratch_at(2216)) == 0);
+    REQUIRE(lapisid_svm_launch_check_exit(scratch, &launch_vmcbs[0],
+            rv_scratch_at(2048 - 32)) == ok);
+    REQUIRE(lapisid_svm_launch_check_exit(scratch, &launch_vmcbs[0],
+            rv_scratch_at(2048 + 128)) == ok);
+    REQUIRE(lapisid_svm_launch_check_exit(scratch, &launch_vmcbs[0],
+            rv_scratch_at(2224)) == ok);
+    return 0;
+}
+
+/* Both LPs prepared and released, and the LPs in entered ran their probe
+ * with EXITCODE 81h. */
+static int rv_entered(lapisid_lp_group *group,
+                      const lapisid_svm_capability *capability,
+                      const lapisid_vmcb_control_layout *layouts,
+                      uint32_t entered)
+{
+    uint32_t lp;
+    REQUIRE(rv_prepare(group, layouts, RV_RIP) == 0);
+    REQUIRE(lapisid_svm_launch_release(&launch_rv, group, &npt_test_space,
+            &launch_msrpm, &launch_iopm) == LAPISID_STATUS_OK);
+    for (lp = 0; lp < 2u; ++lp) {
+        if (((entered >> lp) & 1u) != 0u)
+            REQUIRE(rv_enter(lp, capability, layouts, 0x81) == 0);
+    }
+    return 0;
+}
+
+static int rv_commit_is(lapisid_svm_launch_rendezvous *rv,
+                        lapisid_lp_group *group, lapisid_status status,
+                        lapisid_status recorded, uint32_t failed_lp)
+{
+    rv_save(group);
+    REQUIRE(lapisid_svm_launch_commit(rv, group) == status);
+    return rv_after(group, recorded, failed_lp);
+}
+
+static int test_svm_launch_commit(void)
+{
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const uint32_t unknown = LAPISID_LP_INDEX_UNKNOWN;
+    static const uint32_t refused_words[4] = {0x3c, 0xc3, 0xa5, 0};
+    lapisid_svm_capability capability;
+    lapisid_vmcb_control_layout layouts[2];
+    const lapisid_vmcb *vmcbs[2];
+    lapisid_lp_group group;
+    lapisid_svm_launch_rendezvous copy;
+    lapisid_svm_launch_exit exit;
+    uint32_t i;
+    REQUIRE(rv_fixture(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(rv_entered(&group, &capability, layouts, 3) == 0);
+    rv_save(&group);
+    REQUIRE(lapisid_svm_launch_commit(&launch_rv, &group) == ok);
+    REQUIRE(group.phase == LAPISID_LP_GROUP_ACTIVE &&
+            group.active_count == 2 && group.prepared_count == 2 &&
+            launch_states[0].phase == LAPISID_LP_ACTIVE &&
+            launch_states[1].phase == LAPISID_LP_ACTIVE &&
+            launch_rv.decision == UINT64_C(0x01020304000000a5));
+    REQUIRE(memcmp(rv_before.slots, launch_slots, sizeof(launch_slots)) == 0 &&
+            memcmp(rv_before.probe, launch_probe_page,
+                   sizeof(launch_probe_page)) == 0);
+    /* An ACTIVE group is never written again. */
+    REQUIRE(rv_commit_is(&launch_rv, &group, audit, ok, 0) == 0);
+    REQUIRE(rv_entered(&group, &capability, layouts, 3) == 0);
+    rv_save(&group);
+    REQUIRE(lapisid_svm_launch_commit(&launch_rv, (lapisid_lp_group *)0) ==
+            invalid);
+    REQUIRE(rv_after(&group, ok, 0) == 0);
+    group.phase = LAPISID_LP_GROUP_ACTIVE;
+    REQUIRE(rv_commit_is(&launch_rv, &group, audit, ok, 0) == 0);
+    /* The rendezvous, the decision and the group state. */
+    REQUIRE(rv_entered(&group, &capability, layouts, 3) == 0);
+    REQUIRE(rv_commit_is((lapisid_svm_launch_rendezvous *)0, &group, invalid,
+            invalid, unknown) == 0);
+    for (i = 0; i < RV_INVALID_VARIANTS; ++i) {
+        REQUIRE(rv_entered(&group, &capability, layouts, 3) == 0);
+        rv_invalid(i, &copy);
+        REQUIRE(rv_commit_is(&copy, &group, invalid, invalid, unknown) == 0);
+    }
+    for (i = 0; i < 4u; ++i) {
+        REQUIRE(rv_entered(&group, &capability, layouts, 3) == 0);
+        launch_rv.decision = refused_words[i] == 0 ? 0 :
+            rv_word(refused_words[i]);
+        REQUIRE(rv_commit_is(&launch_rv, &group, audit, audit, unknown) == 0);
+    }
+    for (i = 0; i < RV_GROUP_FORGERIES; ++i) {
+        REQUIRE(rv_entered(&group, &capability, layouts, 3) == 0);
+        rv_forge_group(&group, i);
+        REQUIRE(rv_commit_is(&launch_rv, &group, audit, audit, unknown) == 0);
+    }
+    /* Every LP is checked before any is marked. */
+    REQUIRE(rv_entered(&group, &capability, layouts, 1) == 0);
+    REQUIRE(rv_commit_is(&launch_rv, &group, LAPISID_STATUS_NOT_INITIALIZED,
+            LAPISID_STATUS_NOT_INITIALIZED, 1) == 0);
+    REQUIRE(rv_entered(&group, &capability, layouts, 2) == 0);
+    memset(&exit, 0, sizeof(exit));
+    exit.exit_code = 0x7f;
+    REQUIRE(lapisid_svm_launch_publish(&launch_rv, 0,
+            LAPISID_SVM_LAUNCH_KIND_ENTRY_FAILED, LAPISID_STATUS_UNSUPPORTED,
+            layouts[0].vmcb_pa, &exit) == ok);
+    rv_seal_both(1, rv_seal(1, 9));
+    REQUIRE(rv_commit_is(&launch_rv, &group, LAPISID_STATUS_UNSUPPORTED,
+            LAPISID_STATUS_UNSUPPORTED, 0) == 0);
+    REQUIRE(rv_entered(&group, &capability, layouts, 3) == 0);
+    rv_seal_both(1, rv_seal(1, 9));
+    REQUIRE(rv_commit_is(&launch_rv, &group, audit, audit, 1) == 0);
+    REQUIRE(rv_entered(&group, &capability, layouts, 3) == 0);
+    launch_states[1].control_page_pa = UINT64_C(0x08022000);
+    REQUIRE(rv_commit_is(&launch_rv, &group, audit, audit, 1) == 0);
+    REQUIRE(rv_entered(&group, &capability, layouts, 3) == 0);
+    launch_states[1].phase = LAPISID_LP_CLEANUP_FAILED;
+    REQUIRE(rv_commit_is(&launch_rv, &group, audit, audit, 1) == 0);
+    REQUIRE(rv_entered(&group, &capability, layouts, 3) == 0);
+    launch_states[0].phase = LAPISID_LP_EMPTY;
+    REQUIRE(rv_commit_is(&launch_rv, &group, audit, audit, 0) == 0);
+    return 0;
+}
+
+static int rv_abort_refused(lapisid_svm_launch_rendezvous *rv,
+                            lapisid_lp_group *group, uint32_t failed_lp,
+                            uint32_t failure, lapisid_status status)
+{
+    rv_save(group);
+    REQUIRE(lapisid_svm_launch_abort(rv, group, failed_lp,
+            (lapisid_status)failure) == status);
+    return rv_after(group, LAPISID_STATUS_OK, 0);
+}
+
+/* abort records failure against failed_lp, or keeps the group's earlier
+ * failure, and leaves ABORT as the decision. */
+static int rv_abort_ok(lapisid_lp_group *group, uint32_t failed_lp,
+                       uint32_t failure, uint32_t kept_lp, uint32_t kept)
+{
+    rv_save(group);
+    REQUIRE(lapisid_svm_launch_abort(&launch_rv, group, failed_lp,
+            (lapisid_status)failure) == LAPISID_STATUS_OK);
+    REQUIRE(launch_rv.decision == UINT64_C(0x01020304000000c3) &&
+            group->failed_logical_processor == kept_lp &&
+            (uint32_t)group->launch_failure == kept);
+    /* The decision word and the group's failure record, nothing else. */
+    rv_before.rv.decision = UINT64_C(0x01020304000000c3);
+    return rv_after(group, (lapisid_status)failure, failed_lp);
+}
+
+static int test_svm_launch_abort(void)
+{
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const uint32_t unknown = LAPISID_LP_INDEX_UNKNOWN;
+    lapisid_svm_capability capability;
+    lapisid_vmcb_control_layout layouts[2];
+    const lapisid_vmcb *vmcbs[2];
+    lapisid_lp_group group;
+    lapisid_svm_launch_rendezvous copy;
+    lp_cleanup_log log;
+    uint32_t failure;
+    uint32_t i;
+    REQUIRE(rv_fixture(&capability, layouts, vmcbs, &group) == 0);
+    /* From COLLECTING, every failure status; again from ABORT keeps the
+     * first failure. */
+    for (failure = 1; failure <= 5u; ++failure) {
+        REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+        REQUIRE(rv_abort_ok(&group, 1, failure, 1, failure) == 0);
+        REQUIRE(group.phase == LAPISID_LP_GROUP_ROLLBACK_REQUIRED);
+        REQUIRE(rv_abort_ok(&group, 0, 4, 1, failure) == 0);
+    }
+    /* From RELEASE: the dry run's (UNKNOWN, BOOT_NOT_AVAILABLE). */
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    REQUIRE(lapisid_svm_launch_release(&launch_rv, &group, &npt_test_space,
+            &launch_msrpm, &launch_iopm) == LAPISID_STATUS_OK);
+    REQUIRE(rv_abort_ok(&group, unknown, 5, unknown, 5) == 0);
+    /* A group whose rollback failed may abort again. */
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    REQUIRE(lapisid_lp_group_fail(&group, 0, audit) == LAPISID_STATUS_OK);
+    group.phase = LAPISID_LP_GROUP_ROLLBACK_FAILED;
+    REQUIRE(rv_abort_ok(&group, 1, 3, 0, 4) == 0);
+    /* Refusals write nothing at all. */
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    REQUIRE(rv_abort_refused((lapisid_svm_launch_rendezvous *)0, &group, 0, 4,
+            invalid) == 0);
+    rv_save(&group);
+    REQUIRE(lapisid_svm_launch_abort(&launch_rv, (lapisid_lp_group *)0, 0,
+            audit) == invalid);
+    REQUIRE(rv_after(&group, LAPISID_STATUS_OK, 0) == 0);
+    for (i = 0; i < RV_INVALID_VARIANTS; ++i) {
+        rv_invalid(i, &copy);
+        REQUIRE(rv_abort_refused(&copy, &group, 0, 4, invalid) == 0);
+    }
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 0, 0, invalid) == 0);
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 0, 6, invalid) == 0);
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 2, 4, invalid) == 0);
+    REQUIRE(rv_abort_refused(&launch_rv, &group, UINT32_MAX - 1u, 4,
+            invalid) == 0);
+    launch_rv.decision = rv_word(0xa5);
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 0, 0, invalid) == 0);
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 0, 6, invalid) == 0);
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 2, 4, invalid) == 0);
+    launch_rv.decision = rv_word(0x3c);
+    group.phase = LAPISID_LP_GROUP_ACTIVE;
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 0, 4, audit) == 0);
+    group.phase = LAPISID_LP_GROUP_PREPARING;
+    for (i = 0; i < 5u; ++i) {
+        const uint64_t e = (uint64_t)RV_EPOCH << 32;
+        const uint64_t words[5] = {
+            rv_word(0xa5), 0, LAPISID_SVM_LAUNCH_WORD(RV_EPOCH + 1u, 0xc3u),
+            e | 0x3du, LAPISID_SVM_LAUNCH_WORD(RV_EPOCH - 1u, 0x3cu)
+        };
+        launch_rv.decision = words[i];
+        REQUIRE(rv_abort_refused(&launch_rv, &group, 0, 4, audit) == 0);
+    }
+    launch_rv.decision = rv_word(0x3c);
+    group.backend = LAPISID_BACKEND_VMX;
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 0, 4, audit) == 0);
+    group.backend = LAPISID_BACKEND_SVM;
+    group.logical_processor_count = 3;
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 0, 4, audit) == 0);
+    group.logical_processor_count = 2;
+    group.phase = (lapisid_lp_group_phase)9;
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 0, 4, audit) == 0);
+    group.phase = LAPISID_LP_GROUP_PREPARING;
+    memset(&log, 0, sizeof(log));
+    log.fail_index = UINT32_MAX;
+    REQUIRE(lapisid_lp_group_rollback(&group, record_lp_cleanup, &log) ==
+            LAPISID_STATUS_OK && group.phase == LAPISID_LP_GROUP_ROLLED_BACK);
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 0, 4, audit) == 0);
+    return 0;
+}
+
+static int rv_cleanup_is(void *context, uint32_t lp, uint32_t record_lp,
+                         lapisid_status status)
+{
+    lapisid_lp_state state;
+    memset(&state, 0, sizeof(state));
+    state.logical_processor_index = record_lp;
+    rv_save((const lapisid_lp_group *)0);
+    REQUIRE(lapisid_svm_launch_cleanup_check(lp, &state, context) == status);
+    return rv_after((const lapisid_lp_group *)0, LAPISID_STATUS_OK, 0);
+}
+
+static int test_svm_launch_cleanup(void)
+{
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    lapisid_svm_capability capability;
+    lapisid_vmcb_control_layout layouts[2];
+    const lapisid_vmcb *vmcbs[2];
+    lapisid_lp_group group;
+    lapisid_svm_launch_rendezvous copy;
+    lapisid_lp_state state;
+    uint32_t i;
+    REQUIRE(rv_fixture(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(rv_entered(&group, &capability, layouts, 3) == 0);
+    REQUIRE(lapisid_svm_launch_abort(&launch_rv, &group,
+            LAPISID_LP_INDEX_UNKNOWN, LAPISID_STATUS_BOOT_NOT_AVAILABLE) == ok);
+    /* LP 1 has not cleaned up: its record stays, LP 0's is released. */
+    REQUIRE(rv_publish(0, LAPISID_SVM_LAUNCH_KIND_CLEANED) == ok);
+    REQUIRE(lapisid_lp_group_rollback(&group, lapisid_svm_launch_cleanup_check,
+            &launch_rv) == LAPISID_STATUS_NOT_INITIALIZED);
+    REQUIRE(group.phase == LAPISID_LP_GROUP_ROLLBACK_FAILED &&
+            group.prepared_count == 1 &&
+            group.launch_failure == LAPISID_STATUS_BOOT_NOT_AVAILABLE &&
+            launch_states[0].phase == LAPISID_LP_EMPTY &&
+            launch_states[1].phase == LAPISID_LP_CLEANUP_FAILED);
+    REQUIRE(rv_publish(1, LAPISID_SVM_LAUNCH_KIND_CLEANED) == ok);
+    REQUIRE(lapisid_lp_group_rollback(&group, lapisid_svm_launch_cleanup_check,
+            &launch_rv) == ok);
+    REQUIRE(group.phase == LAPISID_LP_GROUP_ROLLED_BACK &&
+            group.prepared_count == 0 &&
+            group.failed_logical_processor == LAPISID_LP_INDEX_UNKNOWN &&
+            group.launch_failure == LAPISID_STATUS_BOOT_NOT_AVAILABLE);
+    /* Each verdict of the CLEANED stage, directly. */
+    REQUIRE(rv_cleanup_is(&launch_rv, 1, 1, ok) == 0);
+    rv_write(1, LAPISID_SVM_LAUNCH_KIND_ENTERED);
+    REQUIRE(rv_cleanup_is(&launch_rv, 1, 1,
+            LAPISID_STATUS_NOT_INITIALIZED) == 0);
+    rv_write(1, LAPISID_SVM_LAUNCH_KIND_CLEANUP_FAILED);
+    REQUIRE(rv_cleanup_is(&launch_rv, 1, 1, audit) == 0);
+    launch_slots[1].status = LAPISID_STATUS_UNSUPPORTED;
+    REQUIRE(rv_cleanup_is(&launch_rv, 1, 1, LAPISID_STATUS_UNSUPPORTED) == 0);
+    rv_write(1, LAPISID_SVM_LAUNCH_KIND_CLEANED);
+    rv_seal_both(1, rv_seal(1, 9));
+    REQUIRE(rv_cleanup_is(&launch_rv, 1, 1, audit) == 0);
+    rv_write(1, LAPISID_SVM_LAUNCH_KIND_CLEANED);
+    REQUIRE(rv_cleanup_is(&launch_rv, 1, 0, audit) == 0);
+    launch_rv.decision = rv_word(0x5a);
+    REQUIRE(rv_cleanup_is(&launch_rv, 1, 1, audit) == 0);
+    launch_rv.decision = rv_word(0xc3);
+    REQUIRE(rv_cleanup_is(&launch_rv, 1, 1, ok) == 0);
+    REQUIRE(rv_cleanup_is((void *)0, 1, 1, invalid) == 0);
+    REQUIRE(rv_cleanup_is(&launch_rv, 2, 2, invalid) == 0);
+    for (i = 0; i < RV_INVALID_VARIANTS; ++i) {
+        rv_invalid(i, &copy);
+        copy.decision = LAPISID_SVM_LAUNCH_WORD(copy.epoch, 0xc3u);
+        REQUIRE(rv_cleanup_is(&copy, 0, 0, invalid) == 0);
+    }
+    memset(&state, 0, sizeof(state));
+    REQUIRE(lapisid_svm_launch_cleanup_check(0, (const lapisid_lp_state *)0,
+            &launch_rv) == invalid);
+    REQUIRE(lapisid_svm_launch_cleanup_check(0, &state, &launch_rv) == ok);
+    return 0;
+}
+
+/* No LP record of group is ACTIVE. */
+static int rv_none_active(const lapisid_lp_group *group)
+{
+    REQUIRE(group->active_count == 0 &&
+            group->phase != LAPISID_LP_GROUP_ACTIVE &&
+            launch_states[0].phase != LAPISID_LP_ACTIVE &&
+            launch_states[1].phase != LAPISID_LP_ACTIVE);
+    return 0;
+}
+
+static int rv_wait_for(uint32_t stage, uint64_t now, uint32_t verdict,
+                       uint32_t published_ok, uint32_t failed_lp,
+                       uint32_t failure)
+{
+    lapisid_svm_launch_progress progress;
+    REQUIRE(lapisid_svm_launch_wait(&launch_rv,
+            (lapisid_svm_launch_stage)stage, now, 100, &progress) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(progress.verdict == verdict &&
+            progress.published_ok == published_ok &&
+            progress.failed_logical_processor == failed_lp &&
+            progress.failure == failure);
+    return 0;
+}
+
+/* After abort: each LP waiting at its point sees ABORT and cleans up, the
+ * BSP's CLEANED wait completes and the rollback ends ROLLED_BACK with
+ * failure against failed_lp. */
+static int rv_cleaned_up(lapisid_lp_group *group, uint32_t point0,
+                         uint32_t point1, uint32_t failed_lp,
+                         lapisid_status failure)
+{
+    REQUIRE(lapisid_svm_launch_lp_decision(&launch_rv,
+            (lapisid_svm_launch_point)point0) == LAPISID_SVM_LAUNCH_ACT_ABORT &&
+            lapisid_svm_launch_lp_decision(&launch_rv,
+            (lapisid_svm_launch_point)point1) == LAPISID_SVM_LAUNCH_ACT_ABORT);
+    REQUIRE(rv_wait_for(3, 200, 3, 0, 0, 2) == 0);
+    REQUIRE(rv_publish(0, LAPISID_SVM_LAUNCH_KIND_CLEANED) ==
+            LAPISID_STATUS_OK &&
+            rv_publish(1, LAPISID_SVM_LAUNCH_KIND_CLEANED) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(rv_wait_for(3, 200, 2, 2, LAPISID_LP_INDEX_UNKNOWN, 0) == 0);
+    REQUIRE(lapisid_lp_group_rollback(group, lapisid_svm_launch_cleanup_check,
+            &launch_rv) == LAPISID_STATUS_OK);
+    REQUIRE(group->phase == LAPISID_LP_GROUP_ROLLED_BACK &&
+            group->prepared_count == 0 && group->active_count == 0 &&
+            group->failed_logical_processor == failed_lp &&
+            group->launch_failure == failure &&
+            launch_states[0].phase == LAPISID_LP_EMPTY &&
+            launch_states[1].phase == LAPISID_LP_EMPTY);
+    return 0;
+}
+
+static int test_svm_launch_flows(void)
+{
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const uint32_t unknown = LAPISID_LP_INDEX_UNKNOWN;
+    lapisid_svm_capability capability;
+    lapisid_vmcb_control_layout layouts[2];
+    const lapisid_vmcb *vmcbs[2];
+    lapisid_lp_group group;
+    lp_cleanup_log log;
+    uint32_t lp;
+    REQUIRE(rv_fixture(&capability, layouts, vmcbs, &group) == 0);
+    /* a. The dry run, end to end. */
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_SVM, npt_test_space.root_pa,
+            0, layouts) == 0);
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    REQUIRE(rv_wait_for(1, 0, 1, 0, unknown, 0) == 0);
+    for (lp = 0; lp < 2u; ++lp) {
+        REQUIRE(lapisid_svm_launch_probe_write(&launch_rv,
+                &launch_vmcbs[lp]) == ok);
+        REQUIRE(lapisid_svm_launch_publish(&launch_rv, lp,
+                LAPISID_SVM_LAUNCH_KIND_PREPARED, ok, layouts[lp].vmcb_pa,
+                (const lapisid_svm_launch_exit *)0) == ok);
+        REQUIRE(lapisid_svm_launch_lp_decision(&launch_rv,
+                LAPISID_SVM_LAUNCH_AT_RELEASE) == LAPISID_SVM_LAUNCH_ACT_WAIT);
+    }
+    REQUIRE(rv_wait_for(1, 0, 2, 2, unknown, 0) == 0);
+    REQUIRE(lapisid_svm_launch_apply_prepared(&launch_rv, &group) == ok);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, ok, 0) == 0);
+    REQUIRE(lapisid_svm_launch_release(&launch_rv, &group, &npt_test_space,
+            &launch_msrpm, &launch_iopm) == ok);
+    REQUIRE(rv_none_active(&group) == 0);
+    REQUIRE(rv_wait_for(2, 0, 1, 0, unknown, 0) == 0);
+    for (lp = 0; lp < 2u; ++lp)
+        REQUIRE(rv_enter(lp, &capability, layouts, 0x81) == 0);
+    REQUIRE(rv_wait_for(2, 0, 2, 2, unknown, 0) == 0);
+    REQUIRE(rv_none_active(&group) == 0);
+    REQUIRE(lapisid_svm_launch_abort(&launch_rv, &group, unknown,
+            LAPISID_STATUS_BOOT_NOT_AVAILABLE) == ok);
+    REQUIRE(rv_none_active(&group) == 0);
+    REQUIRE(rv_cleaned_up(&group, 2, 2, unknown,
+            LAPISID_STATUS_BOOT_NOT_AVAILABLE) == 0);
+    /* b. The commit path: every LP proceeds, and abort is refused. */
+    REQUIRE(rv_entered(&group, &capability, layouts, 3) == 0);
+    REQUIRE(rv_wait_for(2, 0, 2, 2, unknown, 0) == 0);
+    REQUIRE(lapisid_svm_launch_commit(&launch_rv, &group) == ok);
+    REQUIRE(lapisid_svm_launch_lp_decision(&launch_rv,
+            LAPISID_SVM_LAUNCH_AT_COMMIT) == LAPISID_SVM_LAUNCH_ACT_PROCEED &&
+            lapisid_svm_launch_lp_decision(&launch_rv,
+            LAPISID_SVM_LAUNCH_AT_RELEASE) == LAPISID_SVM_LAUNCH_ACT_WAIT &&
+            lapisid_svm_launch_lp_decision(&launch_rv,
+            LAPISID_SVM_LAUNCH_AT_ABORT) == LAPISID_SVM_LAUNCH_ACT_WAIT);
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 0, 4,
+            LAPISID_STATUS_AUDIT_REQUIRED) == 0);
+    group.phase = LAPISID_LP_GROUP_PREPARING;
+    REQUIRE(rv_abort_refused(&launch_rv, &group, 0, 4,
+            LAPISID_STATUS_AUDIT_REQUIRED) == 0);
+    /* c. LP 1 fails to prepare: nothing was marked, so no record is
+     * visited. */
+    REQUIRE(launch_group(&group, LAPISID_BACKEND_SVM, npt_test_space.root_pa,
+            0, layouts) == 0);
+    REQUIRE(rv_init(launch_slots, 2, RV_RIP) == 0);
+    REQUIRE(lapisid_svm_launch_probe_write(&launch_rv, &launch_vmcbs[0]) ==
+            ok);
+    REQUIRE(rv_publish(0, LAPISID_SVM_LAUNCH_KIND_PREPARED) == ok);
+    REQUIRE(rv_publish(1, LAPISID_SVM_LAUNCH_KIND_PREPARE_FAILED) == ok);
+    REQUIRE(rv_wait_for(1, 0, 4, 1, 1, 3) == 0);
+    REQUIRE(lapisid_svm_launch_abort(&launch_rv, &group, 1,
+            LAPISID_STATUS_UNSUPPORTED) == ok);
+    REQUIRE(lapisid_svm_launch_lp_decision(&launch_rv,
+            LAPISID_SVM_LAUNCH_AT_RELEASE) == LAPISID_SVM_LAUNCH_ACT_ABORT &&
+            lapisid_svm_launch_lp_decision(&launch_rv,
+            LAPISID_SVM_LAUNCH_AT_ABORT) == LAPISID_SVM_LAUNCH_ACT_ABORT);
+    REQUIRE(rv_publish(0, LAPISID_SVM_LAUNCH_KIND_CLEANED) == ok &&
+            rv_publish(1, LAPISID_SVM_LAUNCH_KIND_CLEANED) == ok);
+    REQUIRE(rv_wait_for(3, 0, 2, 2, unknown, 0) == 0);
+    memset(&log, 0, sizeof(log));
+    log.fail_index = UINT32_MAX;
+    REQUIRE(lapisid_lp_group_rollback(&group, record_lp_cleanup, &log) == ok &&
+            log.count == 0 && group.phase == LAPISID_LP_GROUP_ROLLED_BACK &&
+            group.failed_logical_processor == 1 &&
+            group.launch_failure == LAPISID_STATUS_UNSUPPORTED);
+    /* d. LP 0's probe ends in a shutdown. */
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    REQUIRE(lapisid_svm_launch_release(&launch_rv, &group, &npt_test_space,
+            &launch_msrpm, &launch_iopm) == ok);
+    REQUIRE(rv_enter(0, &capability, layouts, 0x7f) == 0);
+    REQUIRE(rv_enter(1, &capability, layouts, 0x81) == 0);
+    REQUIRE(rv_wait_for(2, 0, 4, 1, 0, 4) == 0);
+    REQUIRE(lapisid_svm_launch_abort(&launch_rv, &group, 0,
+            LAPISID_STATUS_AUDIT_REQUIRED) == ok);
+    REQUIRE(rv_cleaned_up(&group, 3, 2, 0,
+            LAPISID_STATUS_AUDIT_REQUIRED) == 0);
+    /* e. LP 1 stays silent after the release; it cleans up late. */
+    REQUIRE(rv_prepare(&group, layouts, RV_RIP) == 0);
+    REQUIRE(lapisid_svm_launch_release(&launch_rv, &group, &npt_test_space,
+            &launch_msrpm, &launch_iopm) == ok);
+    REQUIRE(rv_enter(0, &capability, layouts, 0x81) == 0);
+    REQUIRE(rv_wait_for(2, 99, 1, 1, unknown, 0) == 0);
+    REQUIRE(rv_wait_for(2, 100, 3, 1, 1, 2) == 0);
+    REQUIRE(lapisid_svm_launch_abort(&launch_rv, &group, 1,
+            LAPISID_STATUS_NOT_INITIALIZED) == ok);
+    REQUIRE(rv_cleaned_up(&group, 2, 1, 1,
+            LAPISID_STATUS_NOT_INITIALIZED) == 0);
+    return 0;
+}
+
+static int test_svm_launch_many(void)
+{
+    lapisid_svm_launch_progress progress;
+    lapisid_lp_group group;
+    uint32_t lp;
+    REQUIRE(rv_init(launch_many_slots, LAPISID_LP_MAX_COUNT, RV_RIP) == 0);
+    REQUIRE(launch_many_slots[4095].seal_head == UINT64_C(0x01020304000fff01) &&
+            launch_many_slots[4095].seal_tail == UINT64_C(0x01020304000fff01));
+    REQUIRE(rv_publish(0, LAPISID_SVM_LAUNCH_KIND_PREPARED) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(lapisid_svm_launch_wait(&launch_rv,
+            LAPISID_SVM_LAUNCH_STAGE_PREPARE, 0, 1, &progress) ==
+            LAPISID_STATUS_OK &&
+            progress.verdict == LAPISID_SVM_LAUNCH_WAIT_CONTINUE &&
+            progress.published_ok == 1);
+    for (lp = 1; lp < LAPISID_LP_MAX_COUNT; ++lp)
+        REQUIRE(rv_publish(lp, LAPISID_SVM_LAUNCH_KIND_PREPARED) ==
+                LAPISID_STATUS_OK);
+    REQUIRE(launch_many_slots[4095].seal_head == UINT64_C(0x01020304000fff02) &&
+            launch_many_slots[4095].seal_tail == UINT64_C(0x01020304000fff02) &&
+            launch_many_slots[4095].vmcb_pa == UINT64_C(0x0901f000));
+    REQUIRE(lapisid_svm_launch_wait(&launch_rv,
+            LAPISID_SVM_LAUNCH_STAGE_PREPARE, 0, 1, &progress) ==
+            LAPISID_STATUS_OK &&
+            progress.verdict == LAPISID_SVM_LAUNCH_WAIT_COMPLETE &&
+            progress.published_ok == LAPISID_LP_MAX_COUNT);
+    REQUIRE(lapisid_lp_group_initialize(launch_many_states,
+            LAPISID_LP_MAX_COUNT, LAPISID_BACKEND_SVM, &launch_policy,
+            UINT64_C(0x9000), &group) == LAPISID_STATUS_OK);
+    REQUIRE(lapisid_svm_launch_apply_prepared(&launch_rv, &group) ==
+            LAPISID_STATUS_OK);
+    REQUIRE(group.prepared_count == LAPISID_LP_MAX_COUNT &&
+            launch_many_states[4095].phase == LAPISID_LP_PREPARED &&
+            launch_many_states[4095].control_page_pa ==
+            UINT64_C(0x0901f000));
+    return 0;
+}
+
+static int test_svm_launch_rendezvous(void)
+{
+    REQUIRE(test_svm_launch_layout() == 0);
+    REQUIRE(test_svm_launch_initialize() == 0);
+    REQUIRE(test_svm_launch_publish() == 0);
+    REQUIRE(test_svm_launch_classify() == 0);
+    REQUIRE(test_svm_launch_wait() == 0);
+    REQUIRE(test_svm_launch_lp_decision() == 0);
+    REQUIRE(test_svm_launch_apply_prepared() == 0);
+    REQUIRE(test_svm_launch_probe_write() == 0);
+    REQUIRE(test_svm_launch_release() == 0);
+    REQUIRE(test_svm_launch_check_entry() == 0);
+    REQUIRE(test_svm_launch_check_exit() == 0);
+    REQUIRE(test_svm_launch_commit() == 0);
+    REQUIRE(test_svm_launch_abort() == 0);
+    REQUIRE(test_svm_launch_cleanup() == 0);
+    REQUIRE(test_svm_launch_flows() == 0);
+    REQUIRE(test_svm_launch_many() == 0);
+    return 0;
+}
+
 int main(void)
 {
     REQUIRE(test_uuid() == 0);
@@ -16526,8 +19294,9 @@ int main(void)
     REQUIRE(test_npt_regions_check() == 0);
     REQUIRE(test_memory_zones() == 0);
     REQUIRE(test_npt_sources() == 0);
+    REQUIRE(test_svm_launch_rendezvous() == 0);
     REQUIRE(test_latency_policy() == 0);
     REQUIRE(test_uefi_exit_status() == 0);
-    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser and binding check, ACPI snapshot check (synthetic tables) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published; TPM and IOMMU tables refused), MTRR memory-type map, NPT region list, DRAM/MMIO zones and UEFI memory-map classes (synthetic MTRR, TOP_MEM, IORR, memory-map and device-range values; no MSR or firmware access), latency statistics/budget and UEFI exit status (not hardware activation)");
+    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser and binding check, ACPI snapshot check (synthetic tables) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published; TPM and IOMMU tables refused), all-LP launch rendezvous (sealed slots, decision word, probe image, entry and exit checks, commit and abort; host-side protocol only, no VMRUN), MTRR memory-type map, NPT region list, DRAM/MMIO zones and UEFI memory-map classes (synthetic MTRR, TOP_MEM, IORR, memory-map and device-range values; no MSR or firmware access), latency statistics/budget and UEFI exit status (not hardware activation)");
     return 0;
 }

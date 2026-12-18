@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), pengklasifikasi memory map UEFI dan pengikatannya ke launch, snapshot ACPI dan penolakan TPM/IOMMU di launch, serta allowlist EVENTINJ #GP(0)/#DB
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), pengklasifikasi memory map UEFI dan pengikatannya ke launch, snapshot ACPI dan penolakan TPM/IOMMU di launch, allowlist EVENTINJ #GP(0)/#DB, serta rendezvous peluncuran seluruh LP dan VMRUN probe
 
-Status 2026-12-16, ditambah §9 sampai §22 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §23 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -90,7 +90,7 @@ Kewajiban runtime yang tidak dapat diperiksa host-side, sehingga belum ada yang 
 
   Sebelum keputusan itu baseline adalah `94440008h` tanpa IOIO_PROT. Setiap IN dan OUT guest saat itu mencapai port tanpa exit dan tanpa audit; pilihan yang ditimbang tercatat di §8.8.
 - **Memori peta.** Kedua peta ditulis dan diperiksa pada alamat fisiknya lewat mapping WB dengan C-bit 0, dan tidak ada perangkat yang menulisnya lewat DMA (§8.5).
-- **TLB_CONTROL.** Runtime menulis flush capability (`03h`/`01h`) sebelum VMRUN pertama pada ASID dan setelah setiap perubahan NPT yang mengurangi izin, menghapus present bit atau mengubah translasi (§15.16.1 hanya mengizinkan 011b/001b di sana, tidak 07h). Nilai `00h` hanya ditulis setelah VMRUN memakai flush itu.
+- **TLB_CONTROL.** Runtime menulis flush capability (`03h`/`01h`) sebelum VMRUN pertama pada ASID dan setelah setiap perubahan NPT yang mengurangi izin, menghapus present bit atau mengubah translasi (§15.16.1 hanya mengizinkan 011b/001b di sana, tidak 07h). Nilai `00h` hanya ditulis setelah VMRUN memakai flush itu. Pada desain B, `lapisid_svm_launch_check_entry` mewajibkan TLB_CONTROL sama dengan flush capability tepat sebelum VMRUN probe (§23.5). Sesudah INIT apa pun flush ditulis lagi (§23.6, O15), dan continuation P8 memerlukan flush kedua, karena VMRUN tidak mem-flush saat CR0, CR3, CR4 atau EFER berubah (§23.9).
 
 ## 4. Ledger kepemilikan halaman (`src/vmm/ept_npt/page_ownership.{h,c}`)
 
@@ -340,7 +340,7 @@ Urutan launch (kode launch belum ada):
 
 1. BSP mengklaim MSR_PERMISSION_MAP (2 halaman) dan IO_PERMISSION_MAP (3 halaman), memetakannya VA = PA, WB dan C-bit 0, lalu memanggil `initialize` dan `check` untuk kedua peta sebelum AP dimulai.
 2. Setiap LP menjalankan `lapisid_vmcb_initialize_control`, `lapisid_vmcb_check_ownership` (pada desain B `lapisid_vmcb_check_npt_ownership`, §9.4), kedua `check` peta dan `lapisid_vmcb_check_control`, lalu melapor ke rendezvous launch (desain B, §6). TLB_CONTROL untuk VMRUN pertama sudah ditulis `initialize_control` (flush capability).
-3. Tidak ada LP yang menjalankan VMRUN sebelum semua LP melapor `OK`; pada desain B, BSP memutuskan dengan `lapisid_vmcb_check_launch` (§9.4). Satu hasil selain `OK` me-rollback semua LP sebelum ada VMRUN. Tidak ada peta cadangan, status parsial atau percobaan ulang dengan peta lain.
+3. Tidak ada LP yang menjalankan VMRUN sebelum semua LP melapor `OK`; pada desain B, BSP memutuskan dengan `lapisid_vmcb_check_launch` (§9.4). Satu hasil selain `OK` me-rollback semua LP sebelum ada VMRUN. Tidak ada peta cadangan, status parsial atau percobaan ulang dengan peta lain. Protokol yang membawa laporan itu ke BSP, melepas LP dan memutuskan commit atau rollback ada di §23.
 4. Setelah launch, pemeriksaan isi peta dan `check_ownership` tidak dijalankan lagi, karena peta dan NPT (desain B) tidak berubah. Peta tidak ditulis lagi. `check_control` dirancang untuk dijalankan sebelum setiap VMRUN, termasuk re-entry setelah #VMEXIT (`vmcb.h`); biayanya ikut diukur bersama jalur exit (docs/15 §4).
 
 ### 8.6 Catatan untuk langkah 5 (belum diimplementasikan)
@@ -569,9 +569,9 @@ Semua pemeriksaan terjadi sebelum tulisan pertama. Bila build gagal, tidak ada t
 ### 9.4 Urutan publikasi (langkah 3 diimplementasikan host-side)
 
 1. **BSP.** Gate kapabilitas seluruh LP dijalankan. Ledger diinisialisasi dengan lebar efektif dan jumlah LP capability, yang harus sama dengan jumlah LP grup. Build, `check_binding` dan karena itu `check_launch` menolak ledger dengan jumlah LP lain. Lalu pool, VMCB, MSRPM serta IOPM diklaim. Region dibentuk dari memory map UEFI, dipecah di batas MTRR, tanpa halaman local APIC (kewajiban INIT §3), dengan indeks PAT host per region. Lalu `required_tables`, build dan audit. Grup P7a diinisialisasi dengan `root_pa` sebagai root, dan kedua peta izin ditulis dan diperiksa (§8.5 langkah 1). *Pembentukan region dari peta MTRR, range sumber dan PAT host ada host-side (§13). Pengambilan MSR dan memory map, pemuatan PAT host dan pemanggilnya belum diimplementasikan.*
-2. **Setiap LP.** `lapisid_vmcb_initialize_control` dengan N_CR3 = `root_pa` dan TLB_CONTROL = flush pertama capability (03h dengan FlushByAsid, selain itu 01h). Lalu `check_control` dan `check_npt_ownership` untuk LP itu. LP yang lolos dilaporkan dengan `lapisid_lp_group_mark_prepared(group, lp, vmcb_pa)`, dan LP yang gagal dengan `lapisid_lp_group_fail`. P7a tidak memakai operasi atomik, jadi laporan harus diserialisasi, misalnya setiap LP menulis slot miliknya dan BSP menerapkannya ke grup menurut urutan indeks. *Fungsi per LP ada; serialisasi belum.*
-3. **Rendezvous.** BSP menunggu semua LP dengan timeout. LP yang tidak melapor tetap `EMPTY`. Lalu BSP menjalankan `lapisid_vmcb_check_launch` sekali. Bila hasilnya `OK`, semua LP dilepas. Selain itu, grup sudah `ROLLBACK_REQUIRED` dan seluruh LP di-rollback dengan `lapisid_lp_group_rollback` tanpa VMRUN. *Keputusan ini diimplementasikan host-side; IPI dan penantian belum.*
-4. **VMRUN pertama** di setiap LP mengonsumsi flush itu. LP menandai dirinya aktif (`mark_active`) hanya setelah VMRUN-nya berhasil. Sesudahnya runtime menulis TLB_CONTROL 00h (`vmcb.h`). *Belum diimplementasikan.*
+2. **Setiap LP.** `lapisid_vmcb_initialize_control` dengan N_CR3 = `root_pa` dan TLB_CONTROL = flush pertama capability (03h dengan FlushByAsid, selain itu 01h). Lalu `check_control` dan `check_npt_ownership` untuk LP itu. LP yang lolos dilaporkan dengan `lapisid_lp_group_mark_prepared(group, lp, vmcb_pa)`, dan LP yang gagal dengan `lapisid_lp_group_fail`. P7a tidak memakai operasi atomik, jadi laporan harus diserialisasi, misalnya setiap LP menulis slot miliknya dan BSP menerapkannya ke grup menurut urutan indeks. *Fungsi per LP ada. Serialisasinya ada host-side di §23: setiap LP menerbitkan slot 64 byte miliknya (`lapisid_svm_launch_publish`), dan BSP menerapkannya ke grup menurut urutan indeks (`lapisid_svm_launch_apply_prepared`). Pemanggilnya belum ada.*
+3. **Rendezvous.** BSP menunggu semua LP dengan timeout. LP yang tidak melapor tetap `EMPTY`. Lalu BSP menjalankan `lapisid_vmcb_check_launch` sekali. Bila hasilnya `OK`, semua LP dilepas. Selain itu, grup sudah `ROLLBACK_REQUIRED` dan seluruh LP di-rollback dengan `lapisid_lp_group_rollback` tanpa VMRUN. *Keputusan ini diimplementasikan host-side, demikian juga keputusan penantian dan word release atau abort (§23: `wait`, `release`, `abort`). `StartupAllAPs`, poll dengan TSC dan nilai deadline belum (§23.3, OQ2).*
+4. **VMRUN pertama** di setiap LP adalah VMRUN probe (§23): ia mengonsumsi flush itu dan berakhir dengan #VMEXIT VMMCALL. Tepat sebelumnya `lapisid_svm_launch_check_entry` memeriksa state host, VMCB dan byte probe LP itu, dan sesudahnya `check_exit` memeriksa exit-nya. BSP menandai semua LP aktif lewat `lapisid_svm_launch_commit` hanya bila setiap LP melaporkan exit probe yang tepat. Selain itu semua LP di-rollback sesudah melaporkan CLEANED. TLB_CONTROL 00h dan continuation Windows adalah milik P8. *Keputusannya diimplementasikan host-side (§23). VMRUN, CLGI, STGI dan prosedur LP belum (§23.10).*
 5. **Setelah launch.** NPT tidak berubah dan tidak ada shootdown. Proteksi baru atau remap MMIO memerlukan teardown seluruh LP dan relaunch. Pool yang sedang dipublikasikan tidak dibangun ulang sebelum semua LP keluar dari guest secara permanen.
 
 `lapisid_vmcb_check_launch` memeriksa dalam urutan ini, dan status kegagalan pertama yang dipakai:
@@ -600,7 +600,7 @@ Setiap kegagalan dengan grup tidak NULL dicatat ke grup terhadap LP pertama yang
 - Semua halaman LapisID, termasuk tabel ini dan daftar region, berada di range ledger, dan range itu tidak ada di memory map yang diberikan ke Windows.
 - Pool ditulis dan dibaca lewat mapping WB dengan C-bit 0 dan VA = PA. Tidak ada perangkat yang menulisnya lewat DMA (IOMMU adalah tahap tersendiri).
 - `vmcbs[i]` yang diperiksa `lapisid_vmcb_check_launch` adalah halaman di `layouts[i].vmcb_pa` (VA = PA), yaitu VMCB yang benar-benar dijalankan LP i. Pointer ganda ditolak, tetapi kecocokan VA dengan PA tidak dapat diperiksa host-side.
-- Laporan LP ke grup P7a diserialisasi, dan antara `check_launch` yang `OK` dan VMRUN pertama setiap LP tidak ada yang menulis VMCB, ledger, space atau tabel. Semua LP menunggu di rendezvous.
+- Laporan LP ke grup P7a diserialisasi, dan antara `check_launch` yang `OK` dan VMRUN pertama setiap LP tidak ada yang menulis VMCB, ledger, space atau tabel. Semua LP menunggu di rendezvous. Serialisasi dan penantian itu adalah protokol §23, dengan kewajiban runtime di §23.6. `check_entry` memeriksa ulang VMCB dan state host setiap LP tepat sebelum VMRUN probe, tetapi tidak mengaudit ulang ledger, space atau tabel.
 
 ### 9.6 Bukti
 
@@ -642,9 +642,9 @@ Setiap kegagalan dengan grup tidak NULL dicatat ke grup terhadap LP pertama yang
 
 ### 9.7 Risiko terbuka
 
-- **Runtime belum ada.** Keputusan launch sudah ada host-side (`lapisid_vmcb_check_launch`), tetapi belum ada VMRUN, IPI, penantian rendezvous dengan timeout, serialisasi laporan LP ke grup, pengambilan memory map UEFI dan MTRR, maupun penulisan N_CR3 ke VMCB yang dijalankan.
-- **Keputusan launch membaca VMCB lewat pointer pemanggil.** Pointer ganda ditolak, tetapi bahwa `vmcbs[i]` adalah halaman di `layouts[i].vmcb_pa` (VA = PA) adalah kewajiban runtime (§9.5). Isi MSRPM/IOPM tidak diperiksa ulang di rendezvous (§8.5 langkah 1), dan host save area (VM_HSAVE_PA) per LP belum termasuk pemeriksaan launch.
-- **Kewajiban §9.5 belum diperiksa kode** (NXE, LA57, PAT host termasuk PA0 = WB, A/D di RAM tabel guest).
+- **Runtime belum ada.** Keputusan launch dan protokol rendezvous sudah ada host-side (`lapisid_vmcb_check_launch`, §23), termasuk serialisasi laporan LP ke grup. Yang belum: VMRUN, `StartupAllAPs`, poll dengan TSC dan deadline, pengambilan memory map UEFI dan MTRR, maupun penulisan N_CR3 ke VMCB yang dijalankan (§23.10).
+- **Keputusan launch membaca VMCB lewat pointer pemanggil.** Pointer ganda ditolak, tetapi bahwa `vmcbs[i]` adalah halaman di `layouts[i].vmcb_pa` (VA = PA) adalah kewajiban runtime (§9.5). Isi MSRPM/IOPM tidak diperiksa ulang di rendezvous (§8.5 langkah 1). Host save area (VM_HSAVE_PA) per LP kini diperiksa `check_entry`: bukan nol, selaras 4 KiB, di bawah lebar efektif, tidak dipetakan READ oleh NPT, dan bukan N_CR3, halaman pool, atau VMCB, MSRPM atau IOPM LP itu (§23.5). Klaim HOST_STATE-nya belum (OQ8).
+- **Kewajiban §9.5 sebagian diperiksa kode.** `check_launch` memeriksa PAT host yang diberikan, termasuk PA0 = WB (§13). `lapisid_svm_launch_check_entry` membandingkan EFER.SVME dan NXE, CR4.LA57 dan MSR PAT yang dibaca runtime dengan nilai itu tepat sebelum VMRUN probe (§23.5). A/D di RAM tabel guest belum diperiksa.
 - **Ukuran.** Pool paling banyak 65536 tabel (256 MiB). Memetakan seluruh 2^48 dengan leaf 2 MiB membutuhkan 262.657 tabel tanpa range terlindungi (setiap range yang memecah blok 2 MiB menambah page table) dan ditolak, jadi region harus terbatas pada RAM dan MMIO yang ada. Leaf 1 GiB tidak dipakai; dampaknya pada TLB diukur nanti.
 - **Lookup bukan model hardware.** Lookup hanya mendekode format entri build (§9.3). Bukti tentang entri mana yang diikuti hardware memerlukan walker model APM tersendiri; keputusan isolasi tetap ada di audit, yang membandingkan setiap entri.
 - **Entri tabel non-leaf** selalu R/W dan tanpa NX, sehingga izin ditentukan oleh leaf.
@@ -2587,3 +2587,412 @@ Test hingga tidak dapat memaku himpunan 64-bit secara persis. Misalnya, `#GP` de
   - Probe header H3 (konstanta real mode diubah) mati di pin konstanta: baris 5566 di Clang dan 5564 di GCC.
 - **Stack tidak berubah.** Frame `check_launch` 2416 byte (GCC) dan 2392 (Clang dan MSVC), rantai terdalam 5896 dan 5912.
 - **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+## 23. Langkah 4 (desain B) — rendezvous peluncuran seluruh LP dan VMRUN probe (`src/vmm/svm/launch_rendezvous.{h,c}`)
+
+Status 2026-12-17: **host-side saja.** Modul baru ini hanya menghitung pemeriksaan dan keputusan protokol launch atas memori yang diberikan pemanggil. Ia tidak menjalankan IPI, akses MSR, CLGI, STGI, VMRUN, PAUSE atau loop tunggu, dan tidak mengalokasikan apa pun. Runtime yang menjalankan langkah-langkahnya (§23.3) belum ada, jadi tetap tidak ada yang menjalankan VMRUN. Keputusan desainnya didelegasikan pemilik (§14.1) dan dicatat di §23.2. Tidak ada yang memerlukan tindakan pemilik sekarang.
+
+### 23.1 Celah yang ditutup
+
+Sebelum potongan ini, §9.4 dan §9.7 menyisakan protokol launch tanpa kode:
+
+- laporan LP ke grup P7a harus diserialisasi, karena P7a tidak memakai operasi atomik ("serialisasi belum", §9.4 langkah 2);
+- `check_launch` memutuskan sekali untuk semua LP, tetapi tidak ada aturan bagaimana setiap LP mengetahui keputusan itu, dan apa yang terjadi bila satu LP gagal sesudah dilepas;
+- `mark_active` dijalankan "hanya setelah VMRUN-nya berhasil", tanpa definisi berhasil dan tanpa cara BSP mengetahuinya;
+- isi MSRPM dan IOPM tidak diperiksa ulang di rendezvous, dan host save area (VM_HSAVE_PA) setiap LP tidak termasuk pemeriksaan launch (§9.7 butir 2);
+- kewajiban host §9.5 (EFER.NXE, CR4.LA57, PAT) belum diperiksa kode (§9.7 butir 3).
+
+Potongan ini menutup sisi host-side protokol itu:
+
+- slot laporan 64 byte per LP, yang ditulis hanya oleh LP itu;
+- satu word keputusan, yang ditulis hanya oleh BSP;
+- penerapan laporan ke grup oleh BSP menurut urutan indeks;
+- pelepasan yang memeriksa ulang peta izin dan halaman probe;
+- pemeriksaan setiap LP tepat sebelum dan sesudah VMRUN pertamanya;
+- commit atau abort untuk semua LP sekaligus;
+- pemeriksaan cleanup yang dipakai `lapisid_lp_group_rollback`.
+
+### 23.2 Keputusan delegasi (RV1–RV20)
+
+Rancangan dipilih lewat panel tiga desain independen dan seorang penilai, yang memeriksa setiap klaim desain terhadap repo. Ketiga desain itu: minimal, protokol lengkap, dan risk-first. Risk-first menang dengan skor 47 dari 60, protokol lengkap 42 dan minimal 41, dan dipakai dengan cangkokan dari dua yang lain. Fakta APM dan UEFI yang menjadi dasarnya diperiksa terpisah sebelum kode ditulis (§23.9). Prefiks RV (rendezvous) dipakai untuk keputusan dan GW untuk jendela GIF 0, karena D, E, J, K, L, M, N, S, U dan W sudah dipakai di dokumen ini, dan Q dicadangkan untuk catatan platform (potongan berikutnya). Langkah A1–A11 dan B1–B6 di §23.3 adalah langkah protokol, bukan ID mutan; mutan run 29 disebut "mutan" beserta ID-nya.
+
+| ID | Keputusan | Alasan |
+|---|---|---|
+| RV1 | Satu modul, `launch_rendezvous.{h,c}`. Hanya BSP yang menulis grup P7a dan word keputusan. Setiap LP hanya menulis slot 64 byte miliknya dan VMCB-nya | P7a tidak memakai operasi atomik. Dengan satu penulis per word, urutan TSO x86-64 cukup |
+| RV2 | VMRUN pertama di setiap LP menjalankan probe minimal yang terpisah, bukan konteks Windows. Probe berjalan di protected mode 32-bit tanpa paging, CPL 0, IF 0 dan IDTR limit 0, tanpa injeksi, dengan VMMCALL sebagai instruksi pertama | Cakupan event di probe (§23.3, §23.9): INTR tertahan oleh IF 0; NMI dan exception selain #MC berakhir lewat IDTR limit 0 sebagai triple fault dan #VMEXIT(SHUTDOWN); #MC dengan CR4.MCE 0 adalah shutdown event, jadi exit SHUTDOWN (atau #VMEXIT(MC) bila CPUID melaporkan HOST_MCE_OVERRIDE dan CR4.MCE host 1; lab tidak melaporkannya) atau shutdown prosesor untuk error yang tidak dapat dibatasi; INIT memberi #VMEXIT(INIT); SMI menjalankan firmware SMM dan kembali ke probe, dan di bawah SMMLOCK tidak dapat di-intercept. Jadi tidak ada instruksi guest selain VMMCALL yang berjalan sebelum keputusan. Firmware SMM dapat berjalan, seperti di host; perubahan state yang membuat probe tidak berakhir di VMMCALL pada `probe_rip` gagal di `check_exit`, dan state probe lain tidak dipakai sesudahnya. Rollback seluruh LP tetap terjadi sebelum instruksi guest pertama. Konteks Windows milik P8 |
+| RV3 | Tidak ada LP yang mengubah state prosesor (MSR, CR, IDT, GIF) sebelum melihat RELEASE dari epoch-nya. Persiapan hanya menulis VMCB dan slot LP itu | Abort sebelum pelepasan tidak membutuhkan pemulihan state prosesor |
+| RV4 | Aturan anti-split: LP hanya bertindak atas word persis dari epoch-nya, dan word lain berarti menunggu. Di titik AT_ABORT, LP hanya bertindak atas ABORT dan tidak pernah lanjut. LP tidak punya timeout; hanya BSP yang punya deadline | Word yang rusak tidak pernah dibaca sebagai ABORT. Jadi tidak ada LP yang kembali ke native sementara LP lain menjalankan guest sesudah COMMIT. Desain risk-first semula membaca word asing sebagai ABORT |
+| RV5 | Interlock word keputusan: release hanya dari COLLECTING, commit hanya dari RELEASE, dan abort dari COLLECTING, RELEASE atau ABORT (idempoten). Tidak pernah di atas COMMIT atau word yang tidak dikenal. Kode 3Ch, 5Ah, A5h dan C3h saling berjarak Hamming paling sedikit 4 | Satu kesalahan bit tidak mengubah satu kode menjadi kode lain |
+| RV6 | Modul ini tidak pernah menulis ke grup ACTIVE dan tidak pernah menimpa COMMIT. Kegagalan sesudah commit milik teardown P8 | Sesudah COMMIT, LP sudah menjalankan guest. Abort di sana hanya akan mengubah word yang tidak lagi dibaca siapa pun |
+| RV7 | BSP tidak pernah membaca field VMCB yang ditulis #VMEXIT LP lain. Setiap LP menyalin bukti exit ke slotnya, dan aturan payload slot mengikatnya ke exit probe. Commit berjalan dua pass: semua slot diperiksa dulu, baru semua record ditandai aktif | Visibilitas tulisan #VMEXIT ke VMCB bagi LP lain tidak diverifikasi APM. Dengan dua pass, tidak ada record yang menjadi ACTIVE saat commit ditolak |
+| RV8 | Status slot hanya 1, 3 atau 4 (`INVALID_ARGUMENT`, `UNSUPPORTED`, `AUDIT_REQUIRED`). LP memetakan status lain ke 4 | Di grup, `NOT_INITIALIZED` selalu berarti LP yang diam, dan `BOOT_NOT_AVAILABLE` selalu berarti dry run |
+| RV9 | Dry run sampai P8: sesudah wait(ENTRY) `COMPLETE`, runtime memanggil abort(LP tidak dikenal, `BOOT_NOT_AVAILABLE`) dan tidak pernah memanggil commit. Ini kewajiban runtime (O7), tidak dipaksakan kode | Commit harus tetap teruji host-side untuk P8. Flag build hanya menambah konfigurasi yang tidak teruji (OQ14) |
+| RV10 | Memori protokol dibebaskan hanya bila setiap slot CLEANED, grup `ROLLED_BACK`, dan WaitEvent MP services sudah menyala. Selain itu memorinya tidak pernah dibebaskan | AP yang masih membaca slot tidak boleh melihat memori yang sudah dipakai ulang |
+| RV11 | Periksa dulu, baru tulis. Image state-save ditulis saat persiapan, sebelum `check_launch`, jadi butir terakhir §9.5 tetap benar. Tiga byte probe ditulis release hanya sesudah NPT membuktikan halamannya memori guest executable yang identity-mapped | Release tidak pernah menulis ke halaman yang tidak dipetakan untuk guest, misalnya halaman ledger |
+| RV12 | Urutan memori dijaga oleh akses volatile per field dan compiler barrier eksplisit di atas TSO x86-64, tidak oleh batas unit translasi atau ketiadaan LTO | Kebenaran protokol tidak boleh bergantung pada cara build |
+| RV13 | Host view memuat VM_HSAVE_PA. Nilainya harus bukan 0, selaras 4 KiB, dan tidak terjangkau guest: lookup READ di space harus gagal. Sesudah review (§23.8), nilainya juga harus di bawah lebar alamat fisik efektif space, dan bukan halaman LapisID yang terlihat oleh `check_entry`: N_CR3, halaman pool space (tabel dan halaman cadangan), serta halaman VMCB, MSRPM dan IOPM layout LP itu | VMRUN menyimpan state host di VM_HSAVE_PA. Di luar SEV-SNP, APM tidak mendefinisikan VMRUN dengan nilai 0 (§23.9). Dengan SME, alamat di atas lebar efektif dapat menjadi alias halaman yang dipetakan, dan tulisan state host ke tabel NPT, VMCB atau peta izin merusak halaman yang dipercaya. Halaman LP lain dan sisa host menunggu klaim ledger HOST_STATE (O11, OQ8) |
+| RV14 | BSP adalah LP b dari WhoAmI, tidak diasumsikan 0. Urutan indeks mengikuti nomor prosesor MP services, sama seperti pencocokan daftar LP firmware (§10), jadi slot i, record i dan capture i adalah LP yang sama | WhoAmI memberi nomor handle MP services, yang 0 hanya bila BSP punya APIC ID terendah (OQ16) |
+| RV15 | Satu percobaan per boot, dan satu epoch baru yang bukan 0 per percobaan | Epoch baru sesudah abort membutuhkan epoch yang dipegang setiap LP sebagai parameter publish dan lp_decision (OQ1) |
+| RV16 | `group_is_ready` juga mewajibkan `states` dan policy grup bukan NULL. Ini tambahan atas rancangan penilai, diputuskan saat implementasi | Grup rusak ditolak `AUDIT_REQUIRED`, bukan dibaca lewat pointer NULL di loop record |
+| RV17 | `check_entry` juga mewajibkan root space sama dengan N_CR3 layout, dan EVENTINJ 0. Ini juga tambahan saat implementasi | Lookup VM_HSAVE_PA hanya bermakna untuk space yang benar-benar di-walk VMCB itu. `check_control` juga menerima `#GP(0)` dan `#DB` (§22), yang tidak boleh diterima probe |
+| RV18 | Abort memakai daftar fase yang diizinkan (`PREPARING`, `ROLLBACK_REQUIRED`, `ROLLBACK_FAILED`), bukan "bukan `ROLLED_BACK`". Status `lapisid_lp_group_fail` dikembalikan, dan word ABORT selalu ditulis | Fase ACTIVE dan fase yang tidak dikenal ditolak dengan aturan yang sama. Menulis ulang ABORT di atas ABORT tidak mengubah apa pun, jadi pemeriksaan "bila belum ABORT" dari rancangan dihapus |
+| RV19 | Publish tidak memeriksa batas atas kind di langkah argumen. Kind di atas CLEANUP_FAILED tidak cocok dengan payload apa pun, jadi tetap ditolak `INVALID_ARGUMENT` tanpa tulisan, oleh aturan payload | Hasilnya sama dengan pemeriksaan terpisah, dengan satu aturan lebih sedikit |
+| RV20 | Nama: field rendezvous `logical_processor_count` (rancangan: `count`), dan parameter bukti exit di publish dan check_exit `evidence` (rancangan: `exit`) | Konsisten dengan `lp_state.h`, dan menghindari bentrok dengan nama field `exit` di slot |
+
+**Jawaban pertanyaan terbuka penilai** (juga keputusan delegasi, kecuali yang disebut milik pemilik):
+
+- **OQ1, percobaan ulang:** satu percobaan per boot (RV15).
+- **OQ2, deadline:** nilainya diukur di mesin lab Zen 3, mulai dari 100 ms per tahap dengan TSC BSP. Belum ada di kode.
+- **OQ3, hasil fatal: halt atau ResetSystem.** Ini **keputusan pemilik**, karena menyentuh firmware dan keamanan. Belum dibutuhkan sebelum runtime ada.
+- **OQ4, sesudah dry run yang berhasil:** ditunda ke penempatan P8. Sampai itu tidak ada yang berjalan.
+- **OQ5, INIT yang tertahan di GW2:** fail-closed untuk dry run. INIT itu menjadi INIT native saat STGI di B6, LP itu hilang, grup berakhir `ROLLBACK_FAILED` dan boot berhenti (O8). R_INIT dengan handler #SX LapisID ditunda.
+- **OQ6, NMI selama probe:** fail-closed untuk dry run. Hasilnya #VMEXIT(SHUTDOWN), lalu ENTRY_FAILED dan abort, dan NMI itu hilang bagi host. Penyampaian ulang lewat rute self-NMI ditunda.
+- **OQ7, probe terpisah:** dipertahankan, dan ditinjau lagi di P8.
+- **OQ8, pemeriksaan klaim HOST_STATE untuk VM_HSAVE_PA:** ditunda. Pilihannya pemeriksaan di sisi LP sebelum CLGI, atau oleh BSP, yang membutuhkan PA itu di slot yang sudah penuh. Sejak review, `check_entry` sudah menolak halaman yang dapat dilihatnya (RV13). Yang masih menunggu OQ8: halaman VMCB LP lain, halaman rendezvous dan slot, serta kewajiban bahwa halaman itu berada di rentang terproteksi ledger dan diklaim HOST_STATE untuk LP itu.
+- **OQ9, `check_launch` mencatat ke grup ACTIVE:** `check_launch` tidak pernah dipanggil sesudah commit (kewajiban O3). Mengubahnya agar menolak grup ACTIVE sebelum mencatat adalah potongan berikutnya.
+- **OQ10, penempatan di alur boot:** sebelum ExitBootServices, karena protokol membutuhkan MP services (O12). Penempatan persisnya milik P8.
+- **OQ11, halaman probe:** RAM guest WB di bawah 4 GiB, satu halaman untuk semua LP. Tipe alokasi dan pembersihan tiga byte sesudahnya ditunda.
+- **OQ12, barrier untuk MSVC sungguhan:** `_ReadWriteBarrier` diterima untuk sekarang. Gate hanya membangun dengan Clang dan GCC, dan target MSVC memakai Clang. Ditinjau lagi bila cl.exe dipakai.
+- **OQ13, biaya `apply_prepared`:** O(N²) karena pemindaian duplikat di `mark_prepared`, sekitar 8 juta perbandingan pada 4096 LP, di luar jendela GIF 0. Diterima.
+- **OQ14, aturan dry run di kode:** tetap kewajiban (RV9).
+- **OQ15, probe yang macet:** IPI NMI ke LP yang melewati deadline ENTRY ditunda. Bila ada, IDTR limit 0 akan mengubahnya menjadi exit SHUTDOWN.
+- **OQ16, urutan indeks:** nomor prosesor MP services (RV14).
+
+### 23.3 Protokol runtime (belum diimplementasikan)
+
+BSP adalah LP b (RV14) dan menjalankan sendiri langkah LP untuk slot b.
+
+**Langkah BSP:**
+
+- **A1.** Bangun ledger, space, kedua peta, layout, halaman HOST_STATE dan grup, lalu `initialize`.
+- **A2.** `StartupAllAPs` dengan prosedur LP, SingleThread FALSE, WaitEvent bukan NULL, TimeoutInMicroseconds 0 dan argumen rendezvous. Lalu B1 untuk slot b.
+- **A3.** Poll `wait(PREPARE)`. Bila `FAILED` atau `EXPIRED`, lanjut ke A9 dengan nilai progress.
+- **A4.** `apply_prepared`. Selain `OK`: A9 dengan (LP tidak dikenal, status).
+- **A5.** `check_launch` dengan `rv->host_pat`. Selain `OK`: A9.
+- **A6.** `release`. Selain `OK`: A9.
+- **A7.** B3 dan B4 untuk slot b, lalu poll `wait(ENTRY)` di dalam GW2 milik BSP sendiri. Bila `FAILED` atau `EXPIRED`: A9.
+- **A8.** Bila `COMPLETE`: sampai P8, A9 dengan (LP tidak dikenal, `BOOT_NOT_AVAILABLE`). Sesudah P8: `commit`, lalu continuation.
+- **A9.** `abort`. Bila abort menolak: halt (O8). Selain itu, bila BSP sudah menjalankan B3.1 (CLI) atau langkah sesudahnya untuk slot b, ia menjalankan B6 apa pun hasil `check_entry`-nya. Hanya bila BSP belum memulai B3, ia publish CLEANED langsung.
+- **A10.** Poll `wait(CLEANED)`, lalu `lapisid_lp_group_rollback(group, lapisid_svm_launch_cleanup_check, rv)`.
+- **A11.** Bila wait `COMPLETE`, rollback berakhir `ROLLED_BACK` dan WaitEvent sudah menyala, bebaskan memori (RV10) dan lanjut menurut kebijakan (OQ4). Selain itu halt (OQ3).
+
+**Langkah LP i.** map(s) mempertahankan status 1, 3 atau 4 dan mengubah status lain menjadi 4 (RV8).
+
+- **B1. Persiapan.** `initialize_control`, `check_control`, `check_npt_ownership(i)` dan `probe_write`. Lalu publish PREPARED(0, `layout.vmcb_pa`, tanpa exit), atau PREPARE_FAILED(map(s), 0, tanpa exit). Bila publish sendiri menolak, kembali dari prosedur; tidak ada state prosesor yang berubah.
+- **B2. Menunggu.** Spin dengan PAUSE atas `lp_decision`: AT_RELEASE sesudah PREPARED, AT_ABORT sesudah PREPARE_FAILED. Bila ABORT, publish CLEANED dan kembali. Bila PROCEED, lanjut ke B3.
+- **B3. Masuk.**
+  1. CLI. Firmware dapat memasuki prosedur AP dengan IF 1 (§23.9).
+  2. CPUID, sebagai instruksi serialisasi, karena byte probe ditulis LP lain.
+  3. Simpan PAT, VM_HSAVE_PA dan EFER.
+  4. Tulis PAT = `host_pat`, VM_HSAVE_PA = halaman HOST_STATE milik LP itu, dan EFER.SVME = 1.
+  5. CLGI.
+  6. Baca balik EFER, CR4, PAT dan VM_HSAVE_PA ke host view.
+  7. `check_entry`. Bila menolak: publish ENTRY_FAILED(map(s), `vmcb_pa`, exit nol). AP lanjut ke B5 di AT_ABORT. BSP tidak pernah spin di B5, karena hanya BSP yang menulis word keputusan: ia lanjut ke poll `wait(ENTRY)` di A7. Bila lolos: VMRUN dengan RAX = `vmcb_pa`.
+- **B4. Sesudah #VMEXIT.** `check_exit`, lalu publish ENTERED, atau ENTRY_FAILED dengan bukti exit itu. Sampai keputusan B5: tidak ada IRET, exception atau STGI.
+- **Publish yang menolak sesudah CLGI** (B3.7 atau B4). LP tidak pernah kembali dari prosedur pada GIF 0, seperti yang diizinkan B1. AP lanjut ke B5 di AT_ABORT. BSP membaca slot yang masih PREPARED sebagai UNPUBLISHED di tahap ENTRY, jadi wait berakhir `EXPIRED` dan BSP menulis ABORT. BSP sendiri lanjut ke A7.
+- **B5. Menunggu keputusan.** Spin atas `lp_decision`: AT_COMMIT sesudah ENTERED, AT_ABORT sesudah ENTRY_FAILED. PROCEED berarti continuation P8, yang belum pernah terjadi sebelum P8. ABORT: lanjut ke B6.
+- **B6. Jalur abort.**
+  1. IRET ke diri sendiri, untuk membersihkan mask NMI yang mungkin ditinggalkan probe.
+  2. STGI.
+  3. EFER.SVME = 0, hanya sesudah STGI.
+  4. VM_HSAVE_PA = 0, dan PAT = nilai yang disimpan.
+  5. Baca balik ketiganya.
+  6. Pulihkan IF.
+  7. Publish CLEANED, atau CLEANUP_FAILED(4) bila pembacaan balik tidak cocok.
+  8. Kembali.
+
+**Jendela GIF 0:**
+
+- GW1: dari CLGI sampai VMRUN.
+- GW2: dari #VMEXIT sampai STGI di B6, atau sampai VMRUN continuation.
+- GW3: dari CLGI sampai STGI di B6 pada jalur penolakan `check_entry`, tanpa VMRUN.
+
+GW2 dan GW3 dibatasi deadline ENTRY ditambah keputusan BSP. Selama GW1–GW3, INTR, NMI, SMI eksternal dan INIT tertahan.
+
+**Di dalam probe:**
+
+- IF 0 menahan INTR.
+- NMI atau exception selain #MC berakhir lewat IDTR limit 0 sebagai triple fault, lalu #VMEXIT(SHUTDOWN).
+- #MC tidak pernah mencapai IDT. Dengan CR4.MCE 0 di probe, ia adalah shutdown event: #VMEXIT(SHUTDOWN), atau #VMEXIT(MC) di prosesor yang melaporkan HOST_MCE_OVERRIDE dengan CR4.MCE host 1 (lab: Fn8000_000A_EDX = 101BBCFFh, bit 23 0), atau shutdown prosesor untuk error yang tidak dapat dibatasi (§15.12.18). Tidak satu pun exit probe.
+- INIT memberi #VMEXIT(INIT).
+- SMI menjalankan firmware SMM dan kembali ke probe. Di bawah SMMLOCK, intercept SMI diabaikan (§15.13.3).
+
+### 23.4 Struktur dan API
+
+Semua struktur tanpa padding, dan ukuran serta offset-nya dipaku `test_svm_launch_layout`.
+
+| Struktur | Byte | Isi |
+|---|---|---|
+| `lapisid_svm_launch_exit` | 32 | EXITCODE (VMCB 070h), EXITINTINFO (088h), RIP state-save (578h) dan nRIP (0C8h) |
+| `lapisid_svm_launch_slot` | 64, selaras 64 | seal kepala, status, reserved, `vmcb_pa`, bukti exit, seal ekor |
+| `lapisid_svm_launch_rendezvous` | 48 | pointer slot, word keputusan, pointer byte probe, `probe_rip`, `host_pat`, jumlah LP, epoch |
+| `lapisid_svm_launch_view` | 56 | salinan payload slot, kind, status, verdict, reserved 0 |
+| `lapisid_svm_launch_progress` | 16 | verdict wait, jumlah slot `PUBLISHED_OK`, LP dan status kegagalan |
+| `lapisid_svm_launch_host_view` | 32 | EFER, CR4, PAT dan VM_HSAVE_PA yang dibaca balik LP |
+
+- Seal: `(epoch << 32) | (lp << 8) | kind`.
+- Word keputusan: `(epoch << 32) | kode`. Kodenya COLLECTING 3Ch, RELEASE 5Ah, COMMIT A5h dan ABORT C3h.
+
+Ada 13 fungsi, dan kontrak lengkapnya di `launch_rendezvous.h`:
+
+- milik BSP: `initialize`, `wait`, `apply_prepared`, `release`, `commit`, `abort`, dan `cleanup_check` (bertipe `lapisid_lp_cleanup_fn`, dengan rendezvous sebagai context);
+- milik LP: `probe_write`, `publish`, `lp_decision`, `check_entry` dan `check_exit`;
+- untuk keduanya: `classify`.
+
+Hanya `apply_prepared`, `release`, `commit` dan `abort` yang menerima grup.
+
+### 23.5 Aturan bersama dan urutan pemeriksaan
+
+**Rendezvous valid:**
+
+- slot bukan NULL dan selaras 64 byte;
+- jumlah LP 1..4096;
+- epoch bukan 0;
+- pointer byte probe bukan NULL;
+- `probe_rip` 1000h..FFFF_FFFCh dengan offset halaman paling tinggi FFDh, jadi ketiga byte berada di satu halaman dan nRIP tidak melewati 4 GiB;
+- setiap byte `host_pat` adalah tipe memori 00h, 01h, 04h, 05h, 06h atau 07h.
+
+Tumpang tindih hanya diperiksa `initialize`.
+
+**Seal valid** untuk (epoch, LP): `seal >> 32` adalah epoch, bit 31:8 adalah LP (jadi bit 31:20 nol), dan bit 7:0 adalah kind 1..7.
+
+**Payload per kind.** Reserved selalu 0. "VMCB valid" berarti bukan 0, selaras 4 KiB dan di bawah 2^52.
+
+| Kind | Status | `vmcb_pa` | Exit |
+|---|---|---|---|
+| EMPTY, CLEANED | 0 | 0 | nol |
+| PREPARED | 0 | valid | nol |
+| PREPARE_FAILED, CLEANUP_FAILED | 1, 3 atau 4 | 0 | nol |
+| ENTERED | 0 | valid | EXITCODE 81h di 64 bit, EXITINTINFO.V 0, RIP `probe_rip`, nRIP `probe_rip` + 3 |
+| ENTRY_FAILED | 1, 3 atau 4 | valid | apa pun |
+
+**Pendahulu yang diizinkan:**
+
+- PREPARED dan PREPARE_FAILED hanya dari EMPTY;
+- ENTERED dan ENTRY_FAILED hanya dari PREPARED;
+- CLEANED dan CLEANUP_FAILED dari kind apa pun selain keduanya.
+
+Kind hanya pernah naik, jadi tidak ada seal yang berulang dalam satu epoch.
+
+**Seqlock:**
+
+- Penulis: seal kepala, barrier, payload, barrier, seal ekor.
+- Pembaca: seal ekor, barrier, payload, barrier, seal kepala.
+- Bacaan dengan seal berbeda dianggap robek dan dihitung UNPUBLISHED di setiap tahap.
+
+**Verdict per tahap** (tabel di kontrak `classify`). Contohnya, EMPTY di tahap ENTRY adalah MALFORMED, karena LP yang dilepas pasti sudah melewati PREPARED. Setiap kind di tahap CLEANED selain dua kind cleanup adalah UNPUBLISHED.
+
+**Image probe** (VMCB 400h..FFFh). Setiap byte lain 0, termasuk ES, DS, FS, GS, GDTR, LDTR, TR, IDTR, CPL, CR3, CR4, RSP, RAX, DBGCTL dan SPEC_CTRL.
+
+| Offset | Field | Nilai |
+|---|---|---|
+| 410h | CS selector, atribut, limit, base | 0008h, C9Bh, FFFF_FFFFh, 0 |
+| 420h | SS selector, atribut, limit, base | 0010h, C93h, FFFF_FFFFh, 0 |
+| 4D0h | EFER | 1000h (SVME saja) |
+| 558h | CR0 | 11h (PE dan ET) |
+| 560h | DR7 | 400h |
+| 568h | DR6 | FFFF_0FF0h |
+| 570h | RFLAGS | 2 |
+| 578h | RIP | `probe_rip` |
+| 668h | G_PAT | 0007_0406_0007_0406h (nilai reset PAT) |
+
+Untuk `probe_rip` 7000h, image itu tepat 29 byte bukan nol.
+
+**Urutan pemeriksaan.** Kegagalan pertama menang, dan penolakan tidak menulis apa pun selain yang disebut.
+
+- **`initialize`** (BSP, sekali per boot, sebelum AP mana pun dimulai). Menolak dengan `INVALID_ARGUMENT`, berurutan:
+  1. rv, slot atau byte probe NULL;
+  2. jumlah LP 0 atau di atas 4096;
+  3. epoch 0;
+  4. slot tidak selaras 64 byte;
+  5. aturan RIP probe;
+  6. PAT;
+  7. tumpang tindih antara array slot, `*rv` dan tiga byte probe.
+
+  Bila `OK`, ia menulis field rendezvous, lalu setiap slot (payload nol, kedua seal EMPTY), lalu barrier, dan terakhir COLLECTING. Byte probe tidak ditulis.
+- **`probe_write`** (LP, untuk VMCB-nya sendiri, sesudah `initialize_control`, `check_control` dan `check_npt_ownership`):
+  1. NULL atau rendezvous tidak valid: `INVALID_ARGUMENT`;
+  2. halaman VMCB tumpang tindih dengan `*rv`, slot atau byte probe: `INVALID_ARGUMENT`;
+  3. keputusan bukan COLLECTING: `AUDIT_REQUIRED`.
+
+  Bila `OK`, hanya 400h..FFFh yang ditulis.
+- **`publish`** (hanya LP pemilik slot):
+  1. Argumen, semua `INVALID_ARGUMENT`: rv NULL atau tidak valid, indeks di luar jumlah LP, atau kind di bawah PREPARED.
+  2. Bukti exit, semua `INVALID_ARGUMENT`: bukti NULL untuk ENTERED dan ENTRY_FAILED, bukan NULL untuk kind lain, atau tumpang tindih dengan array slot.
+  3. Aturan payload, `INVALID_ARGUMENT`.
+  4. Slot sendiri, `AUDIT_REQUIRED`: robek, ber-seal epoch, LP atau kind lain, payload-nya tidak cocok, atau kind baru tidak boleh mengikuti kind-nya.
+
+  Bila `OK`, ia menulis dengan urutan seqlock.
+- **`classify`** dan **`wait`**: argumen NULL, rendezvous tidak valid, indeks atau tahap di luar rentang, atau output yang tumpang tindih dengan `*rv` atau slot memberi `INVALID_ARGUMENT` tanpa tulisan. `wait` membaca semua slot dalam satu pass tanpa berhenti di tengah, dan tidak pernah loop. Prioritasnya:
+  1. `FAILED`: indeks terendah yang `PUBLISHED_FAILED` atau MALFORMED, dengan status slot itu, atau 4 untuk MALFORMED;
+  2. `COMPLETE`;
+  3. `EXPIRED` bila `now >= deadline`: indeks UNPUBLISHED terendah, dengan status 2;
+  4. `CONTINUE`.
+- **`lp_decision`**: membaca word sekali. PROCEED hanya untuk RELEASE dari epoch-nya di AT_RELEASE, dan COMMIT di AT_COMMIT. ABORT untuk ABORT dari epoch-nya, di titik mana pun. Selain itu WAIT, termasuk untuk rendezvous NULL atau tidak valid dan titik yang tidak dikenal.
+- **`apply_prepared`, `release`, `commit`.** Ketiganya berawal sama:
+  1. grup NULL: `INVALID_ARGUMENT`, tanpa tulisan;
+  2. grup ACTIVE: `AUDIT_REQUIRED`, tanpa tulisan;
+  3. rv NULL atau tidak valid (untuk `release` juga space, MSRPM atau IOPM NULL): `INVALID_ARGUMENT`;
+  4. word yang salah (COLLECTING untuk dua yang pertama, RELEASE untuk commit), atau grup yang tidak siap: `AUDIT_REQUIRED`. Grup siap berarti SVM, jumlah LP sama, ada states dan policy, `PREPARING`, dengan 0 LP prepared untuk `apply_prepared` atau semua LP prepared untuk dua yang lain, dan tidak ada yang aktif.
+
+  Mulai langkah 3, setiap penolakan dicatat dengan `lapisid_lp_group_fail` terhadap LP yang gagal, atau LP tidak dikenal, dan catatan itu mempertahankan kegagalan pertama. Per LP menurut urutan indeks:
+  - slot UNPUBLISHED memberi `NOT_INITIALIZED`;
+  - slot `PUBLISHED_FAILED` memberi status slot itu;
+  - slot MALFORMED memberi `AUDIT_REQUIRED`.
+
+  Lanjutannya per fungsi:
+  - `apply_prepared` lalu menandai LP itu PREPARED dengan VMCB dari slotnya, dalam satu pass. LP yang sudah ditandai tetap PREPARED dan di-rollback seperti LP lain.
+  - `release` mewajibkan record i PREPARED dengan VMCB slot itu. Lalu root space harus root grup, kemudian `lapisid_svm_msrpm_check`, `lapisid_svm_iopm_check`, dan lookup EXECUTE halaman probe, yang harus memetakan halaman itu ke dirinya sendiri. Bila `OK`, ia menulis 0F 01 D9, lalu barrier, lalu RELEASE.
+  - `commit` menilai slot untuk tahap ENTRY dan memeriksa record seperti `release` (pass pertama). Pass kedua `mark_active` untuk setiap LP. Lalu barrier dan COMMIT.
+- **`check_entry`** (LP, sesudah tulisan MSR dan CLGI; hanya membaca):
+  1. Argumen: `INVALID_ARGUMENT`.
+  2. Word bukan RELEASE: `AUDIT_REQUIRED`.
+  3. Slot sendiri bukan laporan PREPARED yang stabil, atau VMCB-nya bukan `layout->vmcb_pa`: `AUDIT_REQUIRED`.
+  4. Host, semua `AUDIT_REQUIRED`: SVME 0, NXE 0, LA57 1, PAT bukan `host_pat`, VM_HSAVE_PA 0 atau tidak selaras, atau root space bukan N_CR3 layout.
+  5. Lookup READ VM_HSAVE_PA di space: `OK` memberi `AUDIT_REQUIRED`, `AUDIT_REQUIRED` lolos, dan status lain dikembalikan.
+  6. Halaman VMRUN menulis state host, semua `AUDIT_REQUIRED` (sejak review): bit di atau di atas lebar efektif space; sama dengan N_CR3; salah satu halaman pool space, `pool[0..pool_capacity)`; atau di dalam halaman VMCB, MSRPM (8 KiB) atau IOPM (12 KiB) layout. Lookup langkah 5 sudah memeriksa bentuk space, jadi lebarnya 1..52 dan pergeserannya terdefinisi. Selisih unsigned membuat setiap uji rentang tepat tanpa overflow.
+  7. `check_control`: statusnya dikembalikan.
+  8. TLB_CONTROL bukan flush capability, atau EVENTINJ bukan 0: `AUDIT_REQUIRED`.
+  9. Byte bukan nol di 068h..08Fh atau 0C8h..0DFh: `AUDIT_REQUIRED`.
+  10. Byte 400h..FFFh yang berbeda dari image: `AUDIT_REQUIRED`.
+  11. Byte probe bukan 0F 01 D9: `AUDIT_REQUIRED`.
+- **`check_exit`** (LP, tepat sesudah VMRUN kembali):
+  1. Argumen, atau bukti yang tumpang tindih dengan VMCB, `*rv`, array slot atau tiga byte probe (dua yang terakhir sejak review): `INVALID_ARGUMENT`, tanpa tulisan.
+  2. Salin EXITCODE, EXITINTINFO, RIP dan nRIP ke bukti, apa pun hasilnya.
+  3. `AUDIT_REQUIRED` kecuali exit probe. Jadi VMEXIT_INVALID (−1), SHUTDOWN (7Fh), INIT (63h) dan NPF (400h) gagal.
+- **`abort`** (semua atau tidak sama sekali; setiap penolakan tidak menulis apa pun):
+  1. NULL, rendezvous tidak valid, kegagalan di luar 1..5, atau LP di luar jumlah LP dan bukan LP tidak dikenal: `INVALID_ARGUMENT`.
+  2. Word bukan COLLECTING, RELEASE atau ABORT dari epoch-nya: `AUDIT_REQUIRED`. Ini mencakup COMMIT.
+  3. Grup bukan SVM dengan jumlah LP sama, atau tidak `PREPARING`, `ROLLBACK_REQUIRED` atau `ROLLBACK_FAILED`: `AUDIT_REQUIRED`. Ini mencakup ACTIVE.
+  4. `lapisid_lp_group_fail`, lalu barrier dan ABORT.
+- **`cleanup_check`**:
+  1. NULL, rendezvous tidak valid, atau indeks di luar rentang: `INVALID_ARGUMENT`.
+  2. Record bukan milik LP itu, atau word bukan ABORT: `AUDIT_REQUIRED`.
+  3. Verdict tahap CLEANED: `OK`, `NOT_INITIALIZED`, status slot, atau `AUDIT_REQUIRED`.
+
+### 23.6 Kewajiban runtime
+
+- **O1. Penempatan memori.** Rendezvous dan slot berada di memori image LapisID (klaim HYPERVISOR_IMAGE, WB, tidak pernah terjangkau guest). Halaman probe adalah RAM guest WB di bawah 4 GiB, dan pointer byte probe adalah view VA = PA dari byte di `probe_rip`. TSO dan atomisitas 8 byte hanya dijamin untuk memori cacheable (§23.9).
+- **O2. `StartupAllAPs`:** TimeoutInMicroseconds 0, karena timeout yang habis membuat firmware menghentikan AP yang belum selesai (EDK2 mengirim INIT-SIPI-SIPI); SingleThread FALSE; mode non-blocking dengan WaitEvent.
+- **O3. Urutan launch.** `check_launch` dipanggil dengan `rv->host_pat`, release hanya sesudah `check_launch` `OK`, dan BSP mengikuti word yang ditulisnya sendiri. `check_launch` tidak pernah dipanggil sesudah commit (OQ9).
+- **O4.** Pointer VMCB, MSRPM dan IOPM yang diberikan adalah halaman di `layout.vmcb_pa`, `msrpm_pa` dan `iopm_pa` (VA = PA).
+- **O5.** Langkah B1–B6 diikuti persis.
+- **O6.** map(s) diterapkan ke setiap status yang dipublikasikan LP.
+- **O7.** Dry run (RV9).
+- **O8. Hasil fatal:** abort menolak, wait CLEANED tidak `COMPLETE`, rollback tidak berakhir `ROLLED_BACK`, atau WaitEvent tidak pernah menyala. Sesudahnya runtime tidak mem-boot Windows dan tidak membebaskan apa pun (OQ3).
+- **O9.** Satu percobaan per boot, dengan epoch bukan 0 yang baru untuk boot itu.
+- **O10.** Deadline diambil dari TSC BSP.
+- **O11.** VM_HSAVE_PA adalah halaman yang diklaim HOST_STATE untuk LP itu. `check_entry` menolak halaman LapisID yang dapat dilihatnya (RV13), tetapi klaim itu sendiri, halaman VMCB LP lain dan halaman rendezvous belum diperiksa (OQ8).
+- **O12.** Protokol berjalan selama MP services ada, yaitu sebelum ExitBootServices.
+- **O13.** Semua permintaan MP services non-blocking harus selesai sebelum READY_TO_BOOT (`MpService.h`). Ini kewajiban penempatan P8: prosedur AP yang tidak pernah kembali, misalnya yang masuk ke guest, tidak boleh tetap berjalan sebagai permintaan non-blocking yang terbuka.
+- **O14.** Prosedur AP menjalankan CLI sendiri (B3) dan memulihkan IF saat kembali. EDK2 stok memasuki prosedur dengan IF 0, tetapi firmware dengan debug agent memasukinya dengan IF 1, dan spesifikasi PI tidak menetapkannya.
+- **O15.** Sesudah INIT apa pun, runtime menulis flush capability ke TLB_CONTROL sebelum VMRUN berikutnya. APM bertentangan tentang apakah INIT mengosongkan TLB: Table 14-1 menyebut "not modified", sedangkan §5.5.3 menyebut invalidasi penuh.
+- **O16.** VMMCALL yang kelak diemulasikan dilanjutkan di nRIP, bukan di RIP + 3. Di guest non-SEV-ES, VMGEXIT (F2/F3 0F 01 D9) bekerja sebagai VMMCALL 4 byte.
+- **O17.** DebugCtl selama probe adalah milik host, karena VMRUN hanya memuat DBGCTL dengan virtualisasi LBR, yang tidak dinyalakan baseline. Dengan TF 0, BTF tidak berpengaruh. BLCKDB hanya berlaku di CPL di atas 0, sedangkan probe berjalan di CPL 0.
+- **O18.** SPEC_CTRL guest (6E0h) selalu dimuat VMRUN pada prosesor dengan Fn8000_000A_EDX bit 20 (lab: 1). Untuk kebanyakan guest, nilai efektifnya OR dari nilai host dan guest, jadi 0 di image berarti nilai host. Pengecualiannya guest SNP dengan BTB isolation, yang ditolak gate.
+
+### 23.7 Yang dibuktikan dan yang tidak
+
+Bila runtime mengikuti §23.3 dan §23.6, kode yang diuji host menjamin:
+
+- tidak ada LP yang dilepas ke VMRUN sebelum setiap slot `PUBLISHED_OK` untuk tahap PREPARE, grup menerima tepat VMCB dari slot-slot itu, dan `check_launch` dijalankan;
+- tidak ada byte probe yang ditulis ke halaman yang tidak dipetakan guest sebagai executable dan identity-mapped;
+- setiap LP memeriksa state host-nya (SVME, NXE, LA57, PAT, dan VM_HSAVE_PA termasuk lebar efektif dan halaman LapisID yang terlihat), VMCB-nya (`check_control`, flush pertama, EVENTINJ 0, field exit nol, image probe) dan byte probe tepat sebelum VMRUN;
+- commit hanya terjadi bila setiap LP melaporkan exit probe yang tepat. Bila tidak, setiap LP di-rollback sesudah melaporkan CLEANED;
+- tidak ada word yang rusak atau dari epoch lain yang dibaca sebagai keputusan;
+- tidak ada tulisan ke grup ACTIVE, dan tidak ada abort di atas COMMIT.
+
+Yang tidak dibuktikan:
+
+- **Urutan memori.** Test host berjalan satu thread. Mutan yang membalik urutan seqlock, menghapus barrier atau menghapus volatile tidak dapat dibunuh di sana (§23.8). Kebenarannya bersandar pada TSO x86-64 dan pada review. Stress test multi-thread atau on-target ditunda.
+- **Probe di hardware.** Cakupan event di probe (RV2: INTR tertahan, NMI dan exception selain #MC sebagai exit SHUTDOWN, #MC sebagai shutdown event, INIT sebagai exit INIT, SMI lewat SMM dan kembali) berasal dari APM (§23.9), bukan dari pengukuran. Demikian juga RIP tersimpan = RIP VMMCALL, yang disimpulkan dari §15.7 dan §15.7.1. Nasib mask NMI sesudah #VMEXIT(SHUTDOWN) tidak dinyatakan APM, sehingga IRET di B6 bersifat defensif. Semua ini harus diukur di mesin lab sebelum desain bergantung padanya; bila salah, `check_exit` gagal tertutup.
+- **Klaim HOST_STATE** dari VM_HSAVE_PA (OQ8), alokasi dan pembersihan halaman probe (OQ11), serta deadline (OQ2).
+- **Jalur sesudah commit** dan continuation Windows (P8).
+
+### 23.8 Bukti
+
+- **Test.** `REQUIRE` naik dari 3507 ke 4127, dan fungsi test dari 75 ke 92: 16 test dan satu payung, `test_svm_launch_rendezvous`. Yang diuji:
+  - layout, seal, word dan jarak Hamming kode;
+  - setiap penolakan `initialize`, dengan RIP di bawah minimum 0 dan 0FFDh, ujung halaman 0FFFh dan 1FFEh, serta batas 1000h, 1FFDh, FFFF_FFFCh, FFFF_FFFDh dan 1_0000_0000h, byte PAT 02h, 03h, 08h dan 86h, serta tumpang tindih di kedua ujungnya;
+  - image slot yang tepat untuk setiap kind;
+  - setiap aturan payload dan pendahulu;
+  - ke-21 verdict tahap;
+  - bacaan robek dan seal rusak;
+  - prioritas `wait` di ketiga tahap;
+  - tabel `lp_decision` 3 titik × 11 word;
+  - setiap penolakan `apply_prepared`, `release`, `commit`, `abort` dan `cleanup_check`, dengan status dan LP yang tepat, tanpa tulisan;
+  - image probe 29 byte sebagai literal;
+  - setiap langkah `check_entry` dan `check_exit`;
+  - alur dry run end to end, termasuk rollback;
+  - 4096 LP;
+  - sejak review: aturan VM_HSAVE_PA dengan fixture SME (lebar efektif 43) dan dengan space yang root-nya tidak sama dengan N_CR3, flush capability 01h tanpa FlushByAsid, `published_ok` di setiap `wait`, tumpang tindih bukti `check_exit` dengan array slot dan byte probe, seal dengan bit kind 7:4, urutan penolakan `publish`, perataan `vmcb_pa` lewat bit 11, dan abort yang tidak menulis apa pun selain word.
+- **Celah test sebelum mutasi.** Analisis mutan sebelum run pertama menemukan empat celah, yang ditutup sebelum run. Dua celah lagi ditemukan run 29 dan ditutup sesudahnya: batas bawah RIP (mutan A11, kini dengan RIP 0 dan 0FFDh) dan area kontrol `probe_write` yang berisi sampah (mutan P21, kini dengan halaman yang area kontrolnya 5Ah semua).
+  - Penolakan tumpang tindih bukti di `publish` tertutup penolakan payload, karena bukti yang ditolak bukan exit probe. Sekarang setiap bukti yang ditolak berisi exit probe, jadi hanya letaknya yang menolak.
+  - Klausa kind di `check_entry` tidak teramati tanpa slot robek dengan layout VMCB 0.
+  - Ukuran tumpang tindih output tidak terpaku di sisi output (`classify`, `wait`, `check_exit`) dan di sisi rendezvous dan slot (`probe_write`). Sejak itu setiap batas diuji dengan tumpang tindih terkecil yang diizinkan perataan objeknya (8 byte; 64 untuk array slot; 4 untuk progress `wait`; 1 untuk byte probe) dan dengan objek yang tepat bersebelahan. Untuk progress `wait` dan ujung akhir halaman VMCB, kasus itu baru ditambahkan sesudah review (TD-1, TD-2).
+  - Byte PAT 86h ditambahkan, untuk membedakan mask tipe 0Fh dan 7Fh dari FFh.
+- **Stack**, -O1 x86-64 (`lapisid-work/round17/stack/measure.sh`). Rantai terdalam dari setiap fungsi baru paling tinggi 472 byte (`release`, GCC 13.2) dan 304 (Clang 16). Rantai `check_launch` tidak berubah: 5896 (GCC) dan 5912 (Clang dan MSVC). Tidak ada frame yang mencapai 4 KiB.
+- **Review.** Tiga reviewer independen (protokol dan APM, kontrak dan kode, test dan dokumen). Setiap temuan diperiksa ulang oleh verifikator yang mencoba membantahnya dengan harness sendiri di Clang 16 dan GCC 13. Hasilnya 21 temuan:
+  - **F1 (sedang, terkonfirmasi, diperbaiki).** `check_entry` menganggap VM_HSAVE_PA tidak terjangkau guest bila lookup READ menolaknya. Di space dengan SME, alamat dengan bit di atas lebar efektif (misalnya halaman guest ditambah 2^47) ditolak lookup, padahal itu alias dari halaman yang dipetakan guest. Sekarang bit di atau di atas lebar efektif ditolak (RV13, §23.5 `check_entry` langkah 6).
+  - **F2 (sedang, terkonfirmasi, diperbaiki).** Tidak ada test yang gagal bila `wait` berhenti di slot gagal pertama. Sekarang `published_ok` diperiksa di setiap `wait`, dan dua kasus per tahap menaruh slot gagal sebelum slot `PUBLISHED_OK`.
+  - **F3 (dibantah verifikator, tetap diperkeras).** Bukti `check_exit` yang menimpa slot LP lain atau byte probe melanggar aturan penulis, dan setiap hasilnya gagal tertutup. Penolakan tetap ditambahkan untuk kedua tumpang tindih itu, dengan kasus tumpang tindih terkecil dan tepat bersebelahan.
+  - **F4 (rendah, sebagian, diperbaiki).** Tiga kalimat header: "tidak pernah menimpa COMMIT" bergantung pada syarat initialize sekali per boot; definisi rendezvous tidak valid kini mengecualikan aturan tumpang tindih yang hanya diterapkan initialize; komentar RIP_MAX menyebut nRIP, probe_rip + 3, paling tinggi FFFF_FFFFh.
+  - **D-PROT-1 (rendah, sebagian, diperbaiki di teks).** §23.3 tidak menyatakan jalan BSP bila `check_entry`-nya sendiri menolak. Bacaan yang setia tidak berakhir deadlock, tetapi teksnya kini eksplisit: BSP kembali ke A7 dan tidak pernah menjalankan B5, A9 menjalankan B6 bila BSP sudah memulai B3, dan jendela GW3 ditambahkan.
+  - **D-PROT-2 (rendah, terkonfirmasi, diperbaiki).** Rujukan §15.25.5 untuk NXE dan LA57 salah; diganti §15.25.8, §15.25.3 dan §15.25.4.
+  - **D-PROT-3 dan TD-11 (rendah, terkonfirmasi, diperbaiki).** RV2 melebih-lebihkan cakupan probe: #MC tidak melewati IDT dan dengan CR4.MCE 0 menjadi shutdown event, sedangkan SMI menjalankan firmware SMM lalu kembali. Header, RV2 dan §23.9 diperbaiki.
+  - **D-PROT-4 (info, sebagian, diterapkan).** VM_HSAVE_PA di halaman VMCB, MSRPM, IOPM, N_CR3 atau pool NPT lolos, karena halaman LapisID memang tidak dipetakan NPT. Kontrak lama tidak menjanjikannya, tetapi aturannya kini diterapkan (RV13). Klaim HOST_STATE, halaman LP lain dan halaman rendezvous tetap OQ8.
+  - **TD-1 sampai TD-13 (celah test dan dokumen; TD-2 dan TD-3 sedang, sisanya rendah atau info).** Semuanya diterapkan: tumpang tindih 4 byte untuk progress `wait` (TD-1), tumpang tindih di ujung halaman VMCB (TD-2), seal dengan bit kind 7:4 (TD-3), capability flush 01h tanpa FlushByAsid (TD-4), urutan penolakan `publish` (TD-5), perataan `vmcb_pa` lewat bit 11 (TD-6), kalimat batas tumpang tindih (TD-7), angka dan daftar batas RIP (TD-8), prefiks label RV dan GW (TD-9), dua baris tabel §23.9 dan sumber UEFI (TD-10), O16 dan O18 (TD-12), serta abort yang tidak menulis apa pun selain word (TD-13).
+- **Uji mutasi** (`lapisid-work/round17/mutation/run29-sliceD-*` dan `run29b-sliceD-*`). Prediksi ditulis sebelum setiap run, dan Clang 16 serta GCC 13 memberi verdict yang identik.
+  - **Run 29** (sebelum review): 461 mutan, 436 mati. Dari 25 yang bertahan, 23 sudah diprediksi bertahan:
+    - 13 mutan urutan memori: barrier atau volatile dihapus, atau urutan seal atau keputusan dibalik (C17, C18, C19, C20, C20b, I40, U29, U29b, U30, E26, E27, M13, Z26). Test host berjalan satu thread, jadi mutan seperti ini tidak dapat dibunuh di sana (§23.7).
+    - 10 mutan ekuivalen (A01, A51, C13, P13, P14, P15, U23, T17, M10, Z21), masing-masing dengan alasan tertulis di file prediksi.
+  - Dua sisanya, A11 dan P21, adalah celah test (lihat "Celah test" di atas). Sesudah test ditambahkan, 12 mutan di sekitarnya (A10–A16, P19–P23) dijalankan ulang dan mati semua di kedua compiler.
+  - 37 mutan mati karena crash akses NULL (exit C0000005h), bukan karena `REQUIRE`. 33 di antaranya memang diprediksi crash, karena mutan itu menerima pointer NULL. Empat lainnya (U02, R05, E04 dan M04: pemeriksaan rv dihapus di `publish`, `apply_prepared`, `release` dan `commit`) diprediksi mati oleh `REQUIRE`, tetapi mati karena crash. Kematian lewat crash bergantung pada platform yang menjebak akses NULL.
+  - Header: 30 probe konstanta dan layout, semua mati, sebagian sudah saat build.
+  - **Run 29b** (sesudah perbaikan review): 41 mutan untuk aturan dan kasus baru: 19 aturan VM_HSAVE_PA (E01–E19, termasuk memindahkan aturan ke sebelum lookup), flush pertama tetap 03h (T01), 9 tumpang tindih `check_exit` (X05, X06, X15–X21), 3 ujung halaman `probe_write` (P01–P03), 4 `wait` (W01–W04; W04 berhenti di kegagalan pertama, F2), mask kind seal 0Fh dan 7Fh (K01, K02), perataan VMCB hanya bit 0 (V01), urutan `publish` (O01), dan abort yang menghapus byte probe (B01). Semua mati di kedua compiler di fungsi test yang diprediksi, tanpa crash.
+- **Gate wajib.** Hasilnya di `PROGRESS.md`.
+
+### 23.9 Verifikasi APM dan UEFI
+
+Sebelum kode ditulis, fakta yang dipakai rancangan diperiksa terhadap APM Vol. 2 rev 3.46 dan Vol. 3 rev 3.39. Vol. 3 yang ada di workspace ternyata rev 3.10 (2005), yang belum memuat SVM, jadi rev 3.39 diunduh dari portal dokumentasi AMD. Pemeriksaan UEFI memakai EDK2 MpInitLib, dan teks protokol MP services dibaca dari `MpService.h` EDK2 (edk2-stable202611), karena unduhan spesifikasi PI dari uefi.org ditolak (HTTP 403).
+
+| Fakta | Hasil |
+|---|---|
+| Kode exit: VMMCALL 81h, INIT 63h, SHUTDOWN 7Fh, NPF 400h, VMEXIT_INVALID −1 di EXITCODE 64 bit (Table C-1) | Terkonfirmasi. Kode intercept sama dengan posisi bit flag-nya (81h = vector 4 bit 1) |
+| Encoding VMMCALL 0F 01 D9, VMRUN 0F 01 D8, VMLOAD 0F 01 DA (Vol. 3) | Terkonfirmasi |
+| RIP tersimpan = instruksi yang di-intercept; nRIP (0C8h) = instruksi berikutnya untuk VMMCALL dengan NRIPS (§15.7.1) | Sebagian. nRIP terkonfirmasi, dan gate mewajibkan NRIPS. RIP tersimpan disimpulkan dari §15.7 (intercept terjadi sebelum hasil instruksi di-commit) dan §15.7.1 (state tersimpan adalah state saat intercept terjadi); bila salah, `check_exit` gagal tertutup |
+| EXITINTINFO.V bit 31, field lain bermakna hanya bila V 1 (§15.7.2) | Terkonfirmasi |
+| Format segmen VMCB, atribut C9Bh dan C93h, limit yang diekspansi, CPL di 4CBh (Table B-2) | Terkonfirmasi |
+| State probe lolos pemeriksaan konsistensi VMRUN (§15.5.1); kegagalan memberi #VMEXIT(INVALID) | Terkonfirmasi. G_PAT diperiksa hanya dengan NP_ENABLE |
+| VMRUN memuat DBGCTL hanya dengan virtualisasi LBR; SPEC_CTRL hanya bila virtualisasinya menyala | Sebagian. DBGCTL benar. SPEC_CTRL salah: dengan Fn8000_000A_EDX bit 20 selalu dimuat (O18) |
+| Fault VMRUN; VM_HSAVE_PA = 0 | Sebagian. #UD juga di real dan virtual-8086 mode. VMRUN dengan VM_HSAVE_PA 0 hanya didefinisikan untuk SEV-SNP (#GP), jadi di luar SNP tidak didefinisikan. Karena itu `check_entry` menolak 0 (RV13) |
+| CLGI/STGI dengan SVME 0; GIF 0 menahan INTR, NMI, INIT dan SMI | Sebagian. STGI tidak #UD dengan SVME 0 bila SKINIT atau SVM-Lock ada (lab: SVML 1). SMI internal hilang, dan #MC ditahan hanya bila implementasinya bisa. Efek menghapus SVME saat GIF 0 tidak didefinisikan, jadi B6 menjalankan STGI lebih dulu |
+| Nested walk dengan paging guest mati: linear guest = fisik guest lewat N_CR3; NXE dan PAT dari host (§15.25) | Sebagian. Fetch juga butuh U/S 1 di setiap level dan tidak ada bit reserved. Peran LA57 host hanya disimpulkan dari "same paging mode as the VMM" |
+| Event di protected mode dengan IDTR limit 0: #GP, #DF, lalu shutdown tanpa push; dengan intercept SHUTDOWN menjadi #VMEXIT(SHUTDOWN) | Terkonfirmasi untuk NMI dan exception selain #MC. #MC tidak melewati IDT (baris berikut) |
+| #MC di guest dengan CR4.MCE 0 (§15.12.18) | Ditambahkan oleh review. Shutdown event; #VMEXIT(MC) hanya di prosesor yang melaporkan Fn8000_000A_EDX[HOST_MCE_OVERRIDE] (bit 23) dengan CR4.MCE host 1. Lab: EDX 101BBCFFh, bit 23 0. Error yang tidak dapat dibatasi boleh mematikan prosesor. Tidak satu pun exit probe |
+| Mask NMI sesudah NMI yang berakhir sebagai #VMEXIT(SHUTDOWN) | Tidak dapat diverifikasi: APM tidak menyatakannya. IRET membersihkannya (§8.2.3), dan Table 15-13 hanya menyebut NMI "taken normally". Rujukan di catatan NMI `vmcb.h` diperbaiki |
+| INTR mengikuti RFLAGS.IF guest tanpa V_INTR_MASKING dan intercept INTR (§15.21.1) | Terkonfirmasi |
+| SMI di guest tanpa intercept SMI melewati SMM dan kembali ke guest | Terkonfirmasi |
+| INIT dengan intercept INIT memberi #VMEXIT(INIT), tetap pending sampai STGI, dan menjadi INIT native dengan R_INIT 0 | Terkonfirmasi |
+| Tanpa #DB sebelum intercept VMMCALL dengan TF 0, DR7 400h | Sebagian. DebugCtl host yang berlaku, bukan DBGCTL VMCB (O17) |
+| Nilai reset DR6, DR7, RFLAGS dan CR0.ET | Terkonfirmasi |
+| TLB: VMRUN tidak mem-flush saat CR0/CR3/CR4/EFER berubah; makna 01h dan 03h; INIT | Sebagian. Kedua bagian pertama benar, jadi continuation P8 butuh flush lagi. Untuk INIT, APM bertentangan (O15) |
+| Urutan memori TSO dan atomisitas 8 byte (§7.1–§7.3) | Sebagian. Hanya untuk memori cacheable. Ukuran cache line dibaca dari CPUID, tidak tetap |
+| Kode yang dimodifikasi LP lain butuh instruksi serialisasi; CPUID serialisasi (§7.6) | Sebagian. WRMSR ke x2APIC, SPEC_CTRL dan PRED_CMD tidak serialisasi, jadi CPUID dipakai (B3) |
+| Tipe PAT valid 0, 1, 4..7 (§7.8.1) | Terkonfirmasi |
+| Posisi bit EFER, CR4, CR0, RFLAGS dan EXITINTINFO | Terkonfirmasi |
+| Field yang ditulis #VMEXIT: 060h, 068h, 070h–08Fh, 0C8h, 0D0h–0DFh | Sebagian. Untuk exit VMMCALL hanya byte 0D0h yang ditulis di 0D0h..0DFh. #VMEXIT juga mengosongkan EVENTINJ |
+| A20 untuk RIP probe dengan bit 20 | Sebagian. Tidak ada masking A20 untuk alamat fisik guest di bawah NPT (§15.25.12) |
+| UEFI: timeout `StartupAllAPs` dan perilaku saat habis; WhoAmI; IF saat prosedur AP dimulai | Sebagian. Timeout dan WhoAmI terkonfirmasi (O2, O13, RV14). PI tidak menetapkan IF saat prosedur AP dimulai, dan firmware dengan debug agent memberi IF 1 (O14) |
+
+### 23.10 Yang belum
+
+- **Runtime launcher** (§23.3): pemanggilan `StartupAllAPs`, prosedur LP, tulisan MSR, CLGI, VMRUN, STGI, poll wait dengan TSC, dan halt untuk hasil fatal (OQ3, milik pemilik).
+- **P8:** continuation Windows, flush kedua dan TLB_CONTROL 00h, commit di runtime, serta jalur fatal dan teardown seluruh LP sesudah commit.
+- **Emulasi INIT**, R_INIT dengan handler #SX LapisID, dan rute self-NMI.
+- **Pemeriksaan klaim HOST_STATE** VM_HSAVE_PA (OQ8), dan alokasi, tipe memori dan pembersihan halaman probe (OQ11).
+- **`check_launch` menolak grup ACTIVE** sebelum mencatat (OQ9).
+- **Nilai deadline** yang diukur di mesin lab (OQ2).
+- **Stress test seqlock multi-thread** di luar gate freestanding, dan pengukuran mask NMI sesudah exit SHUTDOWN di hardware.
+- **Pasangan VMX** protokol ini, dengan bagian generik dipindah ke core.
+- **Entri TLB ASID 1** yang tersisa sesudah teardown dry run.
