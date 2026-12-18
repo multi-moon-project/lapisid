@@ -1,6 +1,6 @@
-# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), pengklasifikasi memory map UEFI dan pengikatannya ke launch, snapshot ACPI dan penolakan TPM/IOMMU di launch, allowlist EVENTINJ #GP(0)/#DB, rendezvous peluncuran seluruh LP dan VMRUN probe, serta catatan platform bertanda tangan dan aturan (g)
+# P7c langkah 2–4 (AMD SVM) — gate kapabilitas, baseline VMCB, peta izin MSR/IO, kepemilikan halaman, NPT desain B, pencocokan daftar LP firmware, parser MADT, topologi profil v2, peta tipe memori MTRR dan daftar region NPT, keputusan delegasi pemilik dan pengikatannya ke launch, bukti platform di launch, keputusan D1–D3, zona DRAM/MMIO dan lantai baca MTRR, keputusan pemilik E1–E4 (IOIO_PROT di baseline), pengklasifikasi memory map UEFI dan pengikatannya ke launch, snapshot ACPI dan penolakan TPM/IOMMU di launch, allowlist EVENTINJ #GP(0)/#DB, rendezvous peluncuran seluruh LP dan VMRUN probe, catatan platform bertanda tangan dan aturan (g), serta stress test seqlock slot rendezvous dengan thread nyata
 
-Status 2026-12-16, ditambah §9 sampai §24 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
+Status 2026-12-16, ditambah §9 sampai §25 pada 2026-12-17: **host-side saja.** Tidak ada VMRUN, tidak ada tulis MSR dan tidak ada publikasi NPT. `lapisid_svm_backend_status()` tetap `NOT_INITIALIZED`, `lapisid_vmm_activate()` tetap `BOOT_NOT_AVAILABLE` dan `efi_main` tetap `EFI_ACCESS_DENIED`. Dokumen ini menjelaskan desain yang berlaku sekarang dan pekerjaan yang tersisa. Kronologi, review dan bukti ada di `PROGRESS.md`. Kontrak lengkap tiap fungsi ada di komentar header masing-masing.
 
 ## 1. Sumber dan target
 
@@ -2905,7 +2905,7 @@ Bila runtime mengikuti §23.3 dan §23.6, kode yang diuji host menjamin:
 
 Yang tidak dibuktikan:
 
-- **Urutan memori.** Test host berjalan satu thread. Mutan yang membalik urutan seqlock, menghapus barrier atau menghapus volatile tidak dapat dibunuh di sana (§23.8). Kebenarannya bersandar pada TSO x86-64 dan pada review. Stress test multi-thread atau on-target ditunda.
+- **Urutan memori.** Test host berjalan satu thread. Mutan yang membalik urutan seqlock, menghapus barrier atau menghapus volatile tidak dapat dibunuh di sana (§23.8). Kebenarannya bersandar pada TSO x86-64 dan pada review. Seqlock slot kini diuji dengan thread nyata (§25); word keputusan dan pengujian on-target belum.
 - **Probe di hardware.** Cakupan event di probe (RV2: INTR tertahan, NMI dan exception selain #MC sebagai exit SHUTDOWN, #MC sebagai shutdown event, INIT sebagai exit INIT, SMI lewat SMM dan kembali) berasal dari APM (§23.9), bukan dari pengukuran. Demikian juga RIP tersimpan = RIP VMMCALL, yang disimpulkan dari §15.7 dan §15.7.1. Nasib mask NMI sesudah #VMEXIT(SHUTDOWN) tidak dinyatakan APM, sehingga IRET di B6 bersifat defensif. Semua ini harus diukur di mesin lab sebelum desain bergantung padanya; bila salah, `check_exit` gagal tertutup.
 - **Klaim HOST_STATE** dari VM_HSAVE_PA (OQ8), alokasi dan pembersihan halaman probe (OQ11), serta deadline (OQ2).
 - **Jalur sesudah commit** dan continuation Windows (P8).
@@ -2945,7 +2945,7 @@ Yang tidak dibuktikan:
   - **TD-1 sampai TD-13 (celah test dan dokumen; TD-2 dan TD-3 sedang, sisanya rendah atau info).** Semuanya diterapkan: tumpang tindih 4 byte untuk progress `wait` (TD-1), tumpang tindih di ujung halaman VMCB (TD-2), seal dengan bit kind 7:4 (TD-3), capability flush 01h tanpa FlushByAsid (TD-4), urutan penolakan `publish` (TD-5), perataan `vmcb_pa` lewat bit 11 (TD-6), kalimat batas tumpang tindih (TD-7), angka dan daftar batas RIP (TD-8), prefiks label RV dan GW (TD-9), dua baris tabel §23.9 dan sumber UEFI (TD-10), O16 dan O18 (TD-12), serta abort yang tidak menulis apa pun selain word (TD-13).
 - **Uji mutasi** (`lapisid-work/round17/mutation/run29-sliceD-*` dan `run29b-sliceD-*`). Prediksi ditulis sebelum setiap run, dan Clang 16 serta GCC 13 memberi verdict yang identik.
   - **Run 29** (sebelum review): 461 mutan, 436 mati. Dari 25 yang bertahan, 23 sudah diprediksi bertahan:
-    - 13 mutan urutan memori: barrier atau volatile dihapus, atau urutan seal atau keputusan dibalik (C17, C18, C19, C20, C20b, I40, U29, U29b, U30, E26, E27, M13, Z26). Test host berjalan satu thread, jadi mutan seperti ini tidak dapat dibunuh di sana (§23.7).
+    - 13 mutan urutan memori: barrier atau volatile dihapus, atau urutan seal atau keputusan dibalik (C17, C18, C19, C20, C20b, I40, U29, U29b, U30, E26, E27, M13, Z26). Test host berjalan satu thread, jadi mutan seperti ini tidak dapat dibunuh di sana (§23.7). C17 dan U30 kini terbunuh oleh stress test dengan thread nyata (§25).
     - 10 mutan ekuivalen (A01, A51, C13, P13, P14, P15, U23, T17, M10, Z21), masing-masing dengan alasan tertulis di file prediksi.
   - Dua sisanya, A11 dan P21, adalah celah test (lihat "Celah test" di atas). Sesudah test ditambahkan, 12 mutan di sekitarnya (A10–A16, P19–P23) dijalankan ulang dan mati semua di kedua compiler.
   - 37 mutan mati karena crash akses NULL (exit C0000005h), bukan karena `REQUIRE`. 33 di antaranya memang diprediksi crash, karena mutan itu menerima pointer NULL. Empat lainnya (U02, R05, E04 dan M04: pemeriksaan rv dihapus di `publish`, `apply_prepared`, `release` dan `commit`) diprediksi mati oleh `REQUIRE`, tetapi mati karena crash. Kematian lewat crash bergantung pada platform yang menjebak akses NULL.
@@ -2994,7 +2994,7 @@ Sebelum kode ditulis, fakta yang dipakai rancangan diperiksa terhadap APM Vol. 2
 - **Pemeriksaan klaim HOST_STATE** VM_HSAVE_PA (OQ8), dan alokasi, tipe memori dan pembersihan halaman probe (OQ11).
 - **`check_launch` menolak grup ACTIVE** sebelum mencatat (OQ9).
 - **Nilai deadline** yang diukur di mesin lab (OQ2).
-- **Stress test seqlock multi-thread** di luar gate freestanding, dan pengukuran mask NMI sesudah exit SHUTDOWN di hardware.
+- **Stress test word keputusan** multi-thread (mutan I40, E26, E27, M13 dan Z26 run 29), dan pengukuran mask NMI sesudah exit SHUTDOWN di hardware. Seqlock slot sudah diuji dengan thread nyata (§25).
 - **Pasangan VMX** protokol ini, dengan bagian generik dipindah ke core.
 - **Entri TLB ASID 1** yang tersisa sesudah teardown dry run.
 
@@ -3190,3 +3190,148 @@ Satu keputusan harus mencakup kedua jenis bundle: decoder runtime bundle CPU v2 
   - bagaimana C kelak mendapat identitas firmware: SHA-256 di C atas salinan SMBIOS tipe 0, atau string di catatan;
   - bagaimana Windows mengevaluasi _CRS dan PNP0C02 di firmware lab, dan apa persisnya yang dibaca kolektor sisi Windows (§16.8);
   - apakah papan lab punya port Hot-Plug Capable atau host USB4/Thunderbolt sama sekali.
+
+## 25. Langkah 4 (desain B) — stress test seqlock slot rendezvous dengan thread nyata (`tests/stress/test_launch_seqlock.c`, `tools/test-stress.sh`)
+
+Status 2026-12-17, direvisi 2026-12-18 sesudah dua ronde review adversarial (§25.6): **host-side saja, di luar gate freestanding dan di luar kelima gate wajib.** Bagian ini menutup sebagian butir stress test di §23.10 (dulu "Stress test seqlock multi-thread"): seqlock slot kini diuji dengan thread nyata, word keputusan belum. Tidak ada VMRUN, MSR, firmware atau query sistem; semua nilai dibuat oleh test.
+
+### 25.1 Celah yang ditutup
+
+Test unit berjalan satu thread, jadi mutan yang membalik urutan seqlock slot tidak dapat dibunuh di sana (§23.8, run 29: C17 dan U30, serta mutan barrier dan volatile C18, C19, C20, C20b, U29 dan U29b). Urutan itu hanya berarti terhadap penulis atau pembaca yang berjalan bersamaan. Test ini menjalankan `lapisid_svm_launch_publish` dan `lapisid_svm_launch_classify` yang terkompilasi di thread host nyata, pada perangkat keras TSO yang menjadi target protokolnya. Di luar x86-64, test menolak dikompilasi.
+
+### 25.2 Desain
+
+- **Peran.** Thread penulis masing-masing memegang dua slot LP dan mempublikasikan ke slotnya sendiri saja. Thread utama, sebagai BSP, dan thread pembaca tambahan membaca setiap slot berulang kali dengan `classify`, yang hanya membaca memori bersama. Pembaca tambahan ditambahkan sesudah run 32, ketika GCC dengan satu pembaca meloloskan S2 dan S3. Itu pengamatan dari satu sesi, bukan mekanisme yang terbukti: dengan versi test yang direview dan tanpa pembaca tambahan, reviewer membunuh S2 dan S3 di 40 dari 40 percobaan, dan verifikatornya di 20 dari 20 (review EV-1, `lapisid-work/round17/mutation/stress-review/round1-verdicts.txt`).
+- **Epoch.** Setiap epoch mewakili satu boot baru. BSP memanggil `initialize` dengan epoch baru selagi semua thread menunggu di barrier; protokol nyata menjalankan satu epoch per boot (RV15, O9). Lalu setiap penulis menjalankan urutan kind untuk slotnya, dipilih dari hash (LP, epoch) di antara 16 baris tabel. Bersama-sama baris itu memakai ke-14 transisi yang diizinkan aturan pendahulu `publish`:
+  - jalur sukses PREPARED, ENTERED, CLEANED (6 dari 16 baris);
+  - jalur abort §23.3: PREPARED atau PREPARE_FAILED lalu CLEANED (B2); ENTERED atau ENTRY_FAILED lalu CLEANED atau CLEANUP_FAILED (B6); CLEANED langsung dari EMPTY (A9, untuk slot b bila publish B1 menolak); PREPARED lalu CLEANUP_FAILED (B6 sesudah publish ditolak di balik CLGI);
+  - dua transisi yang diizinkan `publish` tetapi tidak diambil langkah runtime mana pun: PREPARE_FAILED lalu CLEANUP_FAILED, dan CLEANUP_FAILED langsung dari EMPTY.
+
+  Di antara dua publikasi ada jeda acak 0–63 instruksi PAUSE.
+- **Payload.** Setiap payload adalah fungsi (LP, epoch, kind), dan payload setiap kind berbeda dari payload kind sebelumnya. Transisi antara EMPTY, PREPARE_FAILED, CLEANED dan CLEANUP_FAILED hanya mengubah status; transisi lain juga mengubah `vmcb_pa` atau exit. Status CLEANUP_FAILED sesudah PREPARE_FAILED atau ENTRY_FAILED selalu berbeda dari status sebelumnya. Satu-satunya pengecualian adalah EMPTY lalu CLEANED: aturan payload membuat keduanya nol, jadi campuran keduanya tidak terlihat, dan juga tidak berbahaya. `vmcb_pa` sengaja berbeda per kind agar campuran terlihat; protokol nyata memakai VMCB yang sama, tetapi `publish` dan `classify` tidak membandingkannya.
+- **Invarian pada setiap bacaan:**
+  - `classify` mengembalikan `OK` dan `reserved` 0;
+  - kind 0 (bacaan robek): verdict `UNPUBLISHED` dan payload nol semua;
+  - kind 1–7: payload persis sama dengan yang dipublikasikan penulis slot itu dengan kind tersebut di epoch ini (milik `initialize` untuk EMPTY), dan verdict sesuai tabel tahap di `launch_rendezvous.h`;
+  - per slot dan epoch, kind dari bacaan yang tidak robek adalah kind yang dipublikasikan penulisnya dan tidak pernah mundur. Ini pemeriksaan kewajaran: di hardware yang koheren, mutan yang mengambil kind dari seal tidak dapat melanggarnya.
+- **Akhir epoch**, dengan semua penulis diparkir: setiap slot memuat kind terakhir urutannya dengan payload yang tepat, `reserved` 0 dan verdict tahap CLEANED. `wait(CLEANED)` harus memberi `COMPLETE`, atau `FAILED` di LP terendah yang urutannya berakhir di CLEANUP_FAILED, dengan status LP itu dan dengan jumlah slot `PUBLISHED_OK` sama dengan jumlah slot yang berakhir di CLEANED.
+- **Hasil test.** Exit 0 PASS, 1 FAIL (invarian dilanggar atau `publish` menolak laporan yang sah), 2 kesalahan setup, 3 INCONCLUSIVE: epoch minimum atau bacaan robek minimum belum tercapai sebelum batas waktu, atau nomor epoch habis. Pesan INCONCLUSIVE menyebut keduanya ("epochs X of Y, torn reads A of B"). Kekuatan test datang dari jumlah epoch minimum; minimum bacaan robek hanya memastikan bacaan benar-benar tumpang tindih dengan tulisan. Batas waktu memakai jam monotonic yang mulai sesudah semua thread dibuat. Baris ringkasan mencetak lama run, epoch per detik dan bacaan per epoch, supaya run yang melambat terlihat.
+- **Argumen** hanya bilangan desimal dalam rentangnya, paling banyak lima. Selain itu, exit 2.
+- **Sinkronisasi test sendiri** memakai atomik C11 seq_cst (barrier spin, penghitung penulis selesai, bendera stop dan gagal). Akses slot tetap akses volatile milik kode yang diuji, di unit terjemahan lain. Pembaca dan BSP, yang juga membaca, memanggil yield setiap 1024 bacaan, dan setiap thread yang menunggu di barrier setiap 1024 putaran, supaya penulis yang berbagi LP tetap berjalan.
+- **Kontrol positif** (`tools/test-stress.sh`). Script membangun dua program dengan compiler dan flag yang sama: test, dan kontrol yang `launch_rendezvous.c`-nya memuat seal kepala dulu dan seal ekor terakhir. Itu mutan S3, mutan urutan yang paling lambat dibunuh di run 32b dan 32d. Edit kontrol hanya menukar dua baris yang masing-masing harus muncul tepat sekali (CR di akhir baris diterima, untuk checkout CRLF); bila tidak, exit 2. Kontrol berjalan lebih dulu dengan seperlima epoch minimum, lalu test dengan argumen yang sama. Verdict script ada di baris terakhir:
+  - 0 PASS: test PASS, dan kontrol tertangkap dalam epochnya;
+  - 1 FAIL: test FAIL, atau test berakhir dengan exit lain yang tidak dikenal, misalnya crash;
+  - 2 setup: argumen salah, build gagal, edit kontrol tidak berlaku lagi, program hasil build tidak dapat dijalankan, run tidak dapat mulai, atau kontrol berakhir dengan cara yang tidak terduga (crash, atau baris FAIL tanpa epoch);
+  - 3 INCONCLUSIVE: kontrol tidak tertangkap dalam epochnya, atau test INCONCLUSIVE;
+  - 129, 130, 131, 137 atau 143 INTERRUPTED: sinyal (HUP, INT, QUIT, KILL atau TERM) menghentikan script atau salah satu run; tidak ada verdict.
+
+  Sebelum run, setiap program hasil build harus menolak jumlah penulis 0 dengan exit 2. Program yang tidak dapat dijalankan sama sekali (format salah, DLL hilang, folder yang melarang program) menjadi kesalahan setup, bukan FAIL. Galat setup test dan script dicetak sebagai baris `[ERROR]`.
+
+  FAIL test selalu menang. Jadi PASS script berarti: di sesi yang sama dan dengan compiler yang sama, bug urutan seal yang diketahui tertangkap dalam seperlima epoch minimum, dan kode asli lolos epoch minimum itu.
+- **Sinyal.** HUP, INT, QUIT dan TERM yang diterima script menghentikan program test yang sedang berjalan dengan SIGKILL, menunggunya, menghapus folder build, lalu mengakhiri script dengan sinyal yang sama, sehingga shell atau loop pemanggil melihat interupsinya (status 129, 130, 131 atau 143). SIGKILL dipakai karena di MSYS (Git Bash) SIGINT sampai ke program Windows native sebagai event Ctrl+C, yang diabaikan program itu bila ia tidak punya terminal pengendali atau berjalan sebagai job latar belakang, dan sesudah itu program tersebut juga mengabaikan SIGTERM. Ctrl+C di terminal, dengan script di depan, tidak terkena. Sinyal yang dikirim ke script saja selama build menunggu compiler selesai, karena shell menjalankan trap sesudah perintah di depannya berakhir. Script yang dimulai sebagai job latar belakang shell non-interaktif mewarisi SIGINT dan SIGQUIT yang diabaikan (aturan POSIX) dan tidak dapat memasang trap untuk keduanya, jadi SIGINT ke script saja tidak berpengaruh. Run yang berakhir dengan status sinyal tanpa script ikut dihentikan, misalnya sinyal ke program saja, atau SIGINT ke seluruh grup proses saat script mengabaikannya, menghasilkan `[INTERRUPTED]` dengan status itu. Di MSYS program yang menerima SIGINT melaporkan 130 walau berjalan sampai selesai, jadi verdictnya tidak diketahui.
+
+### 25.3 Perintah
+
+`sh tools/test-stress.sh [penulis [pembaca-tambahan [epoch-minimum [robek-minimum [batas-detik]]]]]`, default 4, 7, 5.000.000, 1000 dan 120. Argumen ditulis tanpa nol di depan. Compiler dipilih dengan `CC` (default `clang`), dan optimasi dengan `LAPISID_STRESS_OPT`: `-O2` (default, sama dengan flag compile UEFI di `BUILD.md`), `-O1` atau `-O3`. GCC 13.2 menolak `-Os`, karena `-Wmaybe-uninitialized` memberi false positive di `mtrr_map.c`: keempat field `types` yang diperingatkan (`limit`, `tom2_end`, `range_count` dan `default_type`) hanya dibaca sesudah `decode_lp` mengembalikan OK, dan OK hanya keluar sesudah field itu diisi. Di Windows (`_WIN32`: MinGW atau Clang target MSVC) thread memakai `CreateThread`; di tempat lain pthread. `-pthread` hanya flag link dan tidak dipakai di MinGW.
+
+Run default memakai 12 thread yang semuanya spin, jadi butuh 12 LP yang menganggur dan harus berjalan sendirian, tidak bersamaan dengan stress test atau run mutasi lain. Di mesin lab yang menganggur, run default berlangsung sekitar 35 detik per compiler, termasuk kedua build dan kontrol. Dengan LP lebih sedikit laju epoch turun puluhan kali (sekitar 10 sampai 110 kali dengan 10 sampai 1 LP di mesin lab, menurut review ulang), dan bisa ratusan sampai ribuan kali bila mesin juga sibuk; run default lalu berakhir INCONCLUSIVE. Mesin yang lambat tidak menghasilkan PASS palsu: test tetap harus mencapai epoch minimum, dan kontrol tetap harus tertangkap di sesi yang sama. Di host yang lebih kecil, kurangi thread, misalnya `sh tools/test-stress.sh 2 1`; kontrol menunjukkan apakah kekuatannya masih cukup.
+
+### 25.4 Bukti
+
+- **Uji mutasi** (`lapisid-work/round17/mutation/run_mutants_seqlock_stress.py`, file `run32-*`, `run32b-*`, `run32c-*`, `run32d-*` dan `probe-s2s3-*`). Setiap mutan hanya mengubah `launch_rendezvous.c`. Prediksi ditulis sebelum setiap run, kecuali probe.
+  - Mutan urutan, yang tidak dapat dibunuh test satu thread:
+    - S1: `publish` menyimpan seal ekor tepat sesudah seal kepala, sebelum payload;
+    - S2: `publish` menyimpan seal ekor dulu dan seal kepala terakhir (U30 di run 29);
+    - S3: `slot_read` memuat seal kepala dulu dan seal ekor terakhir (C17);
+    - S4: `slot_read` memuat kedua seal sebelum payload;
+    - S11: `publish` menyimpan payload sebelum seal kepala.
+  - Mutan logika S5: pemeriksaan robek membandingkan ekor dengan bacaan ekor kedua, bukan dengan kepala. Test unit juga membunuhnya, lewat kasus slot robek di `test_svm_launch_classify` (review, §25.6). Prediksi run 32 salah menggolongkannya sebagai mutan urutan.
+  - Mutan pertahanan berlapis, diprediksi ekuivalen: S6, kedua barrier `publish` dihapus (U29 dan U29b); S7, kedua barrier `slot_read` dihapus (C18 dan C19); S8, `store64` dan `store32` tanpa volatile (C20b); S9, `load64` dan `load32` tanpa volatile (C20).
+  - S10, semua akses tanpa volatile dan semua barrier dihapus, tidak ekuivalen dengan GCC: GCC 13.2 menyusun ulang aksesnya di -O2, -O3 dan -Os, dan tidak di -O1 (assembly, review EV-3, `stress-review/round1-verdicts.txt`). Clang 16.0.6 mempertahankan urutan program di keempat tingkat, demikian juga LLVM 23.1.7 dengan flag UEFI `BUILD.md`.
+  - **Run 32** (satu pembaca, 4 penulis, 200.000 epoch, -O2). Clang: keenam mutan urutan dan logika mati (epoch 28 sampai 37.181), S6–S10 bertahan. GCC: S1, S4, S5 dan S11 mati, tetapi **S2 dan S3 bertahan 200.000 epoch**, padahal diprediksi mati, dan **S10 mati di epoch 11**, padahal diprediksi bertahan. Prediksi S10 mencatat bahwa hasilnya bergantung compiler, tetapi verdict dan alasannya salah, jadi run 32 punya tiga prediksi GCC yang meleset. Sesudah itu pembaca tambahan ditambahkan. Probe dengan 7 pembaca tambahan dan paling banyak 1.000.000 epoch membunuh S2 dan S3 di kedua compiler (epoch 5.615 sampai 109.152).
+  - **Run 32b** (4 penulis, 7 pembaca tambahan, minimal 2.000.000 epoch, -O2, tabel 8 baris sebelum review). Setiap mutan urutan dan logika dicoba 5 kali per compiler dan **mati di 60 dari 60 percobaan**. Epoch saat mati:
+
+    | Mutan | Clang 16.0.6 | GCC 13.2.0 |
+    |---|---|---|
+    | S1 | 241, 434, 390, 572, 2.951 | 117, 241, 708, 668, 2.276 |
+    | S2 | 665, 22.393, 23.461, 25.688, 79.583 | 18.719, 174, 12.841, 10.240, 1.662 |
+    | S3 | 247.160, 218.818, 340.017, 110.365, 20.290 | 368, 54.139, 114.433, 121.429, 7.197 |
+    | S4 | 3, 7, 2, 4, 2 | 4, 1, 8, 25, 4 |
+    | S5 | 1.308, 646, 1.994, 3.008, 2.781 | 19, 11.073, 705, 186, 6.447 |
+    | S11 | 2.552, 7.783, 491, 447, 68 | 6.927, 560, 6.447, 2.858, 3.918 |
+
+    Sekali per compiler: S0 (tanpa mutan) PASS dengan 2.000.000 epoch, yaitu 1,33 miliar bacaan dengan 1.598.610 bacaan robek yang dilaporkan sebagai `UNPUBLISHED` (Clang). Di GCC tercatat 3,35 miliar bacaan dengan 1.433.261 bacaan robek; itu run yang melambat, karena S6–S9 dengan argumen yang sama memerlukan sekitar 1,3 miliar. S6–S9 bertahan di kedua compiler. S10 mati di GCC (epoch 6) dan bertahan di Clang. Semua sesuai prediksi run 32b, yang ditulis sesudah hasil run 32.
+  - Epoch kematian terlama di run 32b adalah 340.017 (S3, Clang). Itu angka satu sesi: review menjalankan ulang kode yang sama dan mendapat rata-rata kematian S3 (Clang) 6.100 sampai 22.500 epoch, 8 sampai 30 kali lebih cepat dari rata-rata run 32b (187.000). Epoch kematian bergantung pada beban dan penjadwalan. Karena itu ukuran default tidak lagi bersandar pada satu sesi saja: script menuntut kontrol S3 tertangkap di sesi yang sama (§25.2).
+  - **Run 32c** (-O1, tingkat optimasi test unit): sekali per compiler. S0 PASS di kedua compiler, keenam mutan urutan dan logika mati di kedua compiler (epoch 3 sampai 26.722), dan S10 bertahan di kedua compiler. Menurut assembly, S10 di -O1 mempertahankan urutan seqlock dengan kedua compiler, jadi hasil itu mengikuti dari kode, bukan kebetulan.
+  - **Run 32d** (sesudah perbaikan review: tabel 16 baris, aturan status CLEANUP_FAILED, yield, pemeriksaan akhir epoch; argumen `4 7 5000000 1000 120`, -O2). Prediksi di `run32d-predictions.txt`, perbandingan di `run32d-summary.txt`. Versi test setiap run disimpan di `stress-test-versions/` (versi run 32 tidak tersimpan); di tengah run 32d satu komentar test berubah, dan kode yang dikompilasi tetap sama. Kelima mutan urutan dan S5 mati di 60 dari 60 percobaan (5 per mutan per compiler). Epoch saat mati:
+
+    | Mutan | Clang 16.0.6 | GCC 13.2.0 |
+    |---|---|---|
+    | S1 | 494, 853, 787, 113, 4.413 | 415, 5.820, 580, 6.612, 26.661 |
+    | S2 | 8.496, 889, 6.595, 24.300, 54.952 | 170.577, 8.684, 37.379, 180.997, 144.733 |
+    | S3 | 101.080, 24.945, 29.812, 113.854, 290.377 | 147.728, 183.670, 124.835, 225.131, 141.431 |
+    | S4 | 2, 15, 2, 4, 5 | 5, 13, 4, 21, 14 |
+    | S5 | 6.760, 2.669, 125, 897, 8 | 915, 16.095, 17.622, 6.830, 678 |
+    | S11 | 1.238, 623, 231, 502, 1.324 | 547, 125, 30, 23.912, 15.336 |
+
+    Sekali per compiler dengan 5.000.000 epoch: S0, S6, S7, S8 dan S9 PASS di kedua compiler, masing-masing sekitar 25 detik dengan 2,95 sampai 3,14 miliar bacaan dan 3,2 sampai 3,7 juta bacaan robek. S10 mati di GCC (epoch 11) dan bertahan di Clang. Ke-72 verdict sesuai prediksi. Epoch kematian terlama 290.377 (S3, Clang), di bawah anggaran kontrol 1.000.000, dan S3 tetap mutan yang rata-rata paling lambat dibunuh di kedua compiler. Jadi S3 tetap kontrol yang paling menuntut.
+  - **Ukuran default.** Default 5.000.000 epoch dipilih agar kontrol mendapat 1.000.000 epoch. Dengan model eksponensial dan rata-rata kematian S3 yang paling lambat sejauh ini (187.000, Clang run 32b), kontrol 400.000 epoch dari default lama akan meleset sekitar 12% dari run, sedangkan kontrol 1.000.000 epoch sekitar 0,5%. Itu perkiraan titik dari lima kematian. Di batas atas interval 95% rata-rata sesi itu (sekitar 577.000) kontrol 1.000.000 epoch meleset sekitar 18%; dengan ke-20 kematian S3 di run 32b dan 32d (rata-rata sekitar 131.000, batas atas sekitar 214.000) sekitar 1% (`stress-review/rereview/f13.py`). Kontrol yang meleset berakhir INCONCLUSIVE, bukan PASS.
+- **Pemeriksaan script** (2026-12-18, script final di pohon kerja; keluaran di `lapisid-work/round17/mutation/stress-script-checks/`):
+  - pohon asli dengan argumen default: PASS dengan Clang (kontrol tertangkap di epoch 16.412; test 5.000.000 epoch dalam 25,4 detik, 2,98 miliar bacaan, 3,78 juta bacaan robek) dan GCC (epoch 3.401; 26,5 detik, 2,92 miliar bacaan, 3,26 juta bacaan robek), masing-masing 34 detik termasuk kedua build;
+  - pohon dengan S2 di sumbernya, argumen `4 7 1000000 1000 60`: FAIL dengan GCC (epoch 846) dan Clang (1.273). Kontrolnya (S2 ditambah S3) tidak tertangkap, karena kedua pembalikan saling meniadakan;
+  - pohon dengan S3 di sumbernya: FAIL dengan GCC (epoch 169.169) dan Clang (52.503). Di pohon itu edit kontrol justru mengembalikan urutan yang benar, jadi kontrol tidak tertangkap, dan FAIL test menang;
+  - exit 2: edit kontrol yang tidak berlaku (baris kepala muncul dua kali), build gagal (`CC=false`), compiler yang tidak ada, program hasil build yang tidak dapat dijalankan (compiler palsu yang menulis file teks, dengan sh dan dash), enam bentuk argumen salah di script, dan jumlah penulis 0 di test;
+  - exit 3: kontrol tidak tertangkap (epoch minimum 5), dan test terpotong batas waktu 3 detik;
+  - sinyal, dengan program test berjalan dan script di grup prosesnya sendiri tanpa terminal (`set -m`): SIGINT ke seluruh grup mengakhiri script dalam sekitar 0,07 detik, dan shell induknya ikut berhenti; SIGQUIT ke grup sama. SIGINT, SIGTERM, SIGHUP dan SIGQUIT ke script saja memberi 130, 143, 129 dan 131 dalam sekitar 0,07 detik (SIGINT, SIGTERM dan SIGQUIT juga dengan dash). Loop dua run berhenti sesudah SIGINT ke grup, tanpa run kedua (sh dan dash). Bila SIGINT diabaikan sejak awal, SIGINT ke grup memberi `[INTERRUPTED]` dengan status 130 sesudah batas waktu, bukan FAIL. Sinyal ke program test saja memberi `[INTERRUPTED]` dengan status 130 (INT, dan QUIT, yang di MSYS juga berakhir 130) atau 143 (TERM);
+  - tidak ada folder build, program, atau file stackdump yang tersisa di semua kasus.
+- **Mutan run 29.** C17 (= S3) dan U30 (= S2) kini terbunuh. C18, C19, C20, C20b, U29 dan U29b tidak di-stress satu per satu; lewat mutan gabungan S6–S9 mereka tetap bertahan dengan kedua compiler ini, sesuai prediksi bahwa di TSO masing-masing pengaman cukup sendirian. Assembly (review EV-9, `stress-review/round1-verdicts.txt`; untuk -O2 juga `stress-review/rereview/asm-O2/`) membuatnya deterministik untuk compiler dan tingkat ini: S6, C18, U29 dan U29b umumnya menghasilkan kode yang identik dengan S0, dan sisanya tetap mempertahankan urutan seal; hanya akses di dalam payload yang berpindah. S10 menunjukkan bahwa ini bergantung pada adanya salah satu pengaman.
+- **Privasi.** Test tidak membaca data host apa pun dan hanya mencetak hitungan miliknya sendiri.
+
+### 25.5 Yang dibuktikan dan yang tidak
+
+- PASS test berarti: di antara bacaan yang dilakukan, tidak ada bacaan yang diterima dengan payload yang berbeda dari payload yang dipublikasikan bersama kind seal-nya. Campuran EMPTY dan CLEANED tidak terlihat dan tidak berbahaya. Itu bukti statistik, bukan bukti formal.
+- Epoch kematian satu binary berbeda 8 sampai 30 kali antar sesi, menurut beban dan penjadwalan. Karena itu PASS script menuntut kontrol positif di sesi yang sama. Kontrol membuktikan kekuatan terhadap satu bug yang diketahui, bukan terhadap setiap urutan yang salah.
+- Thread host bukan LP di lingkungan UEFI. Waktu, jumlah core dan prosedur `StartupAllAPs` berbeda; tipe memori hanya berbeda bila runtime melanggar O1, yang mewajibkan WB seperti yang dipakai test. Protokol mengandalkan TSO, akses 8 byte selaras yang atomik dan memori WB (§23.2 RV12, §23.6 O1, §23.9, dan paragraf Ordering di header `launch_rendezvous.h`). Test hanya berjalan di bawah asumsi itu di host ini, dalam mode pengguna, dengan memori WB biasa; ia tidak memeriksa ketergantungan pada WB atau atomisitas.
+- Peran dan siklus hidupnya berbeda dari §23.3–23.4:
+  - BSP nyata juga mempublikasikan slot b-nya sendiri (A2, A7, A9); thread utama test hanya membaca.
+  - Di runtime hanya BSP yang membaca slot LP lain, lewat `wait`, `apply_prepared`, `records_match_slots` dan `cleanup_check`. Semuanya memakai `slot_read` yang sama dengan `classify`, jadi cakupan `classify` berlaku juga untuk mereka. Test membaca bersamaan hanya lewat `classify`, dan memanggil `wait` sekali per epoch dengan penulis diparkir.
+  - Test meng-initialize ulang setiap epoch, sedangkan protokol menjalankan satu epoch per boot.
+  - Setiap penulis memegang dua slot bersebelahan, sedangkan LP nyata satu. Ketujuh pembaca tambahan tidak punya padanan runtime.
+  - Sinkronisasi test sendiri tidak menutupi urutan kode yang diuji: load atomiknya menjadi MOV biasa, instruksi ber-lock hanya ada di batas epoch dan di jalur gagal, dan yield pembaca terjadi di antara panggilan `classify`, tidak di dalam `slot_read`; yield sendiri tidak dijamin sebagai barrier memori.
+- Binary yang diuji adalah build mode pengguna MinGW dari Clang 16.0.6 dan GCC 13.2.0, bukan toolchain UEFI (LLVM 23.1.7, freestanding). Pemeriksaan assembly di review menunjukkan LLVM 23.1.7 dengan flag `BUILD.md` mempertahankan urutan seqlock untuk S0, bahkan untuk S10, tetapi stress test sendiri tidak menjalankan kode itu.
+- Mutan yang hanya menghapus barrier atau hanya menghapus volatile (S6–S9) diprediksi ekuivalen di TSO, karena masing-masing pengaman sendirian sudah mencegah compiler memindahkan akses payload melewati seal (dengan barrier saja, akses di dalam payload boleh berpindah). Stress test dan assembly tidak membantahnya untuk compiler dan tingkat ini, tetapi itu bukan bukti untuk compiler atau versi lain. GCC menyusun ulang aksesnya bila keduanya hilang (S10), jadi keduanya dipertahankan.
+- Word keputusan tidak diuji di sini: mutan I40, E26, E27, M13 dan Z26 (run 29) tetap tidak terbunuh. E26, E27 dan M13 menyangkut urutan word terhadap byte probe (`release`) dan penandaan grup (`commit`). I40 menyangkut urutan slot terhadap COLLECTING sebelum AP berjalan (`initialize`). Z26 menyangkut urutan kegagalan grup terhadap ABORT (`abort`). Masing-masing butuh skenario sendiri, dengan rangkaian lengkap atau di target.
+
+### 25.6 Review adversarial (2026-12-18)
+
+**Ronde 1.** Tiga reviewer memeriksa kode test, script dan dokumen, serta bukti mutasinya; setiap temuan lalu diperiksa verifikator yang berusaha membantahnya. Hasilnya 33 temuan: H1–H7, SPD-1 sampai SPD-12, dan EV-1 sampai EV-14. Semuanya terkonfirmasi (SPD-9, SPD-10 dan EV-6 sebagian), tidak ada yang terbantah, dan tidak ada yang berat. Tidak satu pun menunjukkan PASS palsu dengan argumen default. Tingkat di bawah adalah tingkat sesudah verifikasi; vonisnya ada di `lapisid-work/round17/mutation/stress-review/round1-verdicts.txt`.
+
+- **Sedang (3):**
+  - H1: INCONCLUSIVE juga terjadi karena epoch kurang, tetapi pesan dan semua deskripsi hanya menyebut bacaan robek, dan minimum bacaan robek 1000 tidak dikalibrasi: dengan hanya batas itu, mutan yang diketahui buruk bisa PASS.
+  - SPD-1: run default runtuh menjadi INCONCLUSIVE di mesin yang sibuk, karena pembaca dan BSP tidak pernah yield.
+  - EV-1: epoch kematian satu binary berbeda 8 sampai 30 kali antar sesi, sedangkan ukuran default dan penjelasan pembaca tambahan masing-masing bersandar pada satu sesi.
+- **Ringan (18):** pesan INCONCLUSIVE yang hanya menyebut bacaan robek (SPD-2, EV-5); pembaca dan BSP tidak pernah yield (H2); klaim payload salah untuk tiga transisi (H3, SPD-8, EV-6); build atau `mktemp` yang gagal keluar dengan 1, yang berarti FAIL (H4, SPD-4); CHECKPOINT menyebut "60 dari 60" untuk run 32, 32b dan 32c bersama, padahal itu hanya run 32b (SPD-3, EV-7); `-Werror` berlaku di tingkat -O stress, dan GCC 13.2 gagal di -Os (SPD-5); trap sinyal tidak keluar (SPD-6); argumen negatif, overflow dan berlebih diterima (SPD-7); rujukan yang salah atau basi (SPD-9); S10 di run 32 disajikan sebagai prediksi yang tepat (EV-2); "hanya di -O2" untuk S10 (EV-3); S5 salah golongan (EV-4); toolchain UEFI tidak diuji (EV-8).
+- **Info (12):** tabel hanya memakai 10 dari 14 transisi (H5); nilai tak terinisialisasi di pesan akhir epoch dan field yang belum diperiksa (H6); epoch yang bisa berputar, jam dinding, tanpa penjaga arsitektur (H7); istilah dan label output (SPD-10); jejak bukti (SPD-11, EV-12); `-pthread` (SPD-12); bukti run 29 tidak langsung (EV-9); rujukan dan alasan I40/Z26 (EV-10); perbedaan pemakaian nyata (EV-11); angka GCC 3,35 miliar (EV-13); PROGRESS (EV-14).
+
+**Ronde 2 (review ulang).** Dua reviewer (kode test dan script; dokumen dan bukti) dan dua verifikator memeriksa ronde perbaikan pertama. Hasilnya 18 temuan: CS-1 sampai CS-4 dan F1 sampai F14. Tidak ada yang berat, tidak satu pun tetap sedang sesudah verifikasi, dan tidak ada yang menunjukkan PASS palsu.
+
+- **Ringan (6):**
+  - CS-1 (sebagian; diajukan sebagai sedang): di MSYS, SIGINT ke seluruh grup proses tidak menghentikan program test bila program itu tidak punya terminal pengendali atau berjalan sebagai job latar belakang, dan program yang sudah menerima SIGINT juga mengabaikan SIGTERM dari trap. Script lalu menunggu sampai batas waktu; bila SIGINT diabaikan sejak script dimulai, status 130 program itu dilaporkan sebagai FAIL (exit 1). Ctrl+C di terminal, dengan script di depan, tidak terkena (verifikator mengujinya lewat pty mintty).
+  - CS-2: program hasil build yang tidak dapat dijalankan (exit 126 atau 127) dilaporkan sebagai FAIL.
+  - CS-3: trap keluar dengan 128+n alih-alih mengakhiri script dengan sinyal yang sama, jadi loop pemanggil berlanjut sesudah Ctrl+C.
+  - F1: §25.6 memakai tingkat sebelum verifikasi, dan melewatkan H2, SPD-5 dan EV-7.
+  - F2: "semuanya diperbaiki" melebihi kenyataan: default runner mutasi, salinan versi test setiap run dan label galat setup test belum dikerjakan, dan CHECKPOINT menghilangkan kualifikasinya.
+  - F3 (sebagian): kalimat ringkasan pemilik di PROGRESS: sebab pembaca tambahan, "tidak pernah PASS palsu" yang mutlak, SIGINT tanpa kualifikasi, dan "6 sampai 30".
+- **Info (12):** komentar CR yang salah untuk sed MSYS (CS-4); "ribuan kali" berlebihan bila hanya LP-nya yang sedikit, walau tercapai bila mesin juga sibuk (F4, sebagian); angka pemeriksaan script dari versi script sebelum final (F5); "6 sampai 30" seharusnya "8 sampai 30" (F6); rujukan 40/40, 20/20 dan header test, serta assembly yang tidak disimpan (F7, sebagian); "menyusun ulang akses slot" (F8); kalimat fence yang tidak lengkap (F9, sebagian); kalimat tipe memori (F10, sebagian); 16 baris tabel adalah 10 urutan berbeda (F11); daftar exit 2 yang tidak lengkap, dan sinyal ke script selama build (F12); 12% dan 0,5% sebagai perkiraan titik (F13, sebagian); empat field di peringatan GCC -Os (F14).
+
+Bagian yang terbantah tidak diubah: kata "membuktikan" di ringkasan pemilik (F3), rujukan § tanpa nama dokumen di CHECKPOINT dan "(sejak H8)" di `BUILD.md` (F7), serta "karena" di run 32b (F10).
+
+**Perbaikan.** Semua temuan kedua ronde diperbaiki di kode, script atau dokumen ini. Perbaikan CS-1 diperluas: trap juga menangani QUIT, dan run yang berakhir dengan status sinyal dilaporkan `[INTERRUPTED]`. Default runner mutasi kini `4 7 5000000 1000 120`. Versi test run 32c dan 32d disimpan di `stress-test-versions/` (run 32b memakai kode run 32c sebelum konstanta default dan komentarnya diubah); versi run 32 tidak tersimpan dan tidak dapat dipulihkan. Galat setup test kini dicetak sebagai `[ERROR]`. Ronde perbaikan kedua hanya mengubah teks pesan dan komentar test, jadi bukti run 32d tetap berlaku untuk versi sekarang; pemeriksaan script ada di §25.4.
+
+Yang tetap belum, keduanya opsional: pemeriksaan urutan assembly `slot_read` dan `publish` untuk LLVM 23.1.7 sebagai bagian gate (EV-8, EV-9), dan header lingkungan di setiap file hasil (SPD-11; untuk run 32d argumen dan compiler dicatat di file prediksinya). Bukti run 32b tetap berlaku untuk versi test saat itu.
+
+### 25.7 Yang belum
+
+- Stress test word keputusan terhadap byte probe, penandaan grup, COLLECTING dan ABORT (I40, E26, E27, M13, Z26).
+- Pemeriksaan urutan assembly `slot_read` dan `publish` untuk toolchain UEFI (LLVM 23.1.7) sebagai bukti deterministik, di samping stress test.
+- Pengukuran di target, dengan LP UEFI nyata, dan pengukuran mask NMI sesudah exit SHUTDOWN (§23.10).

@@ -2435,3 +2435,85 @@ Di salinan kerja potongan ini (salinan live `1d7066d` ditambah perubahan ini), p
 REQUIRE native tetap 4257, karena ronde 2 hanya mengubah komentar di `test_native.c`. Scan privasi atas baris yang ditambahkan: nol UUID, MAC, hex 24 digit atau lebih, alamat email dan hostname.
 
 Di repo live, sesudah penyalinan (`diff -rq` terhadap pohon akhir kosong), kedelapan perintah yang sama diulang dengan hasil identik: 232 test OK, `PASS_NEGATIVE_CONTROLS`, native Clang, GCC dan target MSVC PASS, `compile-check` tanpa output, serta kedua fixture PASS. Cadangan file live lama ada di `lapisid-work/live_backup_41`, dengan `SHA256SUMS`.
+
+## Langkah 4 (desain B) — stress test seqlock slot rendezvous dengan thread nyata (2026-12-17, direvisi 2026-12-18)
+
+Potongan ini menutup sebagian `docs/18` §23.10: urutan seqlock slot rendezvous, yang tidak dapat diuji test satu thread, kini diuji dengan thread host nyata. Rancangan, mutasi, review dan batasnya ada di `docs/18` §25. Tidak ada yang menunggu pemilik.
+
+### Ringkasan untuk pemilik (bahasa awam)
+
+- Saat LapisID kelak dijalankan, semua prosesor melapor ke "papan pengumuman" bersama, dan prosesor utama membacanya. Laporan bisa terbaca setengah jadi bila dibaca tepat saat sedang ditulis. Kode yang ada dirancang untuk mengenali bacaan setengah jadi seperti itu dan menolaknya.
+- Test baru ini menjalankan penulis dan pembaca secara bersamaan di 12 thread selama sekitar setengah menit, dengan sekitar 3 miliar bacaan. Sekitar 3,5 juta bacaan setengah jadi dikenali dengan benar, dan tidak ada satu pun bacaan yang diterima dengan isi yang salah.
+- Untuk membuktikan bahwa test ini memang bisa menangkap kesalahan, enam versi kode yang sengaja dirusak dijalankan berulang kali. Di percobaan pertama dua di antaranya lolos dengan satu compiler, lalu test diubah agar lebih banyak thread membaca bersamaan; apakah perubahan itu yang membuat keduanya tertangkap belum terbukti. Sesudah itu keenamnya selalu tertangkap: 60 dari 60 percobaan di run 32b, dan 60 dari 60 lagi di run 32d sesudah test diperbaiki.
+- Setiap kali test dijalankan lewat skrip, versi rusak yang paling sulit ditangkap ikut dijalankan lebih dulu sebagai kontrol. Hasil PASS hanya keluar bila kontrol itu tertangkap di sesi yang sama. Alasannya, kecepatan test menangkap kesalahan bisa berbeda puluhan kali antar sesi.
+- Test ini butuh komputer yang sedang menganggur. Di komputer yang sibuk hasilnya biasanya INCONCLUSIVE (tidak pasti). Komputer yang lambat tidak menghasilkan PASS palsu: test tetap harus mencapai jumlah percobaan minimumnya, dan kontrol tetap harus tertangkap.
+- Ini tetap test di komputer biasa, bukan di dalam LapisID yang berjalan. Tidak ada yang menyentuh BIOS, TPM, disk atau kunci Anda.
+
+### Pemeriksaan sebelum perubahan
+
+- `docs/18` §23.8 dan §23.10: run 29 meninggalkan 13 mutan urutan memori yang tidak dapat dibunuh test satu thread, termasuk C17 (urutan seal di `slot_read`) dan U30 (urutan seal di `publish`).
+- Dependensi dibaca lebih dulu: `src/vmm/svm/launch_rendezvous.{h,c}` (`initialize`, `publish`, `classify`, `wait`, tabel tahap dan aturan pendahulu), `tools/test-native.sh` (daftar sumber dan flag), dan langkah runtime §23.3 untuk jalur yang dimodelkan tabel urutan.
+
+### Yang diimplementasikan
+
+- **`tests/stress/test_launch_seqlock.c` (baru).** Thread penulis mempublikasikan urutan kind ke slot miliknya: 16 baris tabel yang bersama-sama memakai ke-14 transisi yang diizinkan `publish`. Sementara itu BSP dan pembaca tambahan mengklasifikasi setiap slot. Setiap bacaan diperiksa terhadap payload yang tepat, verdict tahap dan urutan kind. Setiap akhir epoch diperiksa slot demi slot dan dengan `wait(CLEANED)`, termasuk jumlah slot `PUBLISHED_OK`. Hasilnya PASS, FAIL, kesalahan setup, atau INCONCLUSIVE bila epoch minimum atau bacaan robek minimum belum tercapai sebelum batas waktu. Test hanya dikompilasi untuk x86-64.
+- **`tools/test-stress.sh` (baru).** Membangun test dan kontrol positif S3 dengan compiler dan flag yang sama: sumber `tools/test-native.sh`, `-O2` secara default (`LAPISID_STRESS_OPT`), dan `CC` dapat dipilih. Kontrol berjalan lebih dulu dengan seperlima epoch minimum. Script memeriksa argumennya, menguji setiap program hasil build sebelum run, memetakan kegagalan setup ke exit 2, menghentikan program yang berjalan dengan SIGKILL bila script menerima HUP, INT, QUIT atau TERM lalu berhenti dengan sinyal yang sama, dan mencetak satu verdict di baris terakhir. Test ini di luar kelima gate wajib.
+- **Dokumen:** `docs/18` §25 baru; §23.8, §23.10 dan butir "Urutan memori" §23 diperbarui; `CHECKPOINT.md`; `BUILD.md` butir 7 dan 8.
+
+### Bukti
+
+- **Mutasi** (`lapisid-work/round17/mutation/run_mutants_seqlock_stress.py`, prediksi ditulis sebelum setiap run):
+  - run 32 (satu pembaca, 200.000 epoch): dengan GCC, S2 dan S3 bertahan padahal diprediksi mati, dan S10 mati padahal diprediksi bertahan. Sesudah itu pembaca tambahan ditambahkan, dan sebuah probe tanpa prediksi membunuh S2 dan S3 di kedua compiler;
+  - run 32b (versi sebelum review): kelima mutan urutan dan mutan logika S5 mati di 60 dari 60 percobaan, dengan Clang 16.0.6 dan GCC 13.2.0. S6 sampai S9 (yang hanya menghapus barrier atau hanya menghapus volatile) bertahan sesuai prediksi, dan S10 (keduanya hilang) mati di GCC;
+  - run 32c (-O1): semua sesuai prediksi; S10 bertahan di kedua compiler, karena di -O1 GCC tidak menyusun ulang aksesnya;
+  - run 32d (sesudah perbaikan review, 5.000.000 epoch): 60 dari 60 lagi. Epoch kematian terlama 290.377 (S3, Clang), di bawah anggaran kontrol 1.000.000. S0 dan S6–S9 lolos 5.000.000 epoch di kedua compiler, dan S10 mati di GCC. Ke-72 verdict sesuai prediksi.
+- **Mutan run 29 yang kini terbunuh:** C17 dan U30. Word keputusan (I40, E26, E27, M13, Z26) belum diuji dengan thread.
+- **Script** (versi final): pohon asli PASS dengan Clang dan GCC (kontrol tertangkap di epoch 16.412 dan 3.401, masing-masing 34 detik); pohon dengan S2 atau S3 di sumbernya FAIL; edit kontrol yang tidak berlaku, build gagal, compiler yang tidak ada, program yang tidak dapat dijalankan dan argumen salah keluar dengan 2; kontrol yang tidak tertangkap dan test yang terpotong batas waktu keluar dengan 3; HUP, INT, QUIT dan TERM ke script, dan SIGINT ke seluruh grup tanpa terminal, menghentikan program test dalam sekitar 0,07 detik dan mengakhiri script dengan sinyal yang sama; sinyal yang hanya mengenai program test memberi `[INTERRUPTED]`, bukan FAIL; tidak ada sisa di semua kasus. Rinciannya di `docs/18` §25.4.
+- **Privasi.** Test tidak membaca data host dan hanya mencetak hitungannya sendiri.
+
+### Review adversarial dan perbaikannya (2026-12-18)
+
+Tiga reviewer (kode test; script dan dokumen; bukti mutasi) dan verifikator menemukan 33 temuan, semuanya terkonfirmasi (tiga sebagian), tidak ada yang berat, dan tidak satu pun menunjukkan PASS palsu dengan argumen default. Rinciannya di `docs/18` §25.6. Yang terpenting:
+
+- INCONCLUSIVE juga terjadi karena epoch kurang, tetapi pesan dan dokumen hanya menyebut bacaan robek. Pesan kini menyebut keduanya, dan minimum bacaan robek tidak lagi boleh 0.
+- Run default runtuh di mesin yang sibuk, karena pembaca dan BSP tidak pernah yield. Mereka kini yield, dan dokumen menyebut syarat 12 LP yang menganggur.
+- Epoch kematian satu binary berbeda 8 sampai 30 kali antar sesi, jadi ukuran default yang diambil dari satu sesi lemah. Kini script menjalankan kontrol positif S3 di sesi yang sama, dan default naik ke 5.000.000 epoch agar kontrol mendapat 1.000.000.
+- CHECKPOINT menyebut "60 dari 60" untuk tiga run sekaligus; itu hanya run 32b (gabungan: 82 dari 84). Diperbaiki.
+- Perbaikan lain: build gagal kini exit 2, sinyal keluar dengan benar, argumen negatif atau berlebih ditolak, klaim payload dikoreksi dan status CLEANUP_FAILED selalu berbeda dari status sebelumnya, tabel urutan mencakup ke-14 transisi, akhir epoch memeriksa field yang tadinya terlewat, nomor epoch yang habis kini berakhir INCONCLUSIVE, jam dinding diganti jam monotonic, penjaga arsitektur, label output, rujukan, golongan S5, prediksi S10 yang meleset, dan batas compiler UEFI.
+
+### Review ulang ronde perbaikan (2026-12-18)
+
+Dua reviewer dan dua verifikator memeriksa ronde perbaikan pertama. Mereka menemukan 18 temuan (CS-1 sampai CS-4, F1 sampai F14): tidak ada yang berat, tidak satu pun tetap sedang sesudah verifikasi, dan tidak ada yang menunjukkan PASS palsu. Rinciannya di `docs/18` §25.6. Yang terpenting:
+
+- Di Git Bash, SIGINT ke seluruh grup proses tidak menghentikan program test bila program itu tidak punya terminal atau berjalan di latar belakang. Script lalu menunggu sampai batas waktu, dan bila SIGINT diabaikan sejak awal, hasilnya FAIL palsu (CS-1). Kini trap menghentikan program dengan SIGKILL dan mengakhiri script dengan sinyal yang sama, jadi loop pemanggil ikut berhenti (CS-3). Run yang berakhir dengan status sinyal dilaporkan `[INTERRUPTED]`, bukan FAIL.
+- Program hasil build yang tidak dapat dijalankan dilaporkan FAIL (CS-2). Kini setiap program diuji sebelum run, dan kegagalannya menjadi kesalahan setup.
+- `docs/18` §25.6 memakai tingkat temuan sebelum verifikasi dan melewatkan tiga ID, dan "semuanya diperbaiki" melebihi kenyataan (F1, F2). Kini §25.6 memakai tingkat sesudah verifikasi. Default runner mutasi, label `[ERROR]` untuk galat setup test, dan salinan versi test setiap run sudah ada; versi run 32 tidak tersimpan.
+- Sisanya perbaikan kalimat dan angka: rentang 8 sampai 30 kali, perlambatan karena LP sedikit, empat field di peringatan GCC -Os, perkiraan titik untuk peluang kontrol meleset, dan rujukan bukti.
+
+### Risiko dan belum diimplementasikan
+
+- Bukti statistik, bukan formal. Kontrol membuktikan kekuatan terhadap satu bug yang diketahui, bukan terhadap setiap urutan yang salah.
+- Thread host bukan LP UEFI, dan binary-nya dibangun Clang 16.0.6 dan GCC 13.2.0 dalam mode pengguna, bukan dengan toolchain UEFI (LLVM 23.1.7). Pemeriksaan urutan assembly untuk toolchain itu belum menjadi bagian bukti.
+- Stress test word keputusan terhadap byte probe, penandaan grup, COLLECTING dan ABORT.
+- Pengukuran on-target dan mask NMI sesudah exit SHUTDOWN masih menunggu runtime launcher.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja potongan ini (salinan live `61b3322` ditambah perubahan ini), pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 232 test, OK (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+| `python tools/lapisid_platform_records.py verify tests/fixtures/platform-record.lab.json --key-file tests/fixtures/cpu-reference-signing.lab.hex --key-id lab-platform-signer-v1` | PASS: 6 Signature XSDT, 4 fungsi PCI, validasi x2APIC 4 LP (exit 0) |
+| `sh tools/test-stress.sh` (Clang; di luar gate wajib, host menganggur) | PASS, kontrol tertangkap di epoch 16.412 (exit 0, 34 detik) |
+| `CC=gcc sh tools/test-stress.sh` | PASS, kontrol tertangkap di epoch 3.401 (exit 0, 34 detik) |
+
+REQUIRE native tetap 4257, karena potongan ini tidak mengubah `test_native.c`. Scan privasi atas 1267 baris yang ditambahkan: nol UUID, MAC, hex 24 digit atau lebih, alamat email dan hostname.
+
+Di repo live, sesudah penyalinan (`diff -rq` terhadap pohon akhir kosong), kedelapan perintah yang sama diulang dengan hasil identik: 232 test OK, `PASS_NEGATIVE_CONTROLS`, native Clang, GCC dan target MSVC PASS, `compile-check` tanpa output, serta kedua fixture PASS. Stress test di repo live juga PASS: Clang dengan kontrol tertangkap di epoch 155.694 (36 detik) dan GCC di epoch 2.083 (34 detik), tanpa folder build yang tersisa. Cadangan file live lama ada di `lapisid-work/live_backup_42`, dengan `SHA256SUMS`.
