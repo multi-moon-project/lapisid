@@ -26,6 +26,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
+import lapisid_files as files
 import lapisid_lab_reference as lab
 from lapisid_profiles import ProfileError
 from lapisid_reference_profiles import (
@@ -34,6 +35,16 @@ from lapisid_reference_profiles import (
 )
 
 TOOL_PATH = ROOT / "tools/lapisid_lab_reference.py"
+PROBE_PATH = ROOT / "tests/unit/interrupt_probe.py"
+# Starts the probe from python -c. Python flushes stdout before
+# sys.excepthook when it runs a script file, but not for python -c or
+# python -m: only there is the hook's own flush seen (run 33i, H4).
+PROBE_FROM_C = "import runpy, sys; del sys.argv[0]; runpy.run_path(sys.argv[0], run_name='__main__')"
+# The probe's faults in the hook, each with the hook's resulting stderr
+# (writer review FY-C-2, FY-T-1).
+HOOK_FAULTS = (("--stdout-none", "[FAIL] interrupted\n"), ("--flush-interrupts", "[FAIL] interrupted\n"),
+               ("--fileno-interrupts", "[FAIL] interrupted\n"), ("--notes-interrupt", "[FAIL] interrupted\n"),
+               ("--print-interrupts", ""))
 COLLECTOR_SOURCE = ROOT / "tools/cpu_reference_capture/lapisid_cpu_capture.c"
 SVM_CAPABILITY_HEADER = ROOT / "src/vmm/svm/svm_capability.h"
 KEY_ID = "lab-ref-signer-test"
@@ -215,8 +226,17 @@ class FailingStream:
         return self
 
     def __exit__(self, *exc):
-        self.stream.close()
+        self.close()
         return False
+
+    @property
+    def closed(self):
+        """As on a real stream: the writer's cleanup reads it."""
+        return self.stream.closed
+
+    def close(self):
+        """Like a real stream's close: closing twice does nothing."""
+        self.stream.close()
 
     def write(self, text):
         self.stream.write(text[:16])
@@ -224,41 +244,51 @@ class FailingStream:
         raise self.error
 
 
-def is_temporary_of(path, name):
-    return path.name.startswith(f".{name}.") and path.name.endswith(".tmp")
+def is_temporary(path):
+    """A temporary file of the shared writer: .lapisid-<128 random bits>.tmp."""
+    return re.fullmatch(r"\.lapisid-[0-9a-f]{32}\.tmp", Path(path).name) is not None
 
 
 @contextlib.contextmanager
+def creating_temporary_of(name, create):
+    """files.create_new as usual, except for the temporary file of a write
+    to the file called name: create(path, real_create_new) makes that one.
+    Its name does not carry the final one, so the write in progress is
+    followed through lab.write_new_file."""
+    real_write = lab.write_new_file
+    real_create = files.create_new
+    targets = []
+
+    def write(path, *args, **kwargs):
+        targets.append(Path(path).name)
+        try:
+            return real_write(path, *args, **kwargs)
+        finally:
+            targets.pop()
+
+    def create_new(path):
+        if targets and targets[-1] == name and is_temporary(path):
+            return create(path, real_create)
+        return real_create(path)
+    with mock.patch.object(lab, "write_new_file", write), \
+            mock.patch.object(files, "create_new", create_new):
+        yield
+
+
 def failing_new_file(name, error):
-    """Path.open as usual, except that the new temporary file for name fails
-    while it is written."""
-    real_open = Path.open
-
-    def fake_open(self, mode="r", *args, **kwargs):
-        stream = real_open(self, mode, *args, **kwargs)
-        if is_temporary_of(self, name) and "x" in mode:
-            return FailingStream(stream, error)
-        return stream
-
-    with mock.patch.object(Path, "open", fake_open):
-        yield
+    """The new temporary file for name fails while it is written."""
+    return creating_temporary_of(name, lambda path, real: FailingStream(real(path), error))
 
 
-@contextlib.contextmanager
 def interrupted_creation(name):
-    """KeyboardInterrupt as Ctrl+C can deliver it on return from open():
-    the temporary file for name exists and its handle is already closed
-    again (CPython drops the new file object while unwinding)."""
-    real_open = Path.open
-
-    def fake_open(self, mode="r", *args, **kwargs):
-        if is_temporary_of(self, name) and "x" in mode:
-            real_open(self, mode, *args, **kwargs).close()
-            raise KeyboardInterrupt
-        return real_open(self, mode, *args, **kwargs)
-
-    with mock.patch.object(Path, "open", fake_open):
-        yield
+    """KeyboardInterrupt as Ctrl+C can deliver it on return from
+    files.create_new: the temporary file for name exists and its stream is
+    already closed again (CPython drops the new file object while
+    unwinding)."""
+    def create(path, real):
+        real(path).close()
+        raise KeyboardInterrupt
+    return creating_temporary_of(name, create)
 
 
 class CaptureParsingTests(unittest.TestCase):
@@ -592,6 +622,52 @@ class NewFileTests(unittest.TestCase):
             lab.create_key_file(self.folder / "key.hex")
         self.assertEqual(folder_names(self.folder), [])
 
+    def test_data_reaches_the_disk_before_the_name(self):
+        # docs/18 section 26: the lab writer never flushed the new file to
+        # the disk, so a power loss just after the rename could leave
+        # ref-signing.hex or ref-profile.json named but empty.
+        events = []
+        real_fsync, real_rename, real_link = os.fsync, os.rename, os.link
+
+        def fsync(descriptor):
+            events.append(("fsync", os.fstat(descriptor).st_size))
+            real_fsync(descriptor)
+
+        def rename(source, target):
+            events.append(("name", Path(target).name))
+            real_rename(source, target)
+
+        def link(source, target):
+            events.append(("name", Path(target).name))
+            real_link(source, target)
+        with mock.patch.object(files.os, "fsync", fsync), mock.patch.object(files.os, "rename", rename), \
+                mock.patch.object(files.os, "link", link):
+            lab.create_key_file(self.folder / "key.hex")
+        self.assertEqual(events, [("fsync", 65), ("name", "key.hex")])
+        # A failed flush leaves no file at all.
+        with mock.patch.object(files.os, "fsync", side_effect=OSError(errno.EIO, "I/O error (simulated)")):
+            with self.assertRaises(OSError):
+                lab.create_key_file(self.folder / "other.hex")
+        self.assertEqual(folder_names(self.folder), ["key.hex"])
+
+    def test_new_files_are_created_owner_only(self):
+        # docs/18 section 26: the key file took the default mode, readable
+        # by every account where modes apply (POSIX); now 0600 there.
+        opened = []
+        real_open = os.open
+
+        def spy(path, flags, mode=0o777, **keywords):
+            opened.append((Path(path).name, flags, mode))
+            return real_open(path, flags, mode, **keywords)
+        with mock.patch.object(files.os, "open", spy):
+            lab.create_key_file(self.folder / "key.hex")
+        self.assertEqual(len(opened), 1)
+        name, flags, mode = opened[0]
+        self.assertTrue(is_temporary(name))
+        self.assertEqual(flags & (os.O_CREAT | os.O_EXCL), os.O_CREAT | os.O_EXCL)
+        self.assertEqual(mode, 0o600)
+        self.assertEqual(folder_names(self.folder), ["key.hex"])
+
     def test_existing_file_is_never_touched(self):
         path = self.folder / "taken.txt"
         path.write_text("keep", encoding="ascii")
@@ -606,7 +682,7 @@ class NewFileTests(unittest.TestCase):
         seen = []
 
         def check(temporary):
-            seen.append((temporary.parent, is_temporary_of(temporary, "data.txt"),
+            seen.append((temporary.parent, is_temporary(temporary),
                          temporary.read_bytes(), path.exists()))
         lab._write_new_file(path, "line one\nline two\n", "ascii", check)
         self.assertEqual(seen, [(self.folder, True, b"line one\nline two\n", False)])
@@ -629,8 +705,10 @@ class NewFileTests(unittest.TestCase):
             names.append(temporary.name)
         lab._write_new_file(self.folder / "one.txt", "1", "ascii", check)
         lab._write_new_file(self.folder / "two.txt", "2", "ascii", check)
-        for name, final in zip(names, ("one.txt", "two.txt")):
-            self.assertRegex(name, rf"^\.{re.escape(final)}\.[0-9a-f]{{32}}\.tmp$")
+        self.assertEqual(len(names), 2)
+        for name in names:
+            self.assertRegex(name, r"^\.lapisid-[0-9a-f]{32}\.tmp$")
+        self.assertNotEqual(names[0], names[1])
         self.assertEqual(folder_names(self.folder), ["one.txt", "two.txt"])
 
     @unittest.skipUnless(os.name == "nt", "os.rename refuses an existing target on Windows only")
@@ -643,10 +721,10 @@ class NewFileTests(unittest.TestCase):
         def after(source, target):
             real_rename(source, target)
             raise KeyboardInterrupt
-        with mock.patch.object(lab.os, "rename", before), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(files.os, "rename", before), self.assertRaises(KeyboardInterrupt):
             lab._write_new_file(self.folder / "data.txt", "text", "ascii")
         self.assertEqual(folder_names(self.folder), [])
-        with mock.patch.object(lab.os, "rename", after), self.assertRaises(KeyboardInterrupt) as caught:
+        with mock.patch.object(files.os, "rename", after), self.assertRaises(KeyboardInterrupt) as caught:
             lab._write_new_file(self.folder / "data.txt", "text", "ascii")
         # Once the name is given, the file under it is complete, and nothing
         # is reported as left over.
@@ -664,14 +742,14 @@ class NewFileTests(unittest.TestCase):
             if len(attempts) <= 2:
                 raise PermissionError(errno.EACCES, "held by another process")
             real_rename(source, target)
-        with mock.patch.object(lab.os, "rename", held_twice), \
-                mock.patch.object(lab.time, "sleep") as sleep:
+        with mock.patch.object(files.os, "rename", held_twice), \
+                mock.patch.object(files.time, "sleep") as sleep:
             lab._write_new_file(self.folder / "data.txt", "text", "ascii")
         self.assertEqual(len(attempts), 3)
-        self.assertEqual(sleep.call_args_list, [mock.call(lab.FILE_RETRY_PAUSE)] * 2)
+        self.assertEqual(sleep.call_args_list, [mock.call(files.FILE_RETRY_PAUSE)] * 2)
         self.assertEqual(folder_names(self.folder), ["data.txt"])
         # About one second in all (docs/16 section 3).
-        self.assertEqual((lab.FILE_RETRIES, lab.FILE_RETRY_PAUSE), (10, 0.1))
+        self.assertEqual((files.FILE_RETRIES, files.FILE_RETRY_PAUSE), (10, 0.1))
 
     @unittest.skipUnless(os.name == "nt", "os.rename refuses an existing target on Windows only")
     def test_rename_gives_up_after_the_retries(self):
@@ -680,21 +758,21 @@ class NewFileTests(unittest.TestCase):
         def held(source, target):
             attempts.append(target)
             raise PermissionError(errno.EACCES, "held by another process")
-        with mock.patch.object(lab.os, "rename", held), mock.patch.object(lab.time, "sleep") as sleep:
+        with mock.patch.object(files.os, "rename", held), mock.patch.object(files.time, "sleep") as sleep:
             with self.assertRaises(PermissionError):
                 lab._write_new_file(self.folder / "data.txt", "text", "ascii")
-        self.assertEqual(len(attempts), lab.FILE_RETRIES)
-        self.assertEqual(sleep.call_count, lab.FILE_RETRIES - 1)
+        self.assertEqual(len(attempts), files.FILE_RETRIES)
+        self.assertEqual(sleep.call_count, files.FILE_RETRIES - 1)
         self.assertEqual(folder_names(self.folder), [])
 
     def test_link_rename_refuses_an_existing_target(self):
         source, target = self.folder / "source.txt", self.folder / "target.txt"
         source.write_text("new", encoding="ascii")
-        lab._link_then_unlink(source, target)
+        files.link_new(source, target, b"new")
         self.assertEqual(folder_names(self.folder), ["target.txt"])
         source.write_text("newer", encoding="ascii")
         with self.assertRaises(FileExistsError):
-            lab._link_then_unlink(source, target)
+            files.link_new(source, target, b"newer")
         self.assertEqual(target.read_text(encoding="ascii"), "new")
         self.assertEqual(folder_names(self.folder), ["source.txt", "target.txt"])
 
@@ -709,18 +787,18 @@ class NewFileTests(unittest.TestCase):
             if len(attempts) <= 2:
                 raise PermissionError(errno.EACCES, "held by another process")
             real_unlink(self_path, missing_ok=missing_ok)
-        with mock.patch.object(Path, "unlink", held_twice), mock.patch.object(lab.time, "sleep"):
-            self.assertTrue(lab._discard(path))
+        with mock.patch.object(Path, "unlink", held_twice), mock.patch.object(files.time, "sleep"):
+            self.assertTrue(files.discard(path))
         self.assertEqual(len(attempts), 3)
         self.assertFalse(path.exists())
-        self.assertTrue(lab._discard(path))
+        self.assertTrue(files.discard(path))
         path.write_text("x", encoding="ascii")
         with mock.patch.object(Path, "unlink", side_effect=PermissionError(errno.EACCES, "held")), \
-                mock.patch.object(lab.time, "sleep"):
-            self.assertFalse(lab._discard(path))
+                mock.patch.object(files.time, "sleep"):
+            self.assertFalse(files.discard(path))
         with mock.patch.object(Path, "unlink", side_effect=OSError(errno.EIO, "broken")) as unlink, \
-                mock.patch.object(lab.time, "sleep") as sleep:
-            self.assertFalse(lab._discard(path))
+                mock.patch.object(files.time, "sleep") as sleep:
+            self.assertFalse(files.discard(path))
         # Only a sharing violation is waited out.
         self.assertEqual((unlink.call_count, sleep.call_count), (1, 0))
         self.assertTrue(path.exists())
@@ -735,13 +813,13 @@ class NewFileTests(unittest.TestCase):
             holders.append(open(temporary, "rb"))
             raise lab.LabReferenceError("check failed")
         try:
-            with mock.patch.object(lab.time, "sleep"), self.assertRaises(lab.LabReferenceError) as caught:
+            with mock.patch.object(files.time, "sleep"), self.assertRaises(lab.LabReferenceError) as caught:
                 lab._write_new_file(self.folder / "data.txt", "text", "ascii", check)
         finally:
             for holder in holders:
                 holder.close()
         self.assertEqual(str(caught.exception), "check failed")
-        leftover = [name for name in folder_names(self.folder) if is_temporary_of(Path(name), "data.txt")]
+        leftover = [name for name in folder_names(self.folder) if is_temporary(name)]
         self.assertEqual(len(leftover), 1)
         self.assertEqual(caught.exception.__notes__,
                          [f"the temporary file {leftover[0]} could not be removed; delete it"])
@@ -827,7 +905,9 @@ class CreateFlowTests(unittest.TestCase):
         (self.output / lab.BUNDLE_NAME).write_text("{}", encoding="utf-8")
         with self.assertRaises(lab.LabReferenceError) as caught:
             self.create()
-        self.assertIn("nothing is overwritten", str(caught.exception))
+        # The file is named, not its folder (review W2).
+        self.assertEqual(str(caught.exception),
+                         "ref-profile.json already exists; move it elsewhere first (nothing is overwritten)")
         self.assertEqual(self.tokens, [])
         self.assertFalse((self.output / lab.KEY_NAME).exists())
         self.assertEqual((self.output / lab.BUNDLE_NAME).read_text(encoding="utf-8"), "{}")
@@ -888,7 +968,7 @@ class CreateFlowTests(unittest.TestCase):
         calls = []
 
         def recording(path, key, key_id):
-            calls.append((is_temporary_of(Path(path), lab.BUNDLE_NAME),
+            calls.append((is_temporary(path) and Path(path).parent == self.output,
                           (self.output / lab.BUNDLE_NAME).exists()))
             return real(path, key, key_id)
         with mock.patch.object(lab, "verify_reference_file", recording):
@@ -1030,15 +1110,27 @@ class MainTests(unittest.TestCase):
         noted.add_note("the temporary file .x.tmp could not be removed; delete it")
         noted_interrupt = KeyboardInterrupt()
         noted_interrupt.add_note("the temporary file .y.tmp could not be removed; delete it")
+        # An interrupt during a cleanup carries its own leftover's note; the
+        # failure it replaced, with its note, is its context (final review
+        # FC-2): the line names both.
+        chained_interrupt = KeyboardInterrupt()
+        chained_interrupt.add_note("the temporary file .z.tmp could not be removed; delete it")
+        chained_interrupt.__context__ = noted
         cases = [(lab.LabReferenceError("capture: reason"), "[FAIL] capture: reason"),
                  (ReferenceProfileError("profile: reason"), "[FAIL] profile: reason"),
                  (ProfileError("json: reason"), "[FAIL] json: reason"),
                  (OSError("disk: reason"), "[FAIL] disk: reason"),
+                 (OSError(errno.ENOENT, "No such file or directory",
+                          str(Path(self.work.name) / "lab-output" / "ref-profile.json")),
+                  "[FAIL] [Errno 2] No such file or directory: 'ref-profile.json'"),
                  (KeyboardInterrupt(), "[FAIL] " + lab.INTERRUPTED),
                  (noted, "[FAIL] capture: reason; the temporary file .x.tmp could not be removed; "
                          "delete it"),
                  (noted_interrupt, "[FAIL] " + lab.INTERRUPTED + "; the temporary file .y.tmp could "
-                                   "not be removed; delete it")]
+                                   "not be removed; delete it"),
+                 (chained_interrupt, "[FAIL] " + lab.INTERRUPTED + "; the temporary file .z.tmp could "
+                                     "not be removed; delete it; the temporary file .x.tmp could not be "
+                                     "removed; delete it")]
         for error, line in cases:
             with self.subTest(error=type(error).__name__, line=line):
                 def collector(token, error=error):
@@ -1049,6 +1141,50 @@ class MainTests(unittest.TestCase):
                 self.assertEqual(stderr.splitlines(), [line])
                 self.assertNotIn("[PASS]", stdout)
 
+    def test_a_blocked_build_ends_in_its_own_text(self):
+        # Final review FT-4 through main (fix review FX-T-9): an OSError
+        # without a file name from the build, such as a program that policy
+        # or an antivirus blocks, ends in its own text, not in the message
+        # about the temporary folder. The real build_and_run_collector runs,
+        # with clang and the build replaced; its temporary folder is real.
+        blocked = PermissionError(errno.EACCES, "This program is blocked by group policy (simulated)")
+
+        def build(*arguments, **keywords):
+            raise blocked
+        with mock.patch.object(lab, "find_clang", return_value="clang-path"), \
+                mock.patch.object(lab, "build_collector", build):
+            code, stdout, stderr = self.run_main(["--output-dir", str(self.output)],
+                                                 collector=lab.build_and_run_collector)
+        self.assertEqual((code, stderr), (2, f"[FAIL] {blocked}\n"))
+        self.assertNotIn("[PASS]", stdout)
+
+    def test_fail_line_names_files_not_folders(self):
+        # Review W2: an OSError's own text carries the whole path, and the
+        # folder can hold the account name; the [FAIL] line names only the
+        # last part of the path.
+        blocker = Path(self.work.name) / "blocked"
+        blocker.write_text("a file where a folder should be", encoding="utf-8")
+        collector, revisions, smbios = pass_providers()
+        code, stdout, stderr = self.run_main(["--output-dir", str(blocker / "lab-output")],
+                                             collector=collector, revisions=revisions, smbios=smbios)
+        self.assertEqual(code, 2)
+        self.assertRegex(stderr, r"\A\[FAIL\] \[(WinError|Errno) \d+\] .+: '(blocked|lab-output)'\n\Z")
+        self.assertNotIn(Path(self.work.name).name, stdout + stderr)
+        self.assertEqual(folder_names(self.work.name), ["blocked"])
+
+    def test_no_usable_temporary_folder_is_named_by_what_failed(self):
+        # Re-review RW-3 through main: tempfile's own text, which lists the
+        # folders it tried, never reaches the [FAIL] line.
+        tried = FileNotFoundError(errno.ENOENT, "No usable temporary directory found in "
+                                                f"[{str(Path(self.work.name) / 'absent')!r}]")
+        with mock.patch.object(lab, "find_clang", return_value="clang-path"), \
+                mock.patch.object(lab.tempfile, "TemporaryDirectory", side_effect=tried):
+            code, stdout, stderr = self.run_main(["--output-dir", str(self.output)],
+                                                 collector=lab.build_and_run_collector)
+        self.assertEqual((code, stderr), (2, "[FAIL] no usable temporary folder for the collector build\n"))
+        self.assertNotIn(Path(self.work.name).name, stdout + stderr)
+        self.assertFalse(self.output.exists())
+
     def test_interrupt_message(self):
         self.assertEqual(lab.INTERRUPTED,
                          "interrupted; ref-profile.json and ref-signing.hex are only ever created complete")
@@ -1056,10 +1192,57 @@ class MainTests(unittest.TestCase):
     def test_fail_line_despite_a_broken_stdout(self):
         def collector(token):
             raise lab.LabReferenceError("capture: reason")
-        code, _, stderr = self.run_main(["--output-dir", str(self.output)], collector=collector,
-                                        stdout=BrokenStdout())
+        real_open, opened = os.open, []
+
+        def spy(path, *arguments, **keywords):
+            if path == os.devnull:
+                opened.append(path)
+            return real_open(path, *arguments, **keywords)
+        # A stdout without a file descriptor, as this one, gets no null
+        # device opened for it (fix review FX-C-2).
+        with mock.patch.object(lab.os, "open", spy):
+            code, _, stderr = self.run_main(["--output-dir", str(self.output)], collector=collector,
+                                            stdout=BrokenStdout())
         self.assertEqual(code, 2)
         self.assertEqual(stderr, "[FAIL] capture: reason\n")
+        self.assertEqual(opened, [])
+
+    def test_a_stdout_without_a_reader_is_pointed_at_the_null_device(self):
+        # Fix review FX-C-2, FX-T-3: when stdout cannot be flushed, _fail
+        # points its file descriptor at the null device, so that the flush
+        # at the exit does not fail again. stdout here is a pipe whose read
+        # end is closed; this process's own stdout is not touched.
+        # The null device's own descriptor is closed again once stdout
+        # points at it: a caller in this process, such as this test run,
+        # keeps no descriptor (writer review FY-T-3).
+        def collector(token):
+            print("a line that no reader gets")  # buffered until _fail flushes it
+            raise lab.LabReferenceError("capture: reason")
+        real_open, real_close, opened, closed = os.open, os.close, [], []
+
+        def open_spy(path, *arguments, **keywords):
+            descriptor = real_open(path, *arguments, **keywords)
+            if path == os.devnull:
+                opened.append(descriptor)
+            return descriptor
+
+        def close_spy(descriptor):
+            closed.append(descriptor)
+            return real_close(descriptor)
+        stderr = io.StringIO()
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        with open(write_end, "w", encoding="utf-8") as stdout:
+            with host_sandbox(), mock.patch.object(lab, "build_and_run_collector", collector), \
+                    mock.patch.object(lab, "_is_windows", return_value=True), \
+                    mock.patch.object(os, "open", open_spy), mock.patch.object(os, "close", close_spy), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = lab.main(["--output-dir", str(self.output)])
+            stdout.write("a line after the [FAIL] line\n")
+            stdout.flush()  # to the null device: it no longer fails
+        self.assertEqual((code, stderr.getvalue()), (2, "[FAIL] capture: reason\n"))
+        self.assertEqual(len(opened), 1, opened)
+        self.assertIn(opened[0], closed)
 
     def test_platform_check(self):
         self.assertEqual(lab._is_windows(), os.name == "nt")
@@ -1076,9 +1259,88 @@ class MainTests(unittest.TestCase):
         env = dict(os.environ, PATH="")
         result = subprocess.run([sys.executable, "-I", str(TOOL_PATH), "--help",
                                  "--output-dir", str(self.output)],
-                                text=True, encoding="utf-8", capture_output=True, check=False, env=env)
+                                text=True, encoding="utf-8", capture_output=True, stdin=subprocess.DEVNULL,
+                                timeout=120, check=False, env=env)
         self.assertEqual(result.returncode, 0)
         self.assertIn("Owner-run", result.stdout)
+        self.assertFalse(self.output.exists())
+
+    def test_cli_interrupt_outside_main_is_one_fail_line(self):
+        # Final review FC-1, with --help only and PATH empty as above: a
+        # Ctrl+C while the tool loads or parses its arguments, or once
+        # argparse wrote the help, ends in one [FAIL] line and exit 2 (the
+        # tool's _interrupted hook, WR22), not in a traceback whose frames
+        # name the folders of the tool and of Python. Any other uncaught
+        # error still ends in a traceback.
+        # The child's output is read as the CPU tool's run_probe reads it
+        # (fix review FX-T-2, FX-T-7), and the probe's options set up the
+        # hook's own failures (FX-C-2, FX-C-3, FX-T-3).
+        env = dict(os.environ, PATH="", NO_COLOR="1")
+
+        def probe(point, merged=False, from_c=False, options=(), stdout=subprocess.PIPE):
+            start = [sys.executable, "-I", "-c", PROBE_FROM_C] if from_c else [sys.executable, "-I"]
+            return subprocess.run([*start, str(PROBE_PATH), *options, point, str(TOOL_PATH), "--help",
+                                   "--output-dir", str(self.output)],
+                                  text=True, encoding="utf-8", errors="backslashreplace", stdin=subprocess.DEVNULL,
+                                  stdout=stdout, stderr=subprocess.STDOUT if merged else subprocess.PIPE,
+                                  timeout=120, check=False, env=env)
+        result = probe("none")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        help_text = result.stdout
+        self.assertIn("Owner-run", help_text)
+        # argparse is the tool's first standard-library import: the hook is
+        # in place before it (FX-T-1).
+        for point in ("import:argparse", "import:lapisid_files", "import:lapisid_reference_profiles",
+                      "call:parse_args"):
+            with self.subTest(point=point):
+                result = probe(point)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (2, "", "[FAIL] interrupted\n"))
+        result = probe("creturn:_print_message.write")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, help_text, "[FAIL] interrupted\n"))
+        result = probe("creturn:_print_message.write", merged=True)
+        self.assertEqual((result.returncode, result.stdout), (2, help_text + "[FAIL] interrupted\n"))
+        # Started from python -c, Python does not flush stdout first; the
+        # hook does (run 33i, H4).
+        result = probe("creturn:_print_message.write", merged=True, from_c=True)
+        self.assertEqual((result.returncode, result.stdout), (2, help_text + "[FAIL] interrupted\n"))
+        result = probe("error:parse_args")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertTrue(result.stderr.startswith("Traceback (most recent call last):"), result.stderr)
+        self.assertTrue(result.stderr.endswith("RuntimeError: simulated error, not an interrupt\n"), result.stderr)
+        self.assertNotIn("[FAIL]", result.stderr)
+        # The hook's own steps can fail: stdout is None; a second Ctrl+C
+        # stops the flush, the fileno() after a failed flush, the reading of
+        # the notes or the print of the line; or the reader of stdout is
+        # gone. Each run still ends in exit 2 with no traceback; only an
+        # interrupt in the print loses the line (writer review FY-C-2,
+        # FY-T-1). The runs at parse_args come before anything is printed,
+        # so --fileno-interrupts there only reaches the redirect; the runs at
+        # the end, with the help text buffered, show what Python's exit does
+        # next (writer review WZ-C-1, WZ-T-1).
+        for option, line in HOOK_FAULTS:
+            with self.subTest(option=option):
+                result = probe("call:parse_args", options=(option,))
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", line))
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            result = probe("creturn:_print_message.write", stdout=write_end)
+        finally:
+            os.close(write_end)
+        self.assertEqual((result.returncode, result.stderr), (2, "[FAIL] interrupted\n"))
+        # With a fault option the probe wraps sys.stdout, whose write is then
+        # Python code, so the first Ctrl+C comes as argparse's exit starts,
+        # once the help text is buffered.
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            result = probe("call:exit", options=("--fileno-interrupts",), stdout=write_end)
+        finally:
+            os.close(write_end)
+        self.assertEqual((result.returncode, result.stderr), (2, "[FAIL] interrupted\n"))
+        result = probe("call:exit", options=("--flush-interrupts",))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, help_text, "[FAIL] interrupted\n"))
         self.assertFalse(self.output.exists())
 
 
@@ -1095,9 +1357,9 @@ class MainProcessTests(unittest.TestCase):
             output = Path(work) / "lab-output"
             result = subprocess.run([sys.executable, "-I", "-c", self.CHILD, str(Path(__file__).parent),
                                      case, str(output)],
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                    encoding="utf-8", env=dict(os.environ, PATH=""), timeout=120,
-                                    check=False)
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                    env=dict(os.environ, PATH=""), timeout=120, check=False)
             names = folder_names(output) if output.exists() else []
         assert_no_values(self, result.stdout)
         return result.returncode, result.stdout.splitlines(), names
@@ -1307,6 +1569,17 @@ class RunnerTests(unittest.TestCase):
                 lab.build_collector("clang-path", program)
         self.assertEqual(str(caught.exception),
                          "could not build the CPUID collector with clang: x.c:1:1: error: boom")
+        # A compiler line names the source, the program and the build folder
+        # by their last part or a placeholder: a folder can hold the account
+        # name (review W2).
+        line = f"{lab.COLLECTOR_SOURCE}:12:3: error: cannot write {program} in {program.parent}\n"
+        self.result = subprocess.CompletedProcess([], 1, stdout="", stderr=line)
+        with mock.patch.object(lab.subprocess, "run", self.fake_run):
+            with self.assertRaises(lab.LabReferenceError) as caught:
+                lab.build_collector("clang-path", program)
+        self.assertEqual(str(caught.exception),
+                         "could not build the CPUID collector with clang: lapisid_cpu_capture.c:12:3: error: "
+                         "cannot write capture.exe in <build folder>")
 
     def test_timeout_and_missing_clang(self):
         def timeout(args, **kwargs):
@@ -1340,6 +1613,181 @@ class RunnerTests(unittest.TestCase):
                     with self.subTest(path=path), mock.patch.dict(os.environ, {"PATH": path}):
                         self.assertEqual(lab.find_clang(), expected)
 
+    # Re-review RW-2: the build's and the run's output is read as UTF-8,
+    # which LLVM writes to a pipe, with what does not decode replaced, and
+    # the compiler's own temporary files go to the build folder.
+    # The inherited TMP, TEMP and TMPDIR name another folder: gettempdir()
+    # is the first of TMPDIR, TEMP and TMP that is set, so with the program
+    # in gettempdir() a build that left that one name as inherited passed
+    # (run 33g, G13: TMPDIR, set in the gates and the mutation runs).
+    def test_output_is_read_as_utf8_and_temporary_files_stay_in_the_build_folder(self):
+        moved = ("TMP", "TEMP", "TMPDIR")
+        program = Path(tempfile.gettempdir()) / "build" / "capture.exe"
+        inherited = dict.fromkeys(moved, str(Path(tempfile.gettempdir()) / "inherited"))
+        with mock.patch.dict(os.environ, inherited), mock.patch.object(lab.subprocess, "run", self.fake_run):
+            lab.build_collector("clang-path", program, FAKE)
+            lab.run_collector_program(program, RUN)
+            environment = dict(os.environ)
+        (_, build), (_, run) = self.calls
+        for kwargs in (build, run):
+            self.assertEqual((kwargs["encoding"], kwargs["errors"], kwargs["check"]), ("utf-8", "replace", False))
+        self.assertEqual({name: build["env"][name] for name in moved}, dict.fromkeys(moved, str(program.parent)))
+        self.assertEqual({name: value for name, value in build["env"].items() if name not in moved},
+                         {name: value for name, value in environment.items() if name not in moved})
+
+    # A child that writes these bytes stands in for clang and the collector;
+    # subprocess.run gets the tool's own keyword arguments, so the tool's
+    # decoding runs for real.
+    CHILD = ("import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1])); "
+             "sys.stderr.buffer.write(bytes.fromhex(sys.argv[2])); sys.exit(int(sys.argv[3]))")
+
+    def child_writes(self, stdout=b"", stderr=b"", code=1):
+        real_run = subprocess.run
+
+        def run(args, **kwargs):
+            self.calls.append((args, kwargs))
+            return real_run([sys.executable, "-I", "-c", self.CHILD, stdout.hex(), stderr.hex(), str(code)],
+                            **kwargs)
+        return mock.patch.object(lab.subprocess, "run", run)
+
+    def test_compiler_output_in_any_encoding_ends_in_a_fail_line(self):
+        # With the ANSI code page (cp1252), 'Ł' (UTF-8 C5 81) stopped
+        # subprocess's reader thread with a traceback and left stderr None;
+        # 'é' turned into mojibake that the source's redaction missed.
+        program = Path(tempfile.gettempdir()) / "capture.exe"
+        for account in ("Jos\u00e9", "\u0141ukasz"):
+            source = Path(tempfile.gettempdir()) / account / "lapisid_cpu_capture.c"
+            with self.subTest(account=account), mock.patch.object(lab, "COLLECTOR_SOURCE", source), \
+                    self.child_writes(stderr=f"{source}:12:3: error: boom\n".encode("utf-8")):
+                with self.assertRaises(lab.LabReferenceError) as caught:
+                    lab.build_collector("clang-path", program)
+                self.assertEqual(str(caught.exception),
+                                 "could not build the CPUID collector with clang: "
+                                 "lapisid_cpu_capture.c:12:3: error: boom")
+        with self.child_writes(stderr=b"x.c:1:1: error: \x81\xff boom\n"):
+            with self.assertRaises(lab.LabReferenceError) as caught:
+                lab.build_collector("clang-path", program)
+        self.assertEqual(str(caught.exception),
+                         "could not build the CPUID collector with clang: x.c:1:1: error: \ufffd\ufffd boom")
+        with self.child_writes(stdout=b'{"x": "\x81"}', code=0):
+            self.assertEqual(lab.run_collector_program(program, RUN), '{"x": "\ufffd"}')
+        with self.child_writes(stderr=b"\x81\xff\n[FAIL] could not run on a logical processor\n", code=2):
+            with self.assertRaises(lab.LabReferenceError) as caught:
+                lab.run_collector_program(program, RUN)
+        self.assertEqual(str(caught.exception), "CPUID collector: could not run on a logical processor")
+
+    def test_build_line_without_the_home_folder(self):
+        # A path outside the build folder, such as a toolchain installed for
+        # one user, loses the home folder, in any case and with either
+        # separator. The home folders here are made-up ones; an account
+        # name can hold characters that a regular expression reads as its
+        # own, such as . ( ) $ ^ { } (final review FT-2).
+        program = Path(tempfile.gettempdir()) / "capture.exe"
+        for account in ("Some One", "J.Doe (Work)", "svc$", "a^b{2}"):
+            with self.subTest(account=account):
+                home = Path(Path(tempfile.gettempdir()).anchor) / "Users" / account
+                swapped = str(home).translate(str.maketrans("\\/", "/\\")).upper()
+                line = (f"{home}{os.sep}llvm{os.sep}bin{os.sep}ld.lld: error: could not open "
+                        f"'{swapped}/AppData/Local/Temp/lapisid_cpu_capture-1a2b3c.o'\n")
+                self.result = subprocess.CompletedProcess([], 1, stdout="", stderr=line)
+                with mock.patch.object(lab.Path, "home", return_value=home), \
+                        mock.patch.object(lab.subprocess, "run", self.fake_run):
+                    with self.assertRaises(lab.LabReferenceError) as caught:
+                        lab.build_collector("clang-path", program)
+                self.assertEqual(str(caught.exception),
+                                 f"could not build the CPUID collector with clang: <home>{os.sep}llvm{os.sep}"
+                                 f"bin{os.sep}ld.lld: error: could not open "
+                                 "'<home>/AppData/Local/Temp/lapisid_cpu_capture-1a2b3c.o'")
+
+    def test_a_long_line_is_cut_once_the_home_folder_is_replaced(self):
+        # Final review FT-5: the line is cut to 300 characters only after
+        # the home folder is replaced; cut first, a home folder across the
+        # cut no longer matches and the start of the account name shows.
+        # This line puts the made-up home folder across character 300,
+        # whatever the depth of the temporary folder.
+        program = Path(tempfile.gettempdir()) / "capture.exe"
+        home = Path(Path(tempfile.gettempdir()).anchor) / "Users" / "Some One"
+        prefix = "x.c:1:1: error: " + "y" * (290 - len("x.c:1:1: error: "))
+        self.assertLess(len(prefix), 300)
+        self.assertGreater(len(prefix) + len(str(home)), 300)
+        self.result = subprocess.CompletedProcess([], 1, stdout="",
+                                                  stderr=f"{prefix}{home}{os.sep}lib{os.sep}z.o\n")
+        with mock.patch.object(lab.Path, "home", return_value=home), \
+                mock.patch.object(lab.subprocess, "run", self.fake_run):
+            with self.assertRaises(lab.LabReferenceError) as caught:
+                lab.build_collector("clang-path", program)
+        self.assertEqual(str(caught.exception), "could not build the CPUID collector with clang: "
+                         + f"{prefix}<home>{os.sep}lib{os.sep}z.o"[:300])
+        self.assertIn("<home>", str(caught.exception))
+        self.assertNotIn("Some", str(caught.exception))
+
+    def test_no_home_pattern_without_a_home_folder(self):
+        # Path.home fails where no home is known; a root as the home would
+        # match the start of every path.
+        line = f"x.c:1:1: error: cannot open {Path(Path(tempfile.gettempdir()).anchor) / 'Users' / 'x.o'}"
+        program = Path(tempfile.gettempdir()) / "capture.exe"
+        for outcome in (RuntimeError("no home"), KeyError("HOME"), OSError(errno.ENOENT, "gone"),
+                        Path(Path(tempfile.gettempdir()).anchor)):
+            if isinstance(outcome, BaseException):
+                home = mock.patch.object(lab.Path, "home", side_effect=outcome)
+            else:
+                home = mock.patch.object(lab.Path, "home", return_value=outcome)
+            with self.subTest(outcome=outcome), home:
+                self.assertIsNone(lab._home_pattern())
+                self.assertEqual(lab.redact_build_line(line, program), line)
+
+    # Re-review RW-3: tempfile's own error lists every folder it tried, the
+    # home folder among them.
+    def test_no_usable_temporary_folder(self):
+        def unreachable(*args, **kwargs):
+            raise AssertionError("nothing is built or run without a folder")
+        tried = FileNotFoundError(errno.ENOENT, "No usable temporary directory found in "
+                                                "['C:\\\\Users\\\\someone\\\\AppData\\\\Local\\\\Temp']")
+        named = PermissionError(errno.EACCES, "Permission denied", str(Path("someone") / "lapisid-capture-x"))
+        for error in (tried, named):
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch.object(lab, "find_clang", return_value="clang-path"), \
+                    mock.patch.object(lab.tempfile, "TemporaryDirectory", side_effect=error), \
+                    mock.patch.object(lab, "build_collector", unreachable), \
+                    mock.patch.object(lab, "run_collector_program", unreachable):
+                with self.assertRaises(OSError if error is named else lab.LabReferenceError) as caught:
+                    lab.build_and_run_collector(RUN, FAKE)
+            if error is tried:
+                self.assertEqual(str(caught.exception), "no usable temporary folder for the collector build")
+                self.assertTrue(caught.exception.__suppress_context__)
+            else:
+                # One that names its file goes on, and describe names the
+                # file's last part only.
+                self.assertIs(caught.exception, named)
+                self.assertEqual(files.describe(named), "[Errno 13] Permission denied: 'lapisid-capture-x'")
+
+    def test_a_build_or_run_error_is_not_the_temporary_folder(self):
+        # Final review FT-4: an OSError without a file name from the build
+        # or the run (on Windows any failed process start, such as a program
+        # that policy or an antivirus blocks) goes on as it is, not as the
+        # temporary folder's message; MainTests checks main's [FAIL] line
+        # (fix review FX-T-9). The temporary folder here is a real one,
+        # removed afterwards.
+        blocked = PermissionError(errno.EACCES, "This program is blocked by group policy (simulated)")
+        missing = FileNotFoundError(errno.ENOENT, "The system cannot find the file specified (simulated)")
+
+        def raising(error):
+            def step(*args, **kwargs):
+                raise error
+            return step
+
+        def unreachable(*args, **kwargs):
+            raise AssertionError("nothing is run after a failed build")
+        for build, run, error in ((raising(blocked), unreachable, blocked),
+                                  (lambda *args, **kwargs: None, raising(missing), missing)):
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch.object(lab, "find_clang", return_value="clang-path"), \
+                    mock.patch.object(lab, "build_collector", build), \
+                    mock.patch.object(lab, "run_collector_program", run):
+                with self.assertRaises(OSError) as caught:
+                    lab.build_and_run_collector(RUN, FAKE)
+            self.assertIs(caught.exception, error)
+
 
 @unittest.skipUnless(shutil.which("clang"), "clang is needed to build the collector")
 class CollectorTests(unittest.TestCase):
@@ -1362,7 +1810,7 @@ class CollectorTests(unittest.TestCase):
     def run_direct(self, env):
         assert_fake_build(self.program)
         return subprocess.run([str(self.program)], capture_output=True, text=True, env=env,
-                              timeout=60, check=False)
+                              stdin=subprocess.DEVNULL, timeout=60, check=False)
 
     def run_program(self, run_token):
         assert_fake_build(self.program)
@@ -1434,15 +1882,21 @@ class CollectorTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "a closed pipe ends a POSIX writer with SIGPIPE")
     def test_write_failure_is_reported(self):
+        # The reader of stdout is gone before the run starts, and the run
+        # has stdin from the null device and a time limit: a collector that
+        # kept retrying its write fails the test instead of hanging the gate
+        # (writer review WZ-T-2).
         assert_fake_build(self.program)
         env = dict(os.environ, **{lab.RUN_TOKEN_ENV: RUN})
-        process = subprocess.Popen([str(self.program)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   env=env)
-        process.stdout.close()
-        stderr = process.stderr.read().decode("ascii")
-        process.stderr.close()
-        self.assertEqual(process.wait(timeout=60), 2)
-        self.assertEqual(stderr.strip(), "[FAIL] could not write the capture")
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            result = subprocess.run([str(self.program)], stdout=write_end, stderr=subprocess.PIPE,
+                                    stdin=subprocess.DEVNULL, env=env, timeout=60, check=False)
+        finally:
+            os.close(write_end)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr.decode("ascii").strip(), "[FAIL] could not write the capture")
 
     def test_build_failure_is_reported(self):
         with tempfile.TemporaryDirectory() as work:

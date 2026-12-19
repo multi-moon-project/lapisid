@@ -23,19 +23,64 @@ tools/lapisid_lab_reference.py computes for the CPU reference v2 of the same
 firmware.
 """
 
-from __future__ import annotations
+import sys
+
+if __name__ == "__main__":
+    def _interrupted(kind, value, trace, previous=sys.excepthook):
+        """Ctrl+C that escapes main, while the tool loads or parses its
+        arguments, during main's own [FAIL] line or once its last line is
+        printed, as one [FAIL] line and exit 2, not as a traceback whose
+        frames name the folders of the tool and of Python (docs/18 section
+        26, WR22). Once lapisid_files is loaded, the line carries the notes
+        of the chain, so an interrupt in main's handler keeps the leftovers
+        of the failure it reports (fix review FX-T-6). A stdout whose flush
+        fails while it has a file descriptor (its reader gone) is pointed
+        at the null device, so that the exit does not try again; when that
+        cannot be done, because the stream has no descriptor or a second
+        Ctrl+C stops the redirect, sys.stdout becomes None, which the exit
+        skips. A None stdout is left alone (FX-C-2, FX-T-3, writer review
+        WZ-C-1, WZ-C-2). A second Ctrl+C in one of the three guarded steps
+        still ends in exit 2: in the flush or its redirect, with the line;
+        while the notes are read, with the plain line; while the line is
+        printed, perhaps with none (FX-C-3, FY-C-2, FY-C-3). One that stops
+        the flush itself leaves the buffered output to Python's exit, which
+        writes it, or ends in exit 120 if the reader is gone by then. One as
+        the hook starts, or as SystemExit is made, can still end in Python's
+        "Error in sys.excepthook" (docs/18 section 26.7)."""
+        if not issubclass(kind, KeyboardInterrupt):
+            return previous(kind, value, trace)
+        try:
+            if sys.stdout is not None:
+                sys.stdout.flush()  # the [FAIL] line comes last
+        except Exception:
+            try:
+                import os
+                stdout = sys.stdout.fileno()  # first: a stream without one opens nothing
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stdout)
+            except BaseException:
+                sys.stdout = None  # not redirected: Python's exit must not flush it again
+        except BaseException:
+            pass  # a second Ctrl+C: the [FAIL] line still comes
+        line = "[FAIL] interrupted"
+        try:
+            files = sys.modules.get("lapisid_files")
+            if files is not None:
+                line = files.fail_line("interrupted", value)
+        except BaseException:
+            pass  # a second Ctrl+C while the notes are read: the plain line
+        try:
+            print(line, file=sys.stderr)
+        except BaseException:
+            pass
+        raise SystemExit(2)
+
+    sys.excepthook = _interrupted
 
 import argparse
 import copy
-import errno
 import hashlib
 import hmac
 import json
-import os
-import re
-import stat
-import sys
-import time
 from pathlib import Path
 
 # This file and its helper are trusted project code. Explicit resolution also
@@ -48,6 +93,7 @@ from lapisid_profiles import (
     ProfileError, configure_console, json_text, read_utf8_json,
     _validate_types,
 )
+from lapisid_files import describe, fail_line, interrupted_line, print_fail, read_hex_key, write_new_file
 
 RECORD_SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "platform-record.schema.json"
 RECORD_SCHEMA = read_utf8_json(RECORD_SCHEMA_PATH)
@@ -133,20 +179,6 @@ GCD_TYPES = frozenset({1, 3, 4, 6})
 HEADER_LAYOUTS = frozenset({0, 1, 2})
 HEADER_LAYOUT_MASK = 0x7F
 BRIDGE_LAYOUT = 1
-# Windows refuses to rename or delete a file that another process holds open
-# without FILE_SHARE_DELETE (a backup, indexer or antivirus reader); such a
-# hold usually ends within a second, so both are retried that long, as in
-# tools/lapisid_lab_reference.py.
-FILE_RETRIES = 10
-FILE_RETRY_PAUSE = 0.1
-# os.link fails with one of these where the filesystem has no hard links:
-# EPERM on FAT and exFAT (link(2)), ENOTSUP or EOPNOTSUPP on some network
-# and FUSE filesystems. EEXIST, an existing output, is not among them.
-NO_LINK_ERRNOS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP})
-KEY_TEXT = re.compile(rb"[0-9A-Fa-f]{64}")
-UTF8_BOM = b"\xef\xbb\xbf"
-
-
 class PlatformRecordError(ValueError):
     """The record is not a valid platform record."""
 
@@ -446,21 +478,14 @@ def verify_platform_file(path, key, expected_key_id=None):
 def load_platform_key(path):
     """Read one explicitly provisioned 32-byte hexadecimal key, never print it.
 
-    The file holds exactly 64 hex digits, with whitespace around them and
-    optionally after a UTF-8 byte order mark, which Windows PowerShell 5.1
-    writes with -Encoding utf8. No error message carries the file's content.
+    The file holds exactly 64 hex digits, with ASCII whitespace around them
+    and optionally after a UTF-8 byte order mark, which Windows PowerShell
+    5.1 writes with -Encoding utf8; at most lapisid_files.KEY_FILE_MAX bytes
+    are read (lapisid_files.read_hex_key). A file that cannot be read is
+    reported as such, and no error message carries the file's content or
+    its path.
     """
-    try:
-        data = Path(path).read_bytes()
-    except OSError as exc:
-        raise PlatformRecordError(
-            f"cannot read the platform key file ({exc.strerror or type(exc).__name__})") from None
-    if data.startswith(UTF8_BOM):
-        data = data[len(UTF8_BOM):]
-    data = data.strip()
-    if KEY_TEXT.fullmatch(data) is None:
-        raise PlatformRecordError("platform key file must contain exactly 32 bytes as hex")
-    return bytes.fromhex(data.decode("ascii"))
+    return read_hex_key(path, PlatformRecordError, "platform key file")
 
 
 def make_lab_payload():
@@ -524,143 +549,10 @@ def make_lab_payload():
     return payload
 
 
-def _retry(operation):
-    """operation(), retried while Windows reports a sharing violation
-    (PermissionError), FILE_RETRIES attempts in all."""
-    for attempt in range(1, FILE_RETRIES + 1):
-        try:
-            return operation()
-        except PermissionError:
-            if attempt == FILE_RETRIES:
-                raise
-            time.sleep(FILE_RETRY_PAUSE)
-
-
-def _discard(path):
-    """Remove path if it is there; True once it is gone. Never raises: the
-    caller is handling the error that matters."""
-    try:
-        _retry(lambda: path.unlink(missing_ok=True))
-    except OSError:
-        return False
-    return True
-
-
-def _note_leftover(exc, leftover, what):
-    """Remove leftover; if it is still there afterwards, exc gains a note
-    that names it. A name that was never created (open failed) gets no
-    note, nor one that the failure made impossible to create."""
-    if not _discard(leftover) and os.path.lexists(leftover):
-        exc.add_note(f"the {what} {leftover.name} could not be removed; delete it")
-
-
-def _create_new(path):
-    """A binary stream on a new file at path, created only if nothing is
-    there (FileExistsError otherwise), with mode 0600 where modes apply
-    (POSIX). On Windows the mode only clears the read-only attribute, and
-    the file gets the folder's inherited ACL."""
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
-    try:
-        return os.fdopen(descriptor, "wb")
-    except BaseException:
-        os.close(descriptor)
-        raise
-
-
-def _write_synced(stream, data):
-    """data into stream, out of Python's buffer, then to the disk."""
-    stream.write(data)
-    stream.flush()
-    os.fsync(stream.fileno())
-
-
-def _keep_mode(temp, path):
-    """POSIX with --force: os.replace puts a new file in the old bundle's
-    place, so the new one first takes the old one's permission bits."""
-    try:
-        mode = stat.S_IMODE(os.stat(path).st_mode)
-    except FileNotFoundError:
-        return
-    os.chmod(temp, mode)
-
-
-def _link_new(temp, path, data):
-    """POSIX without --force: a hard link refuses an existing path. Where
-    the filesystem has no hard links (FAT, exFAT, some network shares; see
-    NO_LINK_ERRNOS), data goes to a file created only if path does not
-    exist, which is removed again if the write fails. Only a hard stop
-    during that write can leave a partial file there."""
-    try:
-        os.link(temp, path)
-    except OSError as exc:
-        if exc.errno not in NO_LINK_ERRNOS:
-            raise
-        stream = _create_new(path)
-        try:
-            with stream:
-                _write_synced(stream, data)
-        except BaseException as failure:
-            _note_leftover(failure, path, "partial file")
-            raise
-    os.unlink(temp)
-
-
-def _publish(temp, path, force, data):
-    """Give the complete file temp the name path. With force, os.replace
-    swaps the old bundle for the new one in one step. Without it, nothing is
-    replaced: os.rename on Windows refuses an existing path (MoveFileExW
-    without MOVEFILE_REPLACE_EXISTING), and so does a hard link elsewhere
-    (_link_new)."""
-    if force:
-        if os.name != "nt":
-            _keep_mode(temp, path)
-        _retry(lambda: os.replace(temp, path))
-    elif os.name == "nt":
-        _retry(lambda: os.rename(temp, path))
-    else:
-        _link_new(temp, path, data)
-
-
-def _check_output(path):
-    """Refuse, before anything is written, an output that names no file: an
-    empty name (pathlib gives '' and '.' that name), '..', an existing
-    folder, and on Windows a name with ':', which would address an NTFS
-    stream of another file."""
-    if path.name in ("", "..") or (os.name == "nt" and ":" in path.name):
-        raise PlatformRecordError("--output must name a file")
-    if path.is_dir():
-        raise PlatformRecordError(f"{path.name} is a folder; --output must name a file")
-
-
 def _write_new_json(path, payload, force):
-    """Write the bundle complete or not at all.
-
-    The text goes to a new file .lapisid-<128 random bits>.tmp in the
-    output's folder, whose name does not grow with the output's. It is
-    flushed to the disk, and only then does it take the output's name
-    (_publish). On any failure, an interrupt included, the temporary file is
-    removed by name, so a failed run leaves the old bundle, or no file, and
-    never a partial one. If the removal fails too, the error gains a note
-    that names the leftover. A new bundle has mode 0600 where modes apply; a
-    replaced one keeps the old bundle's mode there. On Windows either gets
-    the folder's inherited ACL, not an ACL set on the old bundle by hand.
-    """
-    path = Path(path)
-    _check_output(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json_text(payload).encode("utf-8")
-    temp = path.parent / f".lapisid-{os.urandom(16).hex()}.tmp"
-    try:
-        with _create_new(temp) as stream:
-            _write_synced(stream, data)
-        _publish(temp, path, force, data)
-    except FileExistsError:
-        error = PlatformRecordError(f"{path.name} already exists; nothing was replaced (--force replaces it)")
-        _note_leftover(error, temp, "temporary file")
-        raise error from None
-    except BaseException as exc:
-        _note_leftover(exc, temp, "temporary file")
-        raise
+    """Write the bundle complete or not at all (lapisid_files.write_new_file,
+    docs/18 sections 24.4 and 26)."""
+    write_new_file(path, json_text(payload).encode("utf-8"), PlatformRecordError, force)
 
 
 def _summary(payload):
@@ -679,7 +571,10 @@ def main(argv=None):
     sign_parser.add_argument("--key-file", required=True, help="provisioned 32-byte hex key, outside Git")
     sign_parser.add_argument("--key-id", default=None, help="the signer's identifier (required)")
     sign_parser.add_argument("--output", required=True)
-    sign_parser.add_argument("--force", action="store_true", help="explicitly replace the output bundle")
+    sign_parser.add_argument("--force", action="store_true",
+                             help="replace the output bundle with a new file; a symbolic or hard link to it "
+                             "is replaced, not written through; on POSIX the new file takes the old "
+                             "mode and a read-only bundle is replaced too (Windows refuses it)")
     sign_parser.add_argument("--accept-unknown-signature", action="append", default=[], metavar="SIG",
                              help="sign although ACPICA a918446f does not define this Signature for an "
                                   "XSDT entry; repeat per Signature, after judging the table")
@@ -726,8 +621,13 @@ def main(argv=None):
                       "define for an XSDT entry, because --accept-unknown-signature named it")
             verdict = "signed and verified platform record v1"
     except (PlatformRecordError, ProfileError, OSError) as exc:
-        notes = getattr(exc, "__notes__", None) or []
-        print("[FAIL] " + "; ".join([str(exc), *notes]), file=sys.stderr)
+        print_fail(fail_line(describe(exc), exc))
+        return 2
+    except KeyboardInterrupt as exc:
+        # Ctrl+C: a [FAIL] line that names any leftover, not a traceback
+        # that names folders (re-review RW-1); one outside this try ends
+        # in _interrupted's line.
+        print_fail(interrupted_line(exc, args.command == "sign"))
         return 2
     print(f"[PASS] {verdict}: {_summary(payload)}")
     return 0

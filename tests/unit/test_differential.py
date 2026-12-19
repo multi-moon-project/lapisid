@@ -185,6 +185,45 @@ class DifferentialTests(unittest.TestCase):
         self.assertIn("distinct collections", result.stderr)
         self.assertNotIn("pass_scoped", result.stdout)
 
+    def test_cli_refusal_names_the_input_by_role_and_file_only(self):
+        # Re-review RW-8: the two inputs of compare and persistence can have
+        # one file name in two folders; a refusal says which input failed,
+        # by its role, and names the file, never its folder. The profile and
+        # the fixture's output too (final review FC-3).
+        with tempfile.TemporaryDirectory() as folder:
+            first, second = Path(folder) / "first", Path(folder) / "second"
+            first.mkdir()
+            second.mkdir()
+            good = write_evidence(first, "baseline.json", self.baseline)
+            bad = second / "baseline.json"
+            bad.write_text("{", encoding="utf-8")
+            missing = second / "missing.json"
+            listed = second / "list.json"
+            listed.write_text("[1]", encoding="utf-8")
+            invalid = "baseline.json: invalid JSON ("
+            absent = "[Errno 2] No such file or directory: 'missing.json'"
+            cases = ((("compare", bad, good, PROFILE, "--allow-fixtures"), "baseline: " + invalid),
+                     (("compare", good, bad, PROFILE, "--allow-fixtures"), "active: " + invalid),
+                     (("persistence", bad, good, PROFILE, "--allow-fixtures"), "before: " + invalid),
+                     (("persistence", good, bad, PROFILE, "--allow-fixtures"), "after: " + invalid),
+                     (("compare", good, missing, PROFILE, "--allow-fixtures"), "active: " + absent),
+                     (("persistence", missing, good, PROFILE, "--allow-fixtures"), "before: " + absent),
+                     (("summary", missing), "baseline: " + absent),
+                     (("baseline", bad), "baseline: " + invalid),
+                     (("compare", good, good, missing, "--allow-fixtures"), "profile: " + absent),
+                     (("persistence", good, good, listed, "--allow-fixtures"),
+                      "profile: list.json: profile must be a JSON object"),
+                     (("self-test", missing), "profile: " + absent),
+                     (("fixture", missing, first / "fixture.json"), "profile: " + absent),
+                     (("fixture", PROFILE, second), "output: [Errno "))
+            for arguments, reason in cases:
+                with self.subTest(command=arguments[0], reason=reason):
+                    result = run_cli(*arguments)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertTrue(json.loads(result.stderr)["reason"].startswith(reason), result.stderr)
+                    self.assertNotIn(Path(folder).name, result.stderr)
+
     def test_collected_at_parsing(self):
         key = lambda text: parse_collected_at({"collected_at": text})
         self.assertLess(key("2026-12-14T05:00:00.1234567Z"), key("2026-12-14T05:00:00.1234568Z"))

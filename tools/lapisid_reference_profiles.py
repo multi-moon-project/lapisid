@@ -11,14 +11,64 @@ bundle is migrate-v1: its MAC is verified under the v1 domain before its
 payload is used, and the result is a new v2 bundle with the topology added.
 """
 
-from __future__ import annotations
+import sys
+
+if __name__ == "__main__":
+    def _interrupted(kind, value, trace, previous=sys.excepthook):
+        """Ctrl+C that escapes main, while the tool loads or parses its
+        arguments, during main's own [FAIL] line or once its last line is
+        printed, as one [FAIL] line and exit 2, not as a traceback whose
+        frames name the folders of the tool and of Python (docs/18 section
+        26, WR22). Once lapisid_files is loaded, the line carries the notes
+        of the chain, so an interrupt in main's handler keeps the leftovers
+        of the failure it reports (fix review FX-T-6). A stdout whose flush
+        fails while it has a file descriptor (its reader gone) is pointed
+        at the null device, so that the exit does not try again; when that
+        cannot be done, because the stream has no descriptor or a second
+        Ctrl+C stops the redirect, sys.stdout becomes None, which the exit
+        skips. A None stdout is left alone (FX-C-2, FX-T-3, writer review
+        WZ-C-1, WZ-C-2). A second Ctrl+C in one of the three guarded steps
+        still ends in exit 2: in the flush or its redirect, with the line;
+        while the notes are read, with the plain line; while the line is
+        printed, perhaps with none (FX-C-3, FY-C-2, FY-C-3). One that stops
+        the flush itself leaves the buffered output to Python's exit, which
+        writes it, or ends in exit 120 if the reader is gone by then. One as
+        the hook starts, or as SystemExit is made, can still end in Python's
+        "Error in sys.excepthook" (docs/18 section 26.7)."""
+        if not issubclass(kind, KeyboardInterrupt):
+            return previous(kind, value, trace)
+        try:
+            if sys.stdout is not None:
+                sys.stdout.flush()  # the [FAIL] line comes last
+        except Exception:
+            try:
+                import os
+                stdout = sys.stdout.fileno()  # first: a stream without one opens nothing
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stdout)
+            except BaseException:
+                sys.stdout = None  # not redirected: Python's exit must not flush it again
+        except BaseException:
+            pass  # a second Ctrl+C: the [FAIL] line still comes
+        line = "[FAIL] interrupted"
+        try:
+            files = sys.modules.get("lapisid_files")
+            if files is not None:
+                line = files.fail_line("interrupted", value)
+        except BaseException:
+            pass  # a second Ctrl+C while the notes are read: the plain line
+        try:
+            print(line, file=sys.stderr)
+        except BaseException:
+            pass
+        raise SystemExit(2)
+
+    sys.excepthook = _interrupted
 
 import argparse
 import copy
 import hashlib
 import hmac
 import json
-import sys
 from pathlib import Path
 
 # This file and its helper are trusted project code. Explicit resolution also
@@ -31,6 +81,8 @@ from lapisid_profiles import (
     ProfileError, configure_console, json_text, read_utf8_json,
     _validate_types,
 )
+from lapisid_files import (FORCE_HINT, describe, fail_line, interrupted_line, print_fail, read_hex_key,
+                           write_new_file)
 
 REFERENCE_SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "cpu-reference.schema.json"
 REFERENCE_SCHEMA = read_utf8_json(REFERENCE_SCHEMA_PATH)
@@ -249,15 +301,16 @@ def migrate_v1_bundle(bundle, key, key_id, topology):
 
 
 def load_reference_key(path):
-    """Read one explicitly provisioned 32-byte hexadecimal key, never print it."""
-    try:
-        text = Path(path).read_text(encoding="ascii").strip()
-        raw = bytes.fromhex(text)
-    except (OSError, UnicodeError, ValueError):
-        raise ReferenceProfileError("reference key file must contain exactly 32 bytes as hex") from None
-    if len(text) != 64 or len(raw) != 32:
-        raise ReferenceProfileError("reference key file must contain exactly 32 bytes as hex")
-    return raw
+    """Read one explicitly provisioned 32-byte hexadecimal key, never print it.
+
+    The file holds exactly 64 hex digits, with ASCII whitespace around them
+    and optionally after a UTF-8 byte order mark, which Windows PowerShell
+    5.1 writes with -Encoding utf8; at most lapisid_files.KEY_FILE_MAX bytes
+    are read (lapisid_files.read_hex_key). A file that cannot be read is
+    reported as such, and no error message carries the file's content or
+    its path.
+    """
+    return read_hex_key(path, ReferenceProfileError, "reference key file")
 
 
 def verify_reference_file(path, key, expected_key_id=None):
@@ -302,12 +355,11 @@ def make_lab_payload():
             "topology": topology}
 
 
-def _write_new_json(path, payload, force):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    mode = "w" if force else "x"
-    with path.open(mode, encoding="utf-8", newline="\n") as stream:
-        stream.write(json_text(payload))
+def _write_new_json(path, payload, force, hint=FORCE_HINT):
+    """Write the bundle complete or not at all (lapisid_files.write_new_file,
+    docs/18 section 26): never a partial bundle, and without force never
+    over an existing file. hint ends the already-exists refusal."""
+    write_new_file(path, json_text(payload).encode("utf-8"), ReferenceProfileError, force, hint=hint)
 
 
 def main(argv=None):
@@ -321,7 +373,10 @@ def main(argv=None):
         child.add_argument("--key-id", default=None, help="required signer identifier on verify")
     sign_parser = commands.choices["sign"]
     sign_parser.add_argument("--output", required=True)
-    sign_parser.add_argument("--force", action="store_true", help="explicitly replace the output bundle")
+    sign_parser.add_argument("--force", action="store_true",
+                             help="replace the output bundle with a new file; a symbolic or hard link to it "
+                             "is replaced, not written through; on POSIX the new file takes the old "
+                             "mode and a read-only bundle is replaced too (Windows refuses it)")
     migrate_parser = commands.add_parser(
         "migrate-v1", help="verify a v1 bundle's MAC, add the LP topology, sign as v2 to a new file")
     migrate_parser.add_argument("json_path", help="authenticated format v1 bundle")
@@ -342,7 +397,7 @@ def main(argv=None):
             topology = {"logical_processor_count": args.logical_processor_count,
                         "address_leaf_ecx": args.address_leaf_ecx}
             migrated = migrate_v1_bundle(bundle, key, args.key_id, topology)
-            _write_new_json(args.output, migrated, False)
+            _write_new_json(args.output, migrated, False, hint="")
             print("[PASS] migrated CPU reference v1 to v2: v1 MAC verified, LP topology added, "
                   "v2 signed and verified; the v1 bundle is unchanged")
             return 0
@@ -355,7 +410,13 @@ def main(argv=None):
                 raise ReferenceProfileError("signed bundle verification mismatch")
             _write_new_json(args.output, bundle, args.force)
     except (ReferenceProfileError, ProfileError, OSError) as exc:
-        print(f"[FAIL] {exc}", file=sys.stderr)
+        print_fail(fail_line(describe(exc), exc))
+        return 2
+    except KeyboardInterrupt as exc:
+        # Ctrl+C: a [FAIL] line that names any leftover, not a traceback
+        # that names folders (re-review RW-1); one outside this try ends
+        # in _interrupted's line.
+        print_fail(interrupted_line(exc, args.command in ("sign", "migrate-v1")))
         return 2
     print("[PASS] authenticated CPU reference v2: 256 interface leaves, LP topology, "
           "model binding and native-capture gate")

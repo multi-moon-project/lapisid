@@ -21,6 +21,7 @@ from pathlib import Path
 _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
+from lapisid_files import describe
 from lapisid_profiles import (ProfileError, configure_console, device_instance_marker,
                               format_smbios_uuid, load_profile, read_utf8_json, write_json_lf)
 
@@ -53,6 +54,31 @@ def envelope(observations, case_id, mode="baseline", synthetic=True):
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def read_evidence(path, role, require_complete=True):
+    """read_json(path, require_complete), whose refusals name the file's
+    role first: the two files of a comparison can have one file name in two
+    folders, and a refusal names the file, never its folder (re-review
+    RW-8). An OSError is named the same way (lapisid_files.describe)."""
+    try:
+        return read_json(path, require_complete)
+    except EvidenceError as exc:
+        raise EvidenceError(f"{role}: {exc}") from None
+    except OSError as exc:
+        raise EvidenceError(f"{role}: {describe(exc)}") from None
+
+
+def read_profile(path):
+    """load_profile(path), whose refusals name the input's role, 'profile',
+    first and an OSError the file only (lapisid_files.describe), as
+    read_evidence does for the evidence (final review FC-3)."""
+    try:
+        return load_profile(path)
+    except ProfileError as exc:
+        raise ProfileError(f"profile: {exc}") from None
+    except OSError as exc:
+        raise ProfileError(f"profile: {describe(exc)}") from None
 
 
 def read_json(path, require_complete=True):
@@ -517,7 +543,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command in ("baseline", "summary"):
-            evidence = read_json(args.baseline, require_complete=False)
+            evidence = read_evidence(args.baseline, "baseline", require_complete=False)
             incomplete = (evidence["sensitivity"] == "host-private"
                           and evidence.get("collection_complete") is not True)
             if args.command == "summary":
@@ -542,16 +568,21 @@ def main():
             if args.command == "summary":
                 print("[PASS] summary complete; observation values withheld")
             return 0
-        profile = load_profile(args.profile)
+        profile = read_profile(args.profile)
         if args.command == "self-test":
             print(json.dumps({"result": "PASS_NEGATIVE_CONTROLS", "detected": negative_controls(profile)}, indent=2))
             return 0
         if args.command == "fixture":
-            write_json(args.output, synthetic_case(profile))
+            try:
+                write_json(args.output, synthetic_case(profile))
+            except OSError as exc:
+                raise EvidenceError(f"output: {describe(exc)}") from None
             print(f"Synthetic fixture written to {args.output}; not host-collected evidence")
             return 0
-        first = read_json(args.baseline if args.command == "compare" else args.before)
-        second = read_json(args.active if args.command == "compare" else args.after)
+        if args.command == "compare":
+            first, second = read_evidence(args.baseline, "baseline"), read_evidence(args.active, "active")
+        else:
+            first, second = read_evidence(args.before, "before"), read_evidence(args.after, "after")
         kinds = [evidence_kind(evidence) for evidence in (first, second)]
         if not args.allow_fixtures and any(kind != "host-collected" for kind in kinds):
             raise EvidenceError("evidence is synthetic or unclassified (not host-collected); it requires "

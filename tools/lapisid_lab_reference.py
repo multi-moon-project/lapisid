@@ -20,29 +20,81 @@ Owner-run only (docs/16 section 3); an agent never runs it on a host. Steps:
    disk before it gets its name.
 
 The output names only steps, counts and file names. No register value,
-microcode revision, BIOS string, digest or key is printed. Every file goes
-to a new temporary name first and is renamed only when complete (the
-bundle only once verified), without replacing anything: ref-signing.hex
-and ref-profile.json never exist partly written.
+microcode revision, BIOS string, digest or key is printed. Every file is
+written to a new temporary name and flushed to the disk first, and gets
+its name only when complete (the bundle only once verified), without
+replacing anything (lapisid_files.write_new_file): ref-signing.hex and
+ref-profile.json never exist partly written.
 """
 
-from __future__ import annotations
+import sys
+
+if __name__ == "__main__":
+    def _interrupted(kind, value, trace, previous=sys.excepthook):
+        """Ctrl+C that escapes main, while the tool loads or parses its
+        arguments, during main's own [FAIL] line or once its last line is
+        printed, as one [FAIL] line and exit 2, not as a traceback whose
+        frames name the folders of the tool and of Python (docs/18 section
+        26, WR22). Once lapisid_files is loaded, the line carries the notes
+        of the chain, so an interrupt in main's handler keeps the leftovers
+        of the failure it reports (fix review FX-T-6). A stdout whose flush
+        fails while it has a file descriptor (its reader gone) is pointed
+        at the null device, so that the exit does not try again; when that
+        cannot be done, because the stream has no descriptor or a second
+        Ctrl+C stops the redirect, sys.stdout becomes None, which the exit
+        skips. A None stdout is left alone (FX-C-2, FX-T-3, writer review
+        WZ-C-1, WZ-C-2). A second Ctrl+C in one of the three guarded steps
+        still ends in exit 2: in the flush or its redirect, with the line;
+        while the notes are read, with the plain line; while the line is
+        printed, perhaps with none (FX-C-3, FY-C-2, FY-C-3). One that stops
+        the flush itself leaves the buffered output to Python's exit, which
+        writes it, or ends in exit 120 if the reader is gone by then. One as
+        the hook starts, or as SystemExit is made, can still end in Python's
+        "Error in sys.excepthook" (docs/18 section 26.7)."""
+        if not issubclass(kind, KeyboardInterrupt):
+            return previous(kind, value, trace)
+        try:
+            if sys.stdout is not None:
+                sys.stdout.flush()  # the [FAIL] line comes last
+        except Exception:
+            try:
+                import os
+                stdout = sys.stdout.fileno()  # first: a stream without one opens nothing
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stdout)
+            except BaseException:
+                sys.stdout = None  # not redirected: Python's exit must not flush it again
+        except BaseException:
+            pass  # a second Ctrl+C: the [FAIL] line still comes
+        line = "[FAIL] interrupted"
+        try:
+            files = sys.modules.get("lapisid_files")
+            if files is not None:
+                line = files.fail_line("interrupted", value)
+        except BaseException:
+            pass  # a second Ctrl+C while the notes are read: the plain line
+        try:
+            print(line, file=sys.stderr)
+        except BaseException:
+            pass
+        raise SystemExit(2)
+
+    sys.excepthook = _interrupted
 
 import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
-import sys
 import tempfile
-import time
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+from lapisid_files import describe, fail_line, print_fail, write_new_file
 from lapisid_profiles import ProfileError, configure_console, json_text
 from lapisid_reference_profiles import (
     INTERFACE_LEAF_BASE, INTERFACE_LEAF_COUNT, ReferenceProfileError,
@@ -75,11 +127,6 @@ FIRMWARE_DOMAIN = b"LAPISID-FIRMWARE-SMBIOS0-V1\x00"
 SMBIOS_PROVIDER_RSMB = 0x52534D42
 SMBIOS_TYPE0_MIN_LENGTH = 0x12
 CENTRAL_PROCESSOR_KEY = r"HARDWARE\DESCRIPTION\System\CentralProcessor"
-# Windows refuses to rename or delete a file that another process holds
-# open without FILE_SHARE_DELETE (a backup, indexer or antivirus reader);
-# such a hold usually ends within a second, so both are retried that long.
-FILE_RETRIES = 10
-FILE_RETRY_PAUSE = 0.1
 INTERRUPTED = "interrupted; ref-profile.json and ref-signing.hex are only ever created complete"
 # Fn0000_0001 fields that differ per LP or with the OS state; the SVM gate
 # masks the same ones (svm_capability.h, LAPISID_CPUID_LEAF1_*).
@@ -349,74 +396,22 @@ def build_lab_payload(processors, microcode_revision, firmware_sha256,
     return payload
 
 
-def _retry(operation):
-    """operation(), retried while Windows reports a sharing violation
-    (PermissionError), FILE_RETRIES attempts in all."""
-    for attempt in range(1, FILE_RETRIES + 1):
-        try:
-            return operation()
-        except PermissionError:
-            if attempt == FILE_RETRIES:
-                raise
-            time.sleep(FILE_RETRY_PAUSE)
-
-
-def _link_then_unlink(source, target):
-    """The rename off Windows: os.rename there replaces an existing target,
-    a hard link refuses it (FileExistsError)."""
-    os.link(source, target)
-    os.unlink(source)
-
-
-def _rename_new(source, target):
-    """Give source the name target, which must not exist: nothing is ever
-    replaced. On Windows os.rename refuses an existing target (MoveFileExW
-    without MOVEFILE_REPLACE_EXISTING)."""
-    try:
-        if os.name == "nt":
-            _retry(lambda: os.rename(source, target))
-        else:
-            _link_then_unlink(source, target)
-    except FileExistsError:
-        raise LabReferenceError(f"{Path(target).name} already exists; nothing was replaced") from None
-
-
-def _discard(path):
-    """Remove path if it is there; True once it is gone. Never raises: the
-    caller is handling the error that matters."""
-    try:
-        _retry(lambda: path.unlink(missing_ok=True))
-    except OSError:
-        return False
-    return True
-
-
 def _write_new_file(path, text, encoding, check=None):
     """Create path with text, complete or not at all; path must not exist.
 
-    The text is encoded first, so an encoding error creates nothing. It is
-    written to a new file in the same folder whose name carries 128 random
-    bits, check(temporary path) runs if given, and only then is the file
-    renamed to path without replacing anything. On any failure, an
-    interrupt included, the temporary file is removed by name, so even an
-    interrupt that arrives while open() is creating it leaves nothing. If
-    Windows still refuses the removal, the error keeps its own reason and
-    gains a note that names the leftover, which never blocks a later run.
-    A hard stop (closing the window, Ctrl+Break, power loss) can leave such
-    a temporary file, but never a partial file under path."""
-    path = Path(path)
-    data = text.encode(encoding)
-    temp = path.with_name(f".{path.name}.{os.urandom(16).hex()}.tmp")
-    try:
-        with temp.open("xb") as stream:
-            stream.write(data)
-        if check is not None:
-            check(temp)
-        _rename_new(temp, path)
-    except BaseException as exc:
-        if not _discard(temp):
-            exc.add_note(f"the temporary file {temp.name} could not be removed; delete it")
-        raise
+    The text is encoded first, so an encoding error creates nothing. The
+    shared writer (lapisid_files.write_new_file, docs/18 section 26) puts
+    it in a new file in the same folder whose name carries 128 random
+    bits, flushes it to the disk, runs check(temporary path) if given, and
+    only then gives it the name path, without replacing anything: an
+    existing path is refused with "<name> already exists; nothing was
+    replaced". On any failure, an interrupt included, the temporary file is
+    removed by name. If Windows refuses that, the error keeps its own
+    reason and gains a note that names the leftover, which never blocks a
+    later run. A hard stop (closing the window, Ctrl+Break, power loss)
+    can leave such a temporary file, but never a partial file under path:
+    the data is on the disk before the name is given."""
+    write_new_file(path, text.encode(encoding), LabReferenceError, check=check, hint="")
 
 
 def create_key_file(path):
@@ -442,7 +437,7 @@ def create_lab_reference(output_dir, key_id, profile_id, run_collector, read_rev
     bundle_path = output_dir / BUNDLE_NAME
     key_path = output_dir / KEY_NAME
     if bundle_path.exists():
-        raise LabReferenceError(f"{bundle_path} already exists; move it elsewhere first "
+        raise LabReferenceError(f"{bundle_path.name} already exists; move it elsewhere first "
                                 "(nothing is overwritten)")
     report("[1/5] capturing CPUID on every logical processor (values are not shown)")
     run_token = secrets.token_hex(RUN_TOKEN_BYTES)
@@ -491,15 +486,49 @@ def find_clang():
     return None
 
 
+def _home_pattern():
+    """A pattern for the home folder in any case and with either separator,
+    or None where it is unknown or a root."""
+    try:
+        home = Path.home()
+    except (RuntimeError, KeyError, OSError):
+        return None
+    if not home.name:
+        return None
+    return re.compile("".join(r"[\\/]" if character in "\\/" else re.escape(character)
+                              for character in str(home)), re.IGNORECASE)
+
+
+def redact_build_line(line, program):
+    """A compiler line with no folder that can hold the account name: the
+    source and the program by their last part, the build folder (where the
+    compiler's own temporary files go, build_collector) as '<build folder>'
+    and, for any other path, such as a toolchain installed for one user,
+    the home folder as '<home>' (re-review RW-2)."""
+    line = (line.replace(str(COLLECTOR_SOURCE), COLLECTOR_SOURCE.name)
+            .replace(str(program), program.name).replace(str(program.parent), "<build folder>"))
+    home = _home_pattern()
+    return line if home is None else home.sub("<home>", line)
+
+
 def build_collector(clang, program, extra_flags=()):
     """Compile the collector to program, in program's folder. extra_flags
-    serves the tests' -DLAPISID_CAPTURE_FAKE build only."""
+    serves the tests' -DLAPISID_CAPTURE_FAKE build only.
+
+    The compiler's temporary files go to program's folder too (TMP, TEMP
+    and TMPDIR), which the caller removes. Its output is read as UTF-8,
+    which LLVM writes to a pipe, with undecodable bytes replaced: a strict
+    decoding with the ANSI code page ended in a traceback, not a [FAIL]
+    line (re-review RW-2)."""
     program = Path(program)
+    folder = str(program.parent)
     build = subprocess.run([clang, *COLLECTOR_FLAGS, *extra_flags, str(COLLECTOR_SOURCE),
                             "-o", str(program)],
-                           capture_output=True, text=True, check=False, cwd=program.parent)
+                           capture_output=True, encoding="utf-8", errors="replace", check=False,
+                           cwd=program.parent, env=dict(os.environ, TMP=folder, TEMP=folder, TMPDIR=folder))
     if build.returncode != 0:
         first = next((line.strip() for line in build.stderr.splitlines() if "error" in line), "")
+        first = redact_build_line(first, program)
         raise LabReferenceError("could not build the CPUID collector with clang"
                                 + (f": {first[:300]}" if first else ""))
 
@@ -513,8 +542,8 @@ def run_collector_program(program, run_token):
     env = dict(os.environ)
     env[RUN_TOKEN_ENV] = run_token
     try:
-        run = subprocess.run([str(program)], capture_output=True, text=True, env=env,
-                             cwd=program.parent, timeout=COLLECTOR_TIMEOUT, check=False)
+        run = subprocess.run([str(program)], capture_output=True, encoding="utf-8", errors="replace",
+                             env=env, cwd=program.parent, timeout=COLLECTOR_TIMEOUT, check=False)
     except subprocess.TimeoutExpired:
         raise LabReferenceError("the CPUID collector did not finish in time") from None
     if run.returncode != 0:
@@ -530,7 +559,14 @@ def build_and_run_collector(run_token, extra_flags=()):
     clang = find_clang()
     if clang is None:
         raise LabReferenceError("clang was not found on PATH (the native tests use it too)")
-    with tempfile.TemporaryDirectory(prefix="lapisid-capture-") as work:
+    try:
+        folder = tempfile.TemporaryDirectory(prefix="lapisid-capture-")
+    except OSError as exc:
+        if exc.filename is None and exc.filename2 is None:
+            # tempfile's own message lists every folder it tried (RW-3).
+            raise LabReferenceError("no usable temporary folder for the collector build") from None
+        raise
+    with folder as work:
         program = Path(work) / "lapisid_cpu_capture.exe"
         build_collector(clang, program, extra_flags)
         return run_collector_program(program, run_token)
@@ -597,16 +633,14 @@ def _is_windows():
 
 
 def _fail(reason, exc=None):
-    """Print the closing [FAIL] line, with the notes of exc, and return 2.
-    The step lines on stdout are buffered when stdout is a pipe or a file,
-    so stdout is flushed first: the [FAIL] line stays last even when both
-    streams go to one place."""
-    try:
-        sys.stdout.flush()
-    except (OSError, ValueError):
-        pass
-    notes = getattr(exc, "__notes__", None) or []
-    print("[FAIL] " + "; ".join([reason, *notes]), file=sys.stderr)
+    """Print the closing [FAIL] line, with the notes of exc and of the
+    exceptions a traceback shows before it (lapisid_files.fail_line), and
+    return 2. The step lines on stdout are buffered when stdout is a pipe
+    or a file; lapisid_files.print_fail flushes them first, so the [FAIL]
+    line stays last even when both streams go to one place, and points a
+    stdout whose reader is gone at the null device (fix review FX-C-2,
+    FX-T-3; writer review FY-C-1)."""
+    print_fail(fail_line(reason, exc))
     return 2
 
 
@@ -629,9 +663,9 @@ def main(argv=None):
         passed = (f"[PASS] lab CPU reference v2 created and verified: {bundle_path.name} "
                   f"(signed with key-id {args.key_id}; key in {key_path.name})")
     except (LabReferenceError, ReferenceProfileError, ProfileError, OSError) as exc:
-        return _fail(str(exc), exc)
+        return _fail(describe(exc), exc)
     except KeyboardInterrupt as exc:
-        return _fail(INTERRUPTED, exc)
+        return _fail(INTERRUPTED, exc)  # one outside this try: _interrupted
     print(passed)
     return 0
 

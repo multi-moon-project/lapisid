@@ -43,6 +43,25 @@ class SharedJsonReaderTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "UTF-16/UTF-32 file refused"):
                 self.read(data)
 
+    def test_refusals_name_the_file_not_its_folder(self):
+        # Review W2 of docs/18 section 26: a [FAIL] line may be pasted into
+        # a chat, and the folder can hold the account name.
+        cases = (('{"a": 1}'.encode("utf-16"), "input.json: UTF-16/UTF-32 file refused"),
+                 (b'{"a": "\xe9"}', "input.json: not valid UTF-8 (byte offset 7)"),
+                 (b'{"a": 1, "a": 2}', "input.json: duplicate JSON object key; refusing ambiguous input"),
+                 (b'{"a": }', "input.json: invalid JSON (Expecting value, line 1 column 7)"),
+                 (b"[" * 100000 + b"]" * 100000, "input.json: JSON nesting too deep; refusing input"),
+                 (b"[1" + b"1" * 4300 + b"]", "input.json: JSON number too long; refusing input"))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "input.json"
+            for data, start in cases:
+                with self.subTest(start=start):
+                    path.write_bytes(data)
+                    with self.assertRaises(ValueError) as caught:
+                        read_utf8_json(path)
+                    self.assertTrue(str(caught.exception).startswith(start), str(caught.exception))
+                    self.assertNotIn(Path(folder).name, str(caught.exception))
+
     def test_invalid_utf8_refused_without_echoing_bytes(self):
         with self.assertRaises(ValueError) as caught:
             self.read('{"a": "caf\u00e9"}'.encode("cp1252"))

@@ -1,22 +1,24 @@
 import contextlib
 import copy
 import errno
+import functools
 import hashlib
 import hmac
 import io
 import json
 import os
 import re
-import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
+import lapisid_files as files
 import lapisid_platform_records as records
 from lapisid_platform_records import (
     ACPICA_SIGNATURES, ATTESTED_PARTS, AUTH_DOMAIN, CONFIG_DOMAIN, CONFIG_KEYS, FIXTURE_KEY_ID,
@@ -39,6 +41,16 @@ BUNDLE_PATH = ROOT / "tests/fixtures/platform-record.lab.json"
 KEY_PATH = ROOT / "tests/fixtures/cpu-reference-signing.lab.hex"
 CPU_BUNDLE_PATH = ROOT / "tests/fixtures/cpu-reference.lab.json"
 TOOL_PATH = ROOT / "tools/lapisid_platform_records.py"
+PROBE_PATH = ROOT / "tests/unit/interrupt_probe.py"
+# Starts the probe from python -c. Python flushes stdout before
+# sys.excepthook when it runs a script file, but not for python -c or
+# python -m: only there is the hook's own flush seen (run 33i, H4).
+PROBE_FROM_C = "import runpy, sys; del sys.argv[0]; runpy.run_path(sys.argv[0], run_name='__main__')"
+# The probe's faults in the hook, each with the hook's resulting stderr
+# (writer review FY-C-2, FY-T-1).
+HOOK_FAULTS = (("--stdout-none", "[FAIL] interrupted\n"), ("--flush-interrupts", "[FAIL] interrupted\n"),
+               ("--fileno-interrupts", "[FAIL] interrupted\n"), ("--notes-interrupt", "[FAIL] interrupted\n"),
+               ("--print-interrupts", ""))
 SCHEMA_PATH = ROOT / "schemas/platform-record.schema.json"
 IDENTIFIER_WORDS = ("serial", "uuid", "mac", "hostname", "dsn", "subsystem")
 PASS_FIXTURE = ("6 XSDT Signatures, 4 PCI functions, x2APIC validation: 4 LPs")
@@ -56,9 +68,28 @@ ACPICA_A918446F = frozenset('''
 
 
 def run_tool(*arguments):
-    """The CLI in isolated mode: no environment setting reaches the interpreter."""
+    """The CLI in isolated mode: no environment setting reaches the interpreter.
+    stdin is the null device and a run has a time limit: a regression fails,
+    it does not hang (writer review FY-T-6)."""
     return subprocess.run([sys.executable, "-I", str(TOOL_PATH), *arguments],
-                          text=True, encoding="utf-8", capture_output=True, check=False)
+                          text=True, encoding="utf-8", capture_output=True, stdin=subprocess.DEVNULL,
+                          timeout=120, check=False)
+
+
+def run_probe(point, *arguments, merged=False, from_c=False, options=(), stdout=subprocess.PIPE):
+    """The CLI in isolated mode as __main__ of tests/unit/interrupt_probe.py,
+    with one simulated Ctrl+C at point (final review FC-1), after the
+    probe's options (fix review FX-C-2, FX-C-3, FX-T-6); merged puts stderr
+    on stdout's pipe, from_c starts the probe from python -c (PROBE_FROM_C),
+    and stdout can be another file descriptor. A traceback names folders in
+    the console's code page, hence backslashreplace, and NO_COLOR keeps it
+    plain where FORCE_COLOR is set (FX-T-2). stdin is the null device and a
+    run has a time limit: a regression fails, it does not hang (FX-T-7)."""
+    start = [sys.executable, "-I", "-c", PROBE_FROM_C] if from_c else [sys.executable, "-I"]
+    return subprocess.run([*start, str(PROBE_PATH), *options, point, str(TOOL_PATH), *arguments],
+                          text=True, encoding="utf-8", errors="backslashreplace",
+                          env=dict(os.environ, NO_COLOR="1"), stdin=subprocess.DEVNULL, stdout=stdout,
+                          stderr=subprocess.STDOUT if merged else subprocess.PIPE, timeout=120, check=False)
 
 
 def reseal(payload):
@@ -152,18 +183,23 @@ def bdf_world(payload, segment=0, bus=0, device=0, function=0):
 
 
 def run_main(*arguments):
-    """main() in this process, for cases that patch the module: (code, stdout, stderr)."""
+    """main() in this process, for cases that patch the module: (code, stdout, stderr).
+    main turns Ctrl+C into a [FAIL] line (re-review RW-1); one that escapes
+    fails the test here, instead of stopping the whole test run."""
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = records.main(list(arguments))
+        try:
+            code = records.main(list(arguments))
+        except KeyboardInterrupt:
+            raise AssertionError("KeyboardInterrupt escaped main()") from None
     return code, out.getvalue(), err.getvalue()
 
 
 class PosixOs:
     """The os module as the tool sees it on a POSIX host: os.name is "posix",
     everything else is the real module. Runs the hard-link branch on
-    Windows too (NTFS has hard links); calls lists every call to a name in
-    spied, with its arguments."""
+    Windows too (NTFS has hard links); calls lists every call to an
+    overridden name, with its positional and keyword arguments."""
 
     name = "posix"
 
@@ -176,7 +212,7 @@ class PosixOs:
             override = self.overrides[attribute]
 
             def spy(*arguments, **keywords):
-                self.calls.append((attribute, arguments))
+                self.calls.append((attribute, arguments, keywords))
                 return override(*arguments, **keywords)
             return spy
         return getattr(os, attribute)
@@ -320,13 +356,19 @@ class PlatformRecordTests(unittest.TestCase):
                     key_path.write_bytes(data)
                     with self.assertRaisesRegex(PlatformRecordError, "exactly 32 bytes as hex"):
                         load_platform_key(key_path)
-            # A path that cannot be read says so, and shows no content.
+            # A path that cannot be read says so by the reason alone: no
+            # content, and no path, which can carry the account name.
             for unreadable in (Path(folder) / "missing.hex", Path(folder)):
                 with self.subTest(unreadable=unreadable.name):
-                    with self.assertRaisesRegex(PlatformRecordError, "cannot read the platform key file"):
+                    with self.assertRaises(PlatformRecordError) as caught:
                         load_platform_key(unreadable)
+                    self.assertRegex(str(caught.exception),
+                                     r"\Acannot read the platform key file \([A-Za-z ]+\)\Z")
                     result = run_tool("verify", str(BUNDLE_PATH), "--key-file", str(unreadable))
                     self.assert_cli_refused(result, "cannot read the platform key file")
+                    # The folder's own name finds a path in any form, an
+                    # OSError's escaped repr included (review T6).
+                    self.assertNotIn(Path(folder).name, result.stdout + result.stderr)
 
     # P6
     def test_schema_strict(self):
@@ -918,7 +960,7 @@ class PlatformRecordTests(unittest.TestCase):
             payload_path.write_text(json.dumps(make_lab_payload()), encoding="utf-8")
             command = ("sign", str(payload_path), "--key-file", str(KEY_PATH), "--key-id", TEST_KEY_ID,
                        "--output", str(output_path))
-            with mock.patch.object(records.os, "fsync", disk_full):
+            with mock.patch.object(files.os, "fsync", disk_full):
                 code, out, err = run_main(*command)
             self.assertEqual((code, out, err), (2, "", disk_full_text))
             self.assertEqual(os.listdir(output_path.parent), [])
@@ -934,32 +976,35 @@ class PlatformRecordTests(unittest.TestCase):
                 events.append(("replace", Path(target).name))
                 return real_replace(source, target)
             output_path.write_text("old bundle", encoding="utf-8")
-            with mock.patch.object(records.os, "fsync", fsync_spy), \
-                    mock.patch.object(records.os, "replace", replace_spy):
+            with mock.patch.object(files.os, "fsync", fsync_spy), \
+                    mock.patch.object(files.os, "replace", replace_spy):
                 self.assertEqual(run_main(*command, "--force")[0], 0)
             self.assertEqual(events, [("fsync", len(expected)), ("replace", "record.json")])
             self.assertEqual(output_path.read_bytes(), expected)
             output_path.write_text("old bundle", encoding="utf-8")
             for name, patcher, text in (
-                    ("fsync", mock.patch.object(records.os, "fsync", disk_full), disk_full_text),
-                    ("replace", mock.patch.object(records.os, "replace",
+                    ("fsync", mock.patch.object(files.os, "fsync", disk_full), disk_full_text),
+                    ("replace", mock.patch.object(files.os, "replace",
                                                   mock.Mock(side_effect=PermissionError(13, "held open"))),
                      "[FAIL] [Errno 13] held open\n"),
             ):
-                with self.subTest(failure=name), patcher, mock.patch.object(records, "FILE_RETRY_PAUSE", 0):
+                with self.subTest(failure=name), patcher, mock.patch.object(files, "FILE_RETRY_PAUSE", 0):
                     code, out, err = run_main(*command, "--force")
                     self.assertEqual((code, out, err), (2, "", text))
                     self.assertEqual(output_path.read_text(encoding="utf-8"), "old bundle")
                     self.assertEqual(os.listdir(output_path.parent), ["record.json"])
-            # An interrupt also leaves the old bundle and nothing else (F5).
-            with mock.patch.object(records.os, "fsync", mock.Mock(side_effect=KeyboardInterrupt)):
-                with self.assertRaises(KeyboardInterrupt):
-                    run_main(*command, "--force")
+            # An interrupt also leaves the old bundle and nothing else (F5),
+            # and says so in one [FAIL] line, not in a traceback that names
+            # folders (re-review RW-1).
+            with mock.patch.object(files.os, "fsync", mock.Mock(side_effect=KeyboardInterrupt)):
+                code, out, err = run_main(*command, "--force")
+            self.assertEqual((code, out, err),
+                             (2, "", "[FAIL] interrupted; --output is only ever written complete\n"))
             self.assertEqual(output_path.read_text(encoding="utf-8"), "old bundle")
             self.assertEqual(os.listdir(output_path.parent), ["record.json"])
             # A temporary file that cannot be removed is named in the [FAIL] line.
-            with mock.patch.object(records.os, "fsync", disk_full), \
-                    mock.patch.object(records, "_discard", lambda path: False):
+            with mock.patch.object(files.os, "fsync", disk_full), \
+                    mock.patch.object(files, "discard", lambda path: False):
                 code, out, err = run_main(*command, "--force")
             leftovers = [name for name in os.listdir(output_path.parent) if name != "record.json"]
             self.assertEqual(len(leftovers), 1)
@@ -972,12 +1017,12 @@ class PlatformRecordTests(unittest.TestCase):
             # round 2, QF-2): only the error that stopped the run.
             real_open = os.open
 
-            def refuse_temporary(name, *arguments):
+            def refuse_temporary(name, *arguments, **keywords):
                 if Path(name).name.startswith(".lapisid-"):
                     raise PermissionError(13, "Access is denied (simulated)")
-                return real_open(name, *arguments)
-            with mock.patch.object(records.os, "open", refuse_temporary), \
-                    mock.patch.object(records, "_discard", lambda path: False):
+                return real_open(name, *arguments, **keywords)
+            with mock.patch.object(files.os, "open", refuse_temporary), \
+                    mock.patch.object(files, "discard", lambda path: False):
                 code, out, err = run_main(*command, "--force")
             self.assertEqual((code, out, err), (2, "", "[FAIL] [Errno 13] Access is denied (simulated)\n"))
             self.assertEqual(os.listdir(output_path.parent), ["record.json"])
@@ -987,7 +1032,7 @@ class PlatformRecordTests(unittest.TestCase):
             self.assertEqual(err, "[FAIL] record.json already exists; nothing was replaced (--force replaces it)\n")
             self.assertEqual(os.listdir(output_path.parent), ["record.json"])
             # ... unless the temporary file cannot be removed, which is named.
-            with mock.patch.object(records, "_discard", lambda path: False):
+            with mock.patch.object(files, "discard", lambda path: False):
                 code, out, err = run_main(*command)
             leftovers = [name for name in os.listdir(output_path.parent) if name != "record.json"]
             self.assertEqual(len(leftovers), 1)
@@ -1010,32 +1055,271 @@ class PlatformRecordTests(unittest.TestCase):
             command = ("sign", str(payload_path), "--key-file", str(KEY_PATH), "--key-id", TEST_KEY_ID)
             refusals = [(".", "--output must name a file"), ("", "--output must name a file"),
                         ("..", "--output must name a file"), ("taken", "taken is a folder; --output must name a file")]
+            # A trailing separator or '.' names a folder, not a file: pathlib
+            # would drop it and write the file newdir (re-review RW-4).
+            for output in ("newdir/", "newdir/.", "x/./y/.",
+                           *(("newdir\\", "newdir\\.") if os.name == "nt" else ())):
+                refusals.append((output, "--output must name a file"))
             if os.name == "nt":
-                refusals.append(("record.json:stream", "--output must name a file"))
+                # Names Windows does not keep as given, refused before any
+                # folder is made (review W5 and W8).
+                for output in ("record.json:stream", "NUL", "nul.json", "COM1", "record.json.", "record.json ",
+                               "record?.json", str(Path("sub") / "NUL")):
+                    refusals.append((output, "--output must name a file"))
             for output, reason in refusals:
                 for force in ((), ("--force",)):
                     with self.subTest(output=output, force=force):
                         result = subprocess.run([sys.executable, "-I", str(TOOL_PATH), *command, "--output", output,
                                                  *force], cwd=folder, text=True, encoding="utf-8",
-                                                capture_output=True, check=False)
+                                                capture_output=True,
+                                                stdin=subprocess.DEVNULL, timeout=120, check=False)
                         self.assert_cli_refused(result, reason)
                         self.assertEqual(result.stderr, f"[FAIL] {reason}\n")
                         self.assertEqual(sorted(os.listdir(folder)), ["payload.json", "taken"])
             created = []
-            real_create = records._create_new
+            real_create = files.create_new
 
             def spy(name):
                 created.append(Path(name).name)
                 return real_create(name)
             short = folder / "r.json"
             longer = folder / ("r" * 150 + ".json")
-            with mock.patch.object(records, "_create_new", spy):
+            with mock.patch.object(files, "create_new", spy):
                 for output in (short, longer):
                     self.assertEqual(run_main(*command, "--output", str(output))[0], 0)
             self.assertEqual(len(created), 2)
             for name in created:
                 self.assertRegex(name, r"\A\.lapisid-[0-9a-f]{32}\.tmp\Z")
             self.assertEqual(sorted(os.listdir(folder)), sorted(["payload.json", "taken", short.name, longer.name]))
+
+    # Ctrl+C ends in one [FAIL] line that names any leftover by its file
+    # name, not in a traceback that names folders (re-review RW-1).
+    def test_cli_interrupt_is_one_fail_line(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            payload_path = folder / "payload.json"
+            output_path = folder / "out" / "record.json"
+            payload_path.write_text(json.dumps(make_lab_payload()), encoding="utf-8")
+            output_path.parent.mkdir()
+            output_path.write_text("old bundle", encoding="utf-8")
+            sign = ("sign", str(payload_path), "--key-file", str(KEY_PATH), "--key-id", TEST_KEY_ID,
+                    "--output", str(output_path), "--force")
+            pauses = []
+
+            def pause(seconds):
+                pauses.append(seconds)
+                if len(pauses) == 1:
+                    raise KeyboardInterrupt  # in the first pause after the hold
+
+            def held(path, *arguments, **keywords):
+                raise PermissionError(13, "held open (simulated)")
+            # A reader holds the new file: the swap and the removal fail.
+            with mock.patch.object(files.os, "replace", mock.Mock(side_effect=PermissionError(13, "held open"))), \
+                    mock.patch.object(files.time, "sleep", pause), \
+                    mock.patch.object(files.Path, "unlink", held):
+                code, out, err = run_main(*sign)
+            leftovers = [name for name in os.listdir(output_path.parent) if name != "record.json"]
+            self.assertEqual(len(leftovers), 1)
+            self.assertRegex(leftovers[0], r"\A\.lapisid-[0-9a-f]{32}\.tmp\Z")
+            self.assertEqual((code, out, err), (2, "", "[FAIL] interrupted; --output is only ever written complete; "
+                                                       f"the temporary file {leftovers[0]} could not be removed; "
+                                                       "delete it\n"))
+            self.assertEqual(len(pauses), files.FILE_RETRIES)  # one in the swap, the rest in the removal
+            self.assertEqual(output_path.read_text(encoding="utf-8"), "old bundle")
+            (output_path.parent / leftovers[0]).unlink()
+            # verify and config-digest write nothing.
+            with mock.patch.object(records, "verify_platform_file", mock.Mock(side_effect=KeyboardInterrupt)):
+                self.assertEqual(run_main("verify", str(BUNDLE_PATH), "--key-file", str(KEY_PATH)),
+                                 (2, "", "[FAIL] interrupted\n"))
+            with mock.patch.object(records, "read_utf8_json", mock.Mock(side_effect=KeyboardInterrupt)):
+                self.assertEqual(run_main("config-digest", str(payload_path)), (2, "", "[FAIL] interrupted\n"))
+            self.assertEqual(sorted(os.listdir(folder)), ["out", "payload.json"])
+            self.assertEqual(os.listdir(output_path.parent), ["record.json"])
+
+    def test_cli_interrupt_names_every_leftover(self):
+        # Final review FC-2: a Ctrl+C during a later cleanup carries its own
+        # leftover's note; the failure it replaced, with the note of a
+        # partial file under the final name (the POSIX fallback), is its
+        # context. The line names both, and does not claim that --output is
+        # only ever written complete.
+        temp_note = "the temporary file .lapisid-0.tmp could not be removed; delete it"
+        partial_note = "the partial file record.json could not be removed; delete it"
+
+        def interrupted(*arguments, **keywords):
+            failure = OSError(errno.ENOSPC, "No space left on device (simulated)")
+            failure.add_note(partial_note)
+            interrupt = KeyboardInterrupt()
+            interrupt.add_note(temp_note)
+            try:
+                raise failure
+            except OSError:
+                raise interrupt
+        with tempfile.TemporaryDirectory() as folder:
+            payload_path = Path(folder) / "payload.json"
+            payload_path.write_text(json.dumps(make_lab_payload()), encoding="utf-8")
+            with mock.patch.object(records, "write_new_file", interrupted):
+                self.assertEqual(run_main("sign", str(payload_path), "--key-file", str(KEY_PATH), "--key-id",
+                                          TEST_KEY_ID, "--output", str(Path(folder) / "record.json")),
+                                 (2, "", f"[FAIL] interrupted; {temp_note}; {partial_note}\n"))
+
+    def test_cli_interrupt_in_the_fail_line_keeps_the_leftover(self):
+        # Fix review FX-C-3, FX-T-6: a Ctrl+C while main's handler prints
+        # the [FAIL] line of a failed write escapes main. The hook's line
+        # still names the leftover that the failure, the interrupt's
+        # context, reported.
+        failed = OSError(errno.ENOSPC, "No space left on device (simulated)")
+        note = "the temporary file .lapisid-0.tmp could not be removed; delete it"
+        with tempfile.TemporaryDirectory() as folder:
+            payload_path = Path(folder) / "payload.json"
+            payload_path.write_text(json.dumps(make_lab_payload()), encoding="utf-8")
+            sign = ("sign", str(payload_path), "--key-file", str(KEY_PATH), "--key-id", TEST_KEY_ID,
+                    "--output", str(Path(folder) / "record.json"))
+            noted = ("--noted-failure", "write_new_file")
+            result = run_probe("none", *sign, options=noted)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (2, "", f"[FAIL] {failed}; {note}\n"))
+            result = run_probe("call:fail_line", *sign, options=noted)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (2, "", f"[FAIL] interrupted; {note}\n"))
+            self.assertEqual(os.listdir(folder), ["payload.json"])
+
+    # Final review FC-1: a Ctrl+C outside main's try, while the tool loads
+    # or parses its arguments or once it printed its last line, ends in one
+    # [FAIL] line and exit 2 (the tool's _interrupted hook, WR22), not in a
+    # traceback whose frames name the folders of the tool and of Python.
+    # Any other uncaught error still ends in a traceback.
+    def test_cli_interrupt_outside_main_is_one_fail_line(self):
+        verify = ("verify", str(BUNDLE_PATH), "--key-file", str(KEY_PATH))
+        passed = f"[PASS] authenticated platform record v1: {PASS_FIXTURE}\n"
+        result = run_probe("none", *verify)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, passed, ""))
+        # argparse is the tool's first standard-library import: the hook is
+        # in place before it (fix review FX-T-1).
+        for point in ("import:argparse", "import:lapisid_profiles", "import:lapisid_files", "call:parse_args"):
+            with self.subTest(point=point):
+                result = run_probe(point, *verify)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (2, "", "[FAIL] interrupted\n"))
+        # Once the [PASS] line is printed, that line still holds; the run
+        # ends in exit 2, with the [FAIL] line last on one pipe too.
+        result = run_probe("creturn:main.print", *verify)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, passed, "[FAIL] interrupted\n"))
+        result = run_probe("creturn:main.print", *verify, merged=True)
+        self.assertEqual((result.returncode, result.stdout), (2, passed + "[FAIL] interrupted\n"))
+        # Started from python -c, Python does not flush stdout first; the
+        # hook does (run 33i, H4).
+        result = run_probe("creturn:main.print", *verify, merged=True, from_c=True)
+        self.assertEqual((result.returncode, result.stdout), (2, passed + "[FAIL] interrupted\n"))
+        result = run_probe("error:parse_args", *verify)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertTrue(result.stderr.startswith("Traceback (most recent call last):"), result.stderr)
+        self.assertTrue(result.stderr.endswith("RuntimeError: simulated error, not an interrupt\n"), result.stderr)
+        self.assertNotIn("[FAIL]", result.stderr)
+        # config-digest prints its digest inside main's try (final review
+        # FD-17): a Ctrl+C once it is printed ends in exit 2 with one [FAIL]
+        # line after the digest. Main's handler and the hook print the same
+        # line, so the run cannot tell them apart (fix review FX-T-9); main
+        # itself, run here, must catch it, or run_main fails the test.
+        with tempfile.TemporaryDirectory() as folder:
+            payload_path = Path(folder) / "payload.json"
+            payload_path.write_text(json.dumps(make_lab_payload()), encoding="utf-8")
+            digest = run_tool("config-digest", str(payload_path))
+            self.assertEqual(digest.returncode, 0, digest.stderr)
+            result = run_probe("creturn:main.print", "config-digest", str(payload_path))
+            # On one pipe, and with the reader of stdout gone: main's handler
+            # flushes stdout first, and points a stdout without a reader at
+            # the null device (writer review FY-C-1).
+            merged = run_probe("creturn:main.print", "config-digest", str(payload_path), merged=True)
+            read_end, write_end = os.pipe()
+            os.close(read_end)
+            try:
+                gone = run_probe("creturn:main.print", "config-digest", str(payload_path), stdout=write_end)
+            finally:
+                os.close(write_end)
+            printed = []
+
+            def print_then_interrupt(*arguments, **keywords):
+                print(*arguments, **keywords)
+                printed.append(arguments)
+                if len(printed) == 1:
+                    raise KeyboardInterrupt
+            with mock.patch.object(records, "print", print_then_interrupt, create=True):
+                in_process = run_main("config-digest", str(payload_path))
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (2, digest.stdout, "[FAIL] interrupted\n"))
+        self.assertEqual((merged.returncode, merged.stdout), (2, digest.stdout + "[FAIL] interrupted\n"))
+        self.assertEqual((gone.returncode, gone.stderr), (2, "[FAIL] interrupted\n"))
+        self.assertEqual(in_process, (2, digest.stdout, "[FAIL] interrupted\n"))
+
+    def test_cli_interrupt_hook_survives_its_own_failures(self):
+        # Fix review FX-C-2, FX-C-3, FX-T-3; writer review FY-C-2, FY-T-1:
+        # the hook's own steps can fail. stdout is None; a second Ctrl+C
+        # stops the flush, the fileno() after a failed flush, the reading of
+        # the notes or the print of the line; or the reader of stdout is
+        # gone (the read end of the pipe is closed before the run). Each run
+        # still ends in exit 2, with no traceback naming folders and no
+        # message of Python's own exit; only an interrupt in the print loses
+        # the line. A fault that never fired would add the probe's own line.
+        # The runs at parse_args come before anything is printed: a real
+        # flush with nothing buffered does not fail, even with the reader
+        # gone, so --fileno-interrupts there only reaches the redirect. The
+        # runs at the end, with a line buffered, show what Python's exit
+        # does next (writer review WZ-T-1).
+        verify = ("verify", str(BUNDLE_PATH), "--key-file", str(KEY_PATH))
+        for option, line in HOOK_FAULTS:
+            with self.subTest(option=option):
+                result = run_probe("call:parse_args", *verify, options=(option,))
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", line))
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            result = run_probe("creturn:main.print", *verify, stdout=write_end)
+        finally:
+            os.close(write_end)
+        self.assertEqual((result.returncode, result.stderr), (2, "[FAIL] interrupted\n"))
+        # A line buffered and the reader gone, the one state where the
+        # hook's flush fails: a second Ctrl+C as its redirect asks for the
+        # descriptor leaves stdout unredirected, and the hook drops it, so
+        # that Python's exit does not flush it again and end in exit 120
+        # (writer review WZ-C-1, WZ-T-1).
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            result = run_probe("creturn:main.print", *verify, options=("--fileno-interrupts",), stdout=write_end)
+        finally:
+            os.close(write_end)
+        self.assertEqual((result.returncode, result.stderr), (2, "[FAIL] interrupted\n"))
+        # A second Ctrl+C in the flush itself, with a line buffered and the
+        # reader there: the line stays for Python's exit, which writes it.
+        passed = run_tool(*verify)
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        result = run_probe("creturn:main.print", *verify, options=("--flush-interrupts",))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, passed.stdout, "[FAIL] interrupted\n"))
+
+    def test_cli_force_help_says_the_bundle_is_replaced(self):
+        # Re-review RW-8: --force replaces the file; it is not written
+        # through. Whitespace is dropped because argparse wraps the help.
+        result = run_tool("sign", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("".join(("replace the output bundle with a new file; a symbolic or hard link to it is "
+                               "replaced, not written through; on POSIX the new file takes the old mode and a "
+                               "read-only bundle is replaced too (Windows refuses it)").split()),
+                      "".join(result.stdout.split()))
+
+    # A missing input is named by its file name alone: the folder can hold
+    # the account name (review W2 of docs/18 section 26).
+    def test_cli_missing_input_names_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            missing = str(Path(folder) / "missing.json")
+            for command in (("verify", missing, "--key-file", str(KEY_PATH), "--key-id", TEST_KEY_ID),
+                            ("sign", missing, "--key-file", str(KEY_PATH), "--key-id", TEST_KEY_ID,
+                             "--output", str(Path(folder) / "out.json"))):
+                with self.subTest(command=command[0]):
+                    result = run_tool(*command)
+                    self.assertEqual((result.returncode, result.stderr),
+                                     (2, "[FAIL] [Errno 2] No such file or directory: 'missing.json'\n"))
+                    self.assertNotIn(Path(folder).name, result.stdout + result.stderr)
+            self.assertEqual(os.listdir(folder), [])
 
     # A name up to the 255-character limit of one path component is written:
     # the old temporary name added 38 characters to it (QF-3).
@@ -1054,32 +1338,56 @@ class PlatformRecordTests(unittest.TestCase):
             self.assertEqual(run_main(*command, "--output", str(folder / name))[0], 0)
             self.assertEqual(verify_platform_file(folder / name, TEST_KEY, TEST_KEY_ID), make_lab_payload())
 
-    # _create_new closes the descriptor it opened when os.fdopen fails, so
-    # the caller can remove the file: Windows refuses to delete a file that
-    # is still open without FILE_SHARE_DELETE.
-    def test_create_new_closes_its_descriptor_on_failure(self):
-        real_open = os.open
-        opened = []
+    # files.create_new opens through a functools.partial of os.open: C code
+    # from the file's creation until a stream owns its descriptor, so an
+    # interrupt raised on return drops the stream, which closes the file
+    # and leaves it removable (Windows refuses to delete an open file). A
+    # Python opener or os.open plus os.fdopen would lose the descriptor.
+    def test_create_new_opens_through_a_c_opener(self):
+        calls = []
+        real_open = open
 
-        def spy(*arguments):
-            descriptor = real_open(*arguments)
-            opened.append(descriptor)
-            return descriptor
+        def spy(path, mode, opener=None):
+            calls.append((mode, opener))
+            return real_open(path, mode, opener=opener)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "new.tmp"
-            with mock.patch.object(records.os, "open", spy), \
-                    mock.patch.object(records.os, "fdopen", mock.Mock(side_effect=OSError(24, "simulated"))):
-                with self.assertRaisesRegex(OSError, "simulated"):
-                    records._create_new(path)
-            self.assertEqual(len(opened), 1)
-            try:
-                os.fstat(opened[0])
-            except OSError:
-                pass
-            else:
-                os.close(opened[0])
-                self.fail("_create_new left its descriptor open")
-            path.unlink()
+            with mock.patch.object(files, "open", spy, create=True):
+                with files.create_new(path) as stream:
+                    stream.write(b"x")
+            self.assertEqual(path.read_bytes(), b"x")
+            self.assertEqual(len(calls), 1)
+            mode, opener = calls[0]
+            self.assertEqual(mode, "xb")
+            self.assertIs(type(opener), functools.partial)
+            self.assertIs(opener.func, os.open)
+            self.assertEqual((opener.args, opener.keywords), ((), {"mode": 0o600}))
+            # An interrupt on return from create_new: the dropped stream has
+            # closed the file, so it can be removed at once.
+            def interrupted(name):
+                files.create_new(name)
+                raise KeyboardInterrupt
+            with warnings.catch_warnings():
+                # The dropped stream warns that it was never closed: expected.
+                warnings.simplefilter("ignore", ResourceWarning)
+                with self.assertRaises(KeyboardInterrupt):
+                    interrupted(Path(folder) / "dropped.tmp")
+            (Path(folder) / "dropped.tmp").unlink()
+            self.assertEqual(sorted(os.listdir(folder)), ["new.tmp"])
+            # The same interrupt inside the writer: the temporary file is
+            # removed at once, so no file and no note are left. (The round
+            # 2 code lost the descriptor when the interrupt came as os.open
+            # returned, outside its try: the file stayed open and could not
+            # be removed on Windows; docs/18 section 26.4.)
+            def open_then_interrupt(path, mode, opener=None):
+                real_open(path, mode, opener=opener)
+                raise KeyboardInterrupt
+            with mock.patch.object(files, "open", open_then_interrupt, create=True), warnings.catch_warnings():
+                warnings.simplefilter("ignore", ResourceWarning)
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    files.write_new_file(Path(folder) / "out.json", b"{}", PlatformRecordError)
+            self.assertEqual(getattr(caught.exception, "__notes__", []), [])
+            self.assertEqual(sorted(os.listdir(folder)), ["new.tmp"])
 
     # Verification round 2, tests F2, QF-1 and QF-5: the POSIX branch, run
     # here with os.name "posix" whatever the host (NTFS has hard links too).
@@ -1095,54 +1403,75 @@ class PlatformRecordTests(unittest.TestCase):
                        "--output", str(output_path))
             expected = json_text(build_signed_record(make_lab_payload(), TEST_KEY, TEST_KEY_ID)).encode("utf-8")
 
-            def files():
+            def listing():
                 return sorted(os.listdir(folder))
             # A new bundle: created 0600, exclusively, then linked.
             posix = PosixOs(open=real_open, link=os.link, replace=os.replace, chmod=os.chmod)
-            with mock.patch.object(records, "os", posix):
+            with mock.patch.object(files, "os", posix):
                 self.assertEqual(run_main(*command)[0], 0)
-            opens = [arguments for name, arguments in posix.calls if name == "open"]
+            opens = [(arguments, keywords) for name, arguments, keywords in posix.calls if name == "open"]
             self.assertEqual(len(opens), 1)
-            flags, mode = opens[0][1], opens[0][2]
+            flags, mode = opens[0][0][1], opens[0][1]["mode"]
             self.assertEqual(flags & (os.O_CREAT | os.O_EXCL | os.O_WRONLY), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             self.assertEqual(mode, 0o600)
-            self.assertEqual([name for name, _ in posix.calls if name in ("link", "replace", "chmod")], ["link"])
+            self.assertEqual([name for name, _, _ in posix.calls if name in ("link", "replace", "chmod")], ["link"])
             self.assertEqual(output_path.read_bytes(), expected)
-            self.assertEqual(files(), ["payload.json", "record.json"])
+            self.assertEqual(listing(), ["payload.json", "record.json"])
             # An existing bundle is never replaced without --force.
             output_path.write_text("old bundle", encoding="utf-8")
-            with mock.patch.object(records, "os", PosixOs()):
+            with mock.patch.object(files, "os", PosixOs()):
                 code, out, err = run_main(*command)
             self.assertEqual((code, err), (2, "[FAIL] record.json already exists; nothing was replaced "
                                               "(--force replaces it)\n"))
             self.assertEqual(output_path.read_text(encoding="utf-8"), "old bundle")
-            self.assertEqual(files(), ["payload.json", "record.json"])
-            # --force gives the new bundle the old one's mode, then replaces it.
-            old_mode = stat.S_IMODE(os.stat(output_path).st_mode)
-            posix = PosixOs(chmod=lambda name, mode: None, replace=os.replace, link=os.link)
-            with mock.patch.object(records, "os", posix):
+            self.assertEqual(listing(), ["payload.json", "record.json"])
+            # --force gives the new bundle the old one's mode, then replaces
+            # it. Windows reads 0o666 for both files, so the old mode comes
+            # from a stat override (review T4): only keep_mode asks for one.
+            posix = PosixOs(stat=lambda name: os.stat_result((0o100640,) + (0,) * 9),
+                            chmod=lambda name, mode: None, replace=os.replace, link=os.link)
+            with mock.patch.object(files, "os", posix):
                 self.assertEqual(run_main(*command, "--force")[0], 0)
-            moves = [(name, arguments) for name, arguments in posix.calls if name in ("chmod", "replace", "link")]
-            self.assertEqual([name for name, _ in moves], ["chmod", "replace"])
-            self.assertEqual(moves[0][1][1], old_mode)
-            self.assertEqual(Path(moves[0][1][0]), Path(moves[1][1][0]))
+            moves = [(name, arguments) for name, arguments, _ in posix.calls]
+            self.assertEqual([name for name, _ in moves], ["stat", "chmod", "replace"])
+            self.assertEqual(Path(moves[0][1][0]), output_path)
+            self.assertEqual(moves[1][1][1], 0o640)
+            self.assertEqual(Path(moves[1][1][0]), Path(moves[2][1][0]))
             self.assertEqual(output_path.read_bytes(), expected)
-            self.assertEqual(files(), ["payload.json", "record.json"])
+            self.assertEqual(listing(), ["payload.json", "record.json"])
+            # --force to a free name: replaced into place, no mode to keep
+            # (review T3).
+            output_path.unlink()
+            posix = PosixOs(chmod=lambda name, mode: None, replace=os.replace, link=os.link)
+            with mock.patch.object(files, "os", posix):
+                self.assertEqual(run_main(*command, "--force")[0], 0)
+            self.assertEqual([name for name, _, _ in posix.calls], ["replace"])
+            self.assertEqual(output_path.read_bytes(), expected)
+            self.assertEqual(listing(), ["payload.json", "record.json"])
             # A filesystem without hard links (QF-5): the bytes go to a file
-            # created only if the name is free.
-            for number in sorted(records.NO_LINK_ERRNOS):
+            # created only if the name is free, and reach the disk complete
+            # before and after they get the name (review T5 and T7: the
+            # errnos are listed here, not taken from the module).
+            for number in sorted({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP}):
                 def no_links(source, target, number=number):
                     raise OSError(number, os.strerror(number))
+                sizes = []
+
+                def fsync_size(descriptor, sizes=sizes):
+                    sizes.append(os.fstat(descriptor).st_size)
+                    return real_fsync(descriptor)
                 output_path.unlink()
-                with self.subTest(errno=number), mock.patch.object(records, "os", PosixOs(link=no_links)):
+                with self.subTest(errno=number), \
+                        mock.patch.object(files, "os", PosixOs(link=no_links, fsync=fsync_size)):
                     self.assertEqual(run_main(*command)[0], 0)
+                    self.assertEqual(sizes, [len(expected), len(expected)])
                     self.assertEqual(output_path.read_bytes(), expected)
-                    self.assertEqual(files(), ["payload.json", "record.json"])
+                    self.assertEqual(listing(), ["payload.json", "record.json"])
                     code, out, err = run_main(*command)
                     self.assertEqual((code, err), (2, "[FAIL] record.json already exists; nothing was replaced "
                                                       "(--force replaces it)\n"))
                     self.assertEqual(output_path.read_bytes(), expected)
-                    self.assertEqual(files(), ["payload.json", "record.json"])
+                    self.assertEqual(listing(), ["payload.json", "record.json"])
             # A failed write there leaves no partial bundle.
             output_path.unlink()
             fsyncs = []
@@ -1154,23 +1483,38 @@ class PlatformRecordTests(unittest.TestCase):
                 return real_fsync(descriptor)
             def no_hard_links(source, target):
                 raise OSError(errno.EPERM, "no hard links (simulated)")
-            with mock.patch.object(records, "os", PosixOs(link=no_hard_links, fsync=second_fsync_fails)):
+            with mock.patch.object(files, "os", PosixOs(link=no_hard_links, fsync=second_fsync_fails)):
                 code, out, err = run_main(*command)
             self.assertEqual((code, err), (2, "[FAIL] [Errno 28] No space left on device (simulated)\n"))
-            self.assertEqual(files(), ["payload.json"])
+            self.assertEqual(listing(), ["payload.json"])
+            # A partial bundle that cannot be removed is named, and so is the
+            # temporary file (review T7).
+            fsyncs.clear()
+            with mock.patch.object(files, "os", PosixOs(link=no_hard_links, fsync=second_fsync_fails)), \
+                    mock.patch.object(files, "discard", return_value=False):
+                code, out, err = run_main(*command)
+            self.assertEqual(code, 2)
+            self.assertRegex(err, r"\A\[FAIL\] \[Errno 28\] No space left on device \(simulated\); "
+                                  r"the partial file record\.json could not be removed; delete it; "
+                                  r"the temporary file (\.lapisid-[0-9a-f]{32}\.tmp) could not be removed; "
+                                  r"delete it\n\Z")
+            leftover = re.search(r"\.lapisid-[0-9a-f]{32}\.tmp", err).group(0)
+            self.assertEqual(listing(), sorted([leftover, "payload.json", "record.json"]))
+            for name in (leftover, "record.json"):
+                (folder / name).unlink()
             # Any other link error is reported as it is, and nothing stays.
             def io_error(source, target):
                 raise OSError(errno.EIO, "I/O error (simulated)")
-            with mock.patch.object(records, "os", PosixOs(link=io_error)):
+            with mock.patch.object(files, "os", PosixOs(link=io_error)):
                 code, out, err = run_main(*command)
             self.assertEqual((code, err), (2, "[FAIL] [Errno 5] I/O error (simulated)\n"))
-            self.assertEqual(files(), ["payload.json"])
+            self.assertEqual(listing(), ["payload.json"])
 
     # Windows refuses a rename while another process holds the file open
     # without FILE_SHARE_DELETE (an antivirus or indexer read), usually for
     # less than a second: sign tries FILE_RETRIES times in all.
     def test_sign_retries_a_sharing_violation(self):
-        self.assertEqual((records.FILE_RETRIES, records.FILE_RETRY_PAUSE), (10, 0.1))
+        self.assertEqual((files.FILE_RETRIES, files.FILE_RETRY_PAUSE), (10, 0.1))
         real_replace, real_rename, real_unlink = os.replace, os.rename, os.unlink
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
@@ -1183,7 +1527,7 @@ class PlatformRecordTests(unittest.TestCase):
             if os.name == "nt":
                 moves.append(("rename", real_rename, (), False))
             for name, real, force, old_present in moves:
-                for refusals, code in ((records.FILE_RETRIES - 1, 0), (records.FILE_RETRIES, 2)):
+                for refusals, code in ((files.FILE_RETRIES - 1, 0), (files.FILE_RETRIES, 2)):
                     calls, pauses = [], []
 
                     def held_open(source, target, refusals=refusals, calls=calls, real=real):
@@ -1195,12 +1539,12 @@ class PlatformRecordTests(unittest.TestCase):
                         output_path.write_text("old bundle", encoding="utf-8")
                     elif output_path.exists():
                         output_path.unlink()
-                    with self.subTest(move=name, refusals=refusals), mock.patch.object(records.os, name, held_open), \
-                            mock.patch.object(records.time, "sleep", pauses.append):
+                    with self.subTest(move=name, refusals=refusals), mock.patch.object(files.os, name, held_open), \
+                            mock.patch.object(files.time, "sleep", pauses.append):
                         self.assertEqual(run_main(*command, *force)[0], code)
-                        self.assertEqual(len(calls), records.FILE_RETRIES)
+                        self.assertEqual(len(calls), files.FILE_RETRIES)
                         # One pause of FILE_RETRY_PAUSE between two attempts.
-                        self.assertEqual(pauses, [0.1] * (records.FILE_RETRIES - 1))
+                        self.assertEqual(pauses, [0.1] * (files.FILE_RETRIES - 1))
                         if code == 0:
                             self.assertEqual(sorted(os.listdir(folder)), ["payload.json", "record.json"])
                             self.assertEqual(verify_platform_file(output_path, TEST_KEY, TEST_KEY_ID),
@@ -1212,7 +1556,7 @@ class PlatformRecordTests(unittest.TestCase):
                             self.assertEqual(sorted(os.listdir(folder)), ["payload.json"])
             # The temporary file's removal after a failure is retried the same way.
             output_path.write_text("old bundle", encoding="utf-8")
-            for refusals, leftover in ((records.FILE_RETRIES - 1, False), (records.FILE_RETRIES, True)):
+            for refusals, leftover in ((files.FILE_RETRIES - 1, False), (files.FILE_RETRIES, True)):
                 calls = []
 
                 def held_unlink(target, *arguments, refusals=refusals, calls=calls, **keywords):
@@ -1222,12 +1566,12 @@ class PlatformRecordTests(unittest.TestCase):
                             raise PermissionError(13, "held open (simulated)")
                     return real_unlink(target, *arguments, **keywords)
                 with self.subTest(unlink_refusals=refusals), \
-                        mock.patch.object(records.os, "fsync", mock.Mock(side_effect=OSError(28, "disk full"))), \
-                        mock.patch.object(records.os, "unlink", held_unlink), \
-                        mock.patch.object(records.time, "sleep", lambda seconds: None):
+                        mock.patch.object(files.os, "fsync", mock.Mock(side_effect=OSError(28, "disk full"))), \
+                        mock.patch.object(files.os, "unlink", held_unlink), \
+                        mock.patch.object(files.time, "sleep", lambda seconds: None):
                     code, out, err = run_main(*command, "--force")
                 self.assertEqual(code, 2)
-                self.assertEqual(len(calls), records.FILE_RETRIES)
+                self.assertEqual(len(calls), files.FILE_RETRIES)
                 left = sorted(name for name in os.listdir(folder) if name.startswith(".lapisid-"))
                 self.assertEqual(len(left), 1 if leftover else 0)
                 if leftover:

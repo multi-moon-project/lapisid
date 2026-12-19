@@ -1,5 +1,8 @@
 # Machine-generated files and sensitive host inventory must stay outside the repository.
-lab-output/
+# Without a trailing slash, so a file named lab-output (an --output that meant the folder) is ignored too.
+lab-output
+# Temporary files of the owner tools' writer (tools/lapisid_files.py), left only after a failed removal.
+.lapisid-*.tmp
 *.efiesp
 *.raw
 *.pcap

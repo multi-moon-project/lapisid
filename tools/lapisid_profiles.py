@@ -38,14 +38,16 @@ def read_utf8_json(path, error=ValueError):
     a reviewer must never read one value while the tool evaluates another.
     """
     raw = Path(path).read_bytes()
+    # Refusals name the file only: its folder can hold the account name.
+    name = Path(path).name
     if raw.startswith(_WIDE_UNICODE_BOMS) or b"\x00" in raw[:4]:
-        raise error(f"{path}: UTF-16/UTF-32 file refused (Windows PowerShell 5.1 Out-File/'>' "
+        raise error(f"{name}: UTF-16/UTF-32 file refused (Windows PowerShell 5.1 Out-File/'>' "
                     "default); use the collector -OutputPath file unmodified or re-save as UTF-8")
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         # The offending byte is not echoed: it may belong to an identity value.
-        raise error(f"{path}: not valid UTF-8 (byte offset {exc.start})") from None
+        raise error(f"{name}: not valid UTF-8 (byte offset {exc.start})") from None
 
     def unique_keys(pairs):
         keys = [key for key, _ in pairs]
@@ -56,16 +58,16 @@ def read_utf8_json(path, error=ValueError):
     try:
         return json.loads(text, object_pairs_hook=unique_keys)
     except _DuplicateJsonKey:
-        raise error(f"{path}: duplicate JSON object key; refusing ambiguous input") from None
+        raise error(f"{name}: duplicate JSON object key; refusing ambiguous input") from None
     except json.JSONDecodeError as exc:
-        raise error(f"{path}: invalid JSON ({exc.msg}, line {exc.lineno} column {exc.colno})") from None
+        raise error(f"{name}: invalid JSON ({exc.msg}, line {exc.lineno} column {exc.colno})") from None
     except RecursionError:
         # json's decoder recurses per nesting level; pathological depth is refused, not a traceback.
-        raise error(f"{path}: JSON nesting too deep; refusing input") from None
+        raise error(f"{name}: JSON nesting too deep; refusing input") from None
     except ValueError:
         # The decoder's one other ValueError: int() refuses a JSON number with more digits than
         # sys.get_int_max_str_digits() allows (4300 by default). Refused, not a traceback.
-        raise error(f"{path}: JSON number too long; refusing input") from None
+        raise error(f"{name}: JSON number too long; refusing input") from None
 
 
 def json_text(payload):
@@ -238,7 +240,7 @@ def validate_profile(profile):
 def load_profile(path):
     profile = read_utf8_json(path, ProfileError)
     if not isinstance(profile, dict):
-        raise ProfileError(f"{path}: profile must be a JSON object")
+        raise ProfileError(f"{Path(path).name}: profile must be a JSON object")
     validate_profile(profile)
     return profile
 

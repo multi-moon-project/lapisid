@@ -2596,7 +2596,188 @@ Belum ada perbaikan yang diverifikasi gate untuk potongan ini.
 
 ### Langkah berikutnya
 
-1. Selesaikan potongan 2: test di tingkat alat, dokumen §26, lalu gate. Sesudah itu terapkan ke live, commit dan push ke cabang fitur.
+1. Selesaikan potongan 2: test di tingkat alat, dokumen §26, lalu gate. Sesudah itu terapkan ke live, commit dan push ke cabang fitur. **Selesai 2026-12-18**; lihat bagian "Alat pemilik — penulis file bersama ketiga alat" di bawah.
 2. Selesaikan potongan 1 sesudahnya, karena keduanya menyunting `tools/lapisid_platform_records.py`, test-nya dan `docs/18` §24.9. Urutannya: suntingan alat Python, dokumen §27, run 35, review, gate, live, commit dan push.
 3. Hapus cabang `wip/p7c-2026-12-18` hanya sesudah kedua potongan masuk ke cabang fitur.
 4. Lanjutkan urutan `docs/18` §16.7: jalur fatal runtime (D3), stress test word keputusan, dan pemeriksaan urutan assembly untuk toolchain UEFI (LLVM 23.1.7).
+
+## Alat pemilik — penulis file bersama ketiga alat (`tools/lapisid_files.py`) (2026-12-18)
+
+Potongan ini menutup butir terakhir daftar `CHECKPOINT.md` yang tidak menunggu desain baru: penulisan bundle dan pemuat kunci alat CPU (temuan review QT-5 dan QT-8, `docs/18` §24.9). Ketiga alat pemilik kini memakai satu penulis file dan satu pemuat kunci. Rancangan, keputusan, review dan bukti ada di `docs/18` §26. Tidak ada yang menunggu pemilik.
+
+### Ringkasan untuk pemilik (bahasa awam)
+
+- Ketiga alat yang Anda jalankan sendiri kini menyimpan file dengan cara yang sama: alat profil CPU, alat catatan platform, dan alat referensi lab, yang sudah Anda jalankan dengan hasil `[PASS]`. Isinya ditulis dulu ke file sementara, dipastikan sudah tersimpan di disk, dan baru diberi nama akhirnya.
+- Akibatnya, di Windows, bila program macet, disk penuh, atau Anda menekan Ctrl+C, file dengan nama akhir tidak pernah berisi data setengah jadi. Hal yang sama berlaku saat mati listrik, selama disk menjalankan perintah flush (disk biasa melakukannya). Paling buruk, file yang baru dibuat belum ada, atau tertinggal file sementara `.lapisid-<acak>.tmp` yang aman dihapus; jalankan ulang alatnya.
+- Alat profil CPU dulu bisa merusak bundle lama bila `--force` gagal di tengah jalan. Sekarang bundle lama tetap utuh sampai yang baru selesai. Teks bantuan `--force` di alat CPU dan alat platform kini menjelaskan bahwa bundle diganti dengan file baru: link ikut diganti, bukan ditulis-tembus, dan Windows menolak bundle read-only.
+- Baris `[FAIL]` ketiga alat kini hanya menyebut nama file, tidak pernah foldernya, yang bisa memuat nama akun Windows Anda. Ctrl+C pada ketiga alat juga berakhir dengan satu baris `[FAIL]`, bukan traceback Python yang memuat lokasi lengkap file program. Pengecualiannya Ctrl+C di saat paling awal, ketika Python sendiri baru mulai dan alat belum dimuat; saat itu belum ada yang dibaca atau ditulis. Bila Ctrl+C tiba tepat sesudah baris `[PASS]`, baris `[FAIL]` muncul sesudahnya, dan `[PASS]` itu tetap berlaku.
+- Satu pemeriksaan menemukan bahwa versi perantara alat CPU, yang belum pernah Anda jalankan, membuat pesan kegagalan `migrate-v1` dapat memuat potongan isi file input (nama field JSON) bila isi file itu bersarang sangat dalam. Versi yang Anda pakai tidak pernah begitu, dan kini pesan itu kembali satu baris pendek tanpa isi input. Penangan Ctrl+C juga tidak lagi gagal sendiri dalam beberapa keadaan langka, misalnya bila output alat dialirkan ke program lain yang sudah berhenti membaca.
+- Menutup jendela alat berbeda dari Ctrl+C: Windows menghentikan alat seketika, tanpa baris `[FAIL]`, sama seperti mati listrik. File sementara `.lapisid-<acak>.tmp` dapat tertinggal; hapus, lalu jalankan ulang alatnya. Sisa yang berukuran tepat 65 byte berisi kunci baru yang belum pernah dipakai: hapus, jangan dibagikan.
+- Satu pengecualian kecil di alat lab: bila compiler mencetak lokasi dengan nama pendek Windows (misalnya `FIRSTL~1`), nama itu tidak disamarkan.
+- Alat lab kini juga memastikan file tersimpan di disk sebelum memberinya nama. File dibuat dengan mode 0600 (hanya pemilik akun yang dapat membaca) di Linux dan macOS. Di Windows, tempat alat ini berjalan, mode tidak berlaku, dan file mendapat hak akses foldernya seperti sebelumnya.
+- Hasil run alat lab Anda sebelumnya tetap berlaku; `ref-profile.json` dan `ref-signing.hex` tidak perlu dibuat ulang. Bila ingin memastikan, jalankan perintah `verify` di `docs/16` §3; bila lolos, kedua file itu utuh.
+- Tidak ada yang menyentuh BIOS, TPM, disk atau kunci Anda.
+
+### Pemeriksaan sebelum perubahan
+
+- `docs/18` §24.8 dan §24.9: QT-5 (penulisan bundle) dan QT-8 (pemuat kunci) diperbaiki di alat catatan platform, tetapi kelemahan yang sama masih ada di `_write_new_json` dan `load_reference_key` alat CPU.
+- Dependensi dibaca lebih dulu: penulis alat platform (§24.4, verifikasi ronde 2), `_write_new_file` alat lab (§18.6, `docs/16` §3), `read_utf8_json` di `tools/lapisid_profiles.py`, `main` ketiga alat, dan semua test yang menyentuh penulis.
+- Saat kode dipindahkan, satu regresi ditemukan di penulis ronde 2 yang sudah live: `_create_new` kehilangan descriptor bila interupsi tiba tepat saat `os.open` kembali (repro di §26.4).
+
+### Yang diimplementasikan
+
+- **`tools/lapisid_files.py` (baru):**
+  - `write_new_file`: periksa output, buat folder, tulis ke file sementara eksklusif, flush ke disk, jalankan pemeriksaan opsional, lalu beri nama tanpa menimpa, atau ganti dengan `--force`. Pada kegagalan apa pun, termasuk interupsi, file sementara dibersihkan;
+  - `create_new` dengan opener C;
+  - pemuat kunci `read_hex_key`, yang menolak file lebih dari 4096 byte;
+  - `describe`, yang menulis OSError dengan nama file saja.
+- **`tools/lapisid_reference_profiles.py`:** `_write_new_json` dan `load_reference_key` memakai modul bersama. Baris `[FAIL]` memakai `describe` dan membawa catatan file sisa.
+- **`tools/lapisid_platform_records.py`:** penulis dan pemuat kunci dipindahkan ke modul bersama. Perilakunya tetap, kecuali keputusan modul bersama yang kini berlaku untuknya (WR4, WR6, WR7, WR10, WR11, WR12, WR17 sampai WR20) serta penanganan Ctrl+C dan bantuan `--force` (WR14, WR21 sampai WR24).
+- **`tools/lapisid_lab_reference.py`:** `_write_new_file` memanggil modul bersama, jadi file kini di-flush ke disk. Konstanta dan fungsi percobaan ulangnya sendiri dihapus. Baris `[FAIL]`, penolakan bundle yang sudah ada dan baris galat compiler hanya menyebut nama file.
+- **`tools/lapisid_profiles.py`:** keenam penolakan `read_utf8_json` menyebut nama file, tidak lagi path-nya.
+- **`tools/lapisid_diff.py`:** penolakan input menyebut perannya (`baseline`, `active`, `before`, `after`, dan sejak review akhir `profile` serta `output` perintah `fixture`) dan nama file saja (RW-8, FC-3).
+- **`.gitignore`:** `.lapisid-*.tmp` di seluruh repo, dan `lab-output` tanpa garis miring, sehingga file dengan nama itu juga diabaikan (WR17).
+- **Ronde review ulang** (WR14–WR21): Ctrl+C di alat CPU dan alat platform berakhir dengan satu baris `[FAIL]`; build collector alat lab membaca keluaran sebagai UTF-8, menaruh file sementara compiler di folder build, dan menyamarkan folder home; folder sementara yang tidak dapat dipakai punya pesan sendiri; `--output` yang berakhiran pemisah atau `.` ditolak; catatan file sisa dibangun sebelum kegagalan; `ENOSYS` dianggap "tanpa hard link"; teks bantuan `--force` diperbarui.
+- **Ronde review akhir** (WR22, WR23, serta perubahan WR7, WR12, WR14, WR20 dan WR21): ketiga alat memasang penangan Ctrl+C sebagai kode pertamanya, sehingga Ctrl+C saat alat dimuat, saat argumen dibaca, atau sesudah baris terakhir juga berakhir dengan satu baris `[FAIL]`; baris `[FAIL]` membawa catatan file sisa dari rantai error dan tidak menjanjikan penulisan utuh bila file parsial disebut; `lapisid_diff` menyebut peran profil dan output; folder kerja ditulis `'.'`, bukan akar drive.
+- **Ronde perbaikan review akhir** (WR22 dan WR23 diubah, WR24 baru): baris `[FAIL]` tidak lagi membaca error yang sengaja disembunyikan alat, sehingga `migrate-v1` tidak mencetak nama field JSON input; `from __future__` dibuang agar hook benar-benar kode pertama; hook tahan terhadap stdout yang tidak ada atau pembacanya pergi dan terhadap Ctrl+C kedua saat flush, dan barisnya membawa catatan file sisa; `_fail` alat lab mendapat penjagaan stdout yang sama.
+- **Ronde perbaikan kedua** (WR14, WR22 dan WR24 diubah): satu fungsi bersama, `print_fail`, mencetak baris `[FAIL]` penutup `main` dan `_fail` ketiga alat sesudah mem-flush stdout, sehingga Ctrl+C sesudah `[PASS]` `migrate-v1` atau digest `config-digest` berakhir dengan exit 2 juga bila pembaca stdout sudah pergi; hook membentuk barisnya sebelum mencetaknya, sehingga Ctrl+C kedua saat catatan dibaca tidak menelan seluruh baris; docstring hook diperjelas; oracle sweep interupsi membaca rantai error seperti baris `[FAIL]`.
+- **Ronde perbaikan ketiga** (WR22 dan WR24 diubah): bila hook tidak dapat mengalihkan stdout yang gagal di-flush, misalnya karena Ctrl+C kedua, stdout dibuang, sehingga run tetap berakhir dengan exit 2, bukan 120; test kini menjalankan keadaan itu dengan baris yang masih di buffer; dua run collector sintetis mendapat stdin null device dan batas waktu.
+- **Test:** `tests/unit/test_files.py` baru (47 test), serta test ketiga alat, `test_profiles.py` dan `test_differential.py` (rincian di `docs/18` §26.4). Helper `tests/unit/interrupt_probe.py` menjalankan alat dengan satu Ctrl+C tiruan. Ia juga dapat menjalankan alat tanpa stdout, memberi Ctrl+C kedua di setiap langkah hook (flush, pengalihan ke null device, pembacaan catatan, pencetakan baris), atau membuat penulisan gagal dengan catatan file sisa, dan ia melaporkan gangguan yang tidak pernah terjadi. Suite unit kini 311 test.
+- **Dokumen:**
+  - `docs/18` §26 baru, beserta penunjuk di §18.6, §24.4, §24.8 dan §24.9;
+  - `docs/16` §2 dan §3;
+  - `BUILD.md` (Python dan versi gate);
+  - `CHECKPOINT.md`.
+- **Keputusan WR1–WR24** didelegasikan pemilik dan dicatat dengan alasannya di `docs/18` §26.2.
+
+### Bukti
+
+- **Repro ronde pertama** (test baru terhadap kode live `61b3322`):
+  - kedua test baru alat lab gagal (tanpa flush, tanpa pembukaan 0600);
+  - dua test alat CPU gagal: `[PASS]` walau fsync gagal, dan file kunci yang hilang dilaporkan sebagai format yang salah;
+  - simulasi interupsi pada penulis ronde 2 meninggalkan descriptor terbuka dan file sementara yang tidak dapat dihapus.
+- **Repro ronde review:** `test_files.py` terhadap modul sebelum review: 96 test dan subtest gagal. Bukti tersimpan di `lapisid-work/round17/writer-evidence/`.
+- **Mutasi** (`lapisid-work/round17/mutation/`, prediksi ditulis sebelum setiap run; prediksi dan hasil run 33k sampai 33n juga di `lapisid-work/round18/`):
+  - run 33: 64 dari 64 mutan mati, semuanya di test yang diprediksi;
+  - run 33b (bukti celah): F-K4 (path lengkap di pesan kunci) bertahan pada test sebelum pengetatan;
+  - run 33c: delapan mutan opener dan pembersihan mati lagi sesudah kasus interupsi ujung-ke-ujung ditambahkan;
+  - run 33d (sesudah perbaikan review): dari 114 mutan, 113 sesuai prediksi. Empat yang bertahan sudah diprediksi ekuivalen. F-C3 (`..` lolos pemeriksaan nama) bertahan padahal diprediksi mati, karena di Windows aturan titik di akhir nama juga menolak `..`. Test POSIX baru menutup celah itu;
+  - run 33e: F-C3 dan F-C1 diulang dengan prediksi baru, dan keduanya mati sesuai prediksi;
+  - run 33f (celah review ulang): 12 mutan, semuanya persis sesuai prediksi; F-N6 dan F-N8 bertahan sebagai ekuivalen;
+  - run 33g (perbaikan RW-1 sampai RW-8): 43 mutan, 41 mati dan 42 sesuai prediksi. G28 bertahan sesuai prediksi ekuivalen. G13 (build tidak memindahkan TMPDIR) bertahan padahal diprediksi mati: test menaruh program di folder temp yang sama dengan yang diwarisi. Test lama juga meloloskan mutan TMP dan TEMP. Test-nya diperbaiki;
+  - run 33h: G13, varian TMP dan TEMP, serta dua kontrol, dijalankan dengan dan tanpa TMPDIR. 5 dari 5 mati sesuai prediksi di kedua environment;
+  - run 33i (perbaikan review akhir): 43 mutan; 40 mati, semuanya di test yang diprediksi. Tiga, H4R, H4P dan H4L (hook tanpa flush stdout), bertahan padahal diprediksi mati: Python sudah mem-flush stdout sebelum memanggil hook bila alat dijalankan sebagai file skrip. Test kini juga menjalankan alat dari `python -c`;
+  - run 33j: H4R, H4P dan H4L diulang atas test baru; 3 dari 3 mati sesuai prediksi;
+  - run 33k (perbaikan review perbaikan): 18 mutan; 17 sesuai prediksi, yaitu 16 mati persis oleh test yang diprediksi dan H10 (pemeriksaan `None` hook) bertahan sebagai ekuivalen. N13 (tanpa penjaga rantai berputar) mati oleh batas waktu runner, bukan oleh test yang dinamai: test-nya menjalankan penelusuran di thread yang terus berputar dan memperlambat test berikutnya. Test kini memakai proses anak dengan batas waktu;
+  - run 33l: N11 dan N13 diulang atas test baru; 2 dari 2 mati sesuai prediksi;
+  - run 33m (perbaikan review perbaikan kedua): 14 mutan, masing-masing dengan prediksi atas test baru dan atas test lama. Atas test baru 13 mati persis oleh test yang diprediksi, dan M10E bertahan sesuai prediksi ekuivalen. Atas test lama 6 mati dan 8 bertahan, juga persis sesuai prediksi: tujuh celah test yang kini ditutup, dan M10E;
+  - run 33n: M4N (flush hook dipindah ke fungsi bersarang tanpa penjaga Ctrl+C kedua) mati atas test baru dan bertahan atas test lama, karena gangguan probe lama hanya terpasang untuk pemanggil langsung; kontrolnya, M4NC, bertahan di keduanya sebagai ekuivalen. Semuanya sesuai prediksi;
+  - run 33m dan 33n diulang atas pohon akhir, sesudah oracle sweep diubah: setiap mutan mendapat status dan set pembunuh yang sama;
+  - eksperimen oracle sweep: dua mutan yang menaruh catatan file sisa di konteks tersembunyi lolos sweep dengan oracle lama dan gagal dengan oracle baru, dan kode asli lulus dengan keduanya. Keenam hasil sesuai prediksi;
+  - run 33o (perbaikan review perbaikan ketiga): O1 mengembalikan pengalihan yang tidak terlaksana ke keadaan sebelum WZ-C-1, O2 juga membuang output sesudah Ctrl+C kedua yang memotong flush itu sendiri. O1 mati atas test baru persis oleh test yang diprediksi dan bertahan atas test lama, sesuai prediksi. O2 meleset: diprediksi mati, tetapi bertahan, karena menjadikan `sys.stdout` `None` tidak membuang output tertunda; Python tetap menulisnya saat menutup stream asli di finalisasi. O2 ternyata ekuivalen secara perilaku.
+- **Repro ronde review ulang:** setiap perbaikan RW dan RR-T dikembalikan sebagai mutan di run 33f dan 33g. G13 bertahan di run 33g karena celah test, dan mati di run 33h sesudah test-nya diperbaiki. Test dekode compiler juga dijalankan terhadap bentuk lama (`text=True`): 2 error dan 1 kegagalan.
+- **Repro ronde review akhir:** test baru terhadap alat sebelum perbaikan: 25 kegagalan dan 6 error dari 274 test. Ctrl+C di luar bagian utama alat lama berakhir dengan exit 130 dan traceback 19 sampai 45 baris, 3 sampai 12 di antaranya menyebut folder akun. Bukti di `lapisid-work/round17/writer-evidence/finalreview-repro/`.
+- **Repro ronde perbaikan review akhir:** test baru terhadap alat sebelum perbaikan (commit stage `3b66b96`): 9 test gagal (17 kegagalan termasuk subtest, dan 1 error). Baris `[FAIL]` `migrate-v1` membawa catatan encoder json yang menyebut nama field JSON input; stdout yang tidak ada (`None`) atau Ctrl+C kedua berakhir dengan "Error in sys.excepthook"; pipe stdout tanpa pembaca berakhir dengan exit 120; Ctrl+C saat handler mencetak baris `[FAIL]` menghilangkan catatan file sisa. Bukti di `lapisid-work/round18/repro_fix/`.
+- **Repro ronde perbaikan kedua:** test baru terhadap alat ronde sebelumnya (commit stage `80f136e`): 5 dari 233 test gagal. Ctrl+C kedua saat hook membaca catatan berakhir tanpa baris `[FAIL]`, dan baris `[FAIL]` `main` tampil sebelum baris stdout; dengan pembaca stdout yang sudah pergi, run berakhir dengan exit 120. Bukti di `lapisid-work/round18/repro_fy/`. Pohon repro ronde sebelumnya kini memakai `test_files.py` commit `80f136e`, bukan versi antara, dan memberi angka yang sama.
+- **Repro ronde perbaikan ketiga:** test baru terhadap alat ronde perbaikan kedua (commit stage `80e8a8d`): 3 dari 233 test gagal, yaitu test hook ketiga alat, masing-masing dengan exit 120. Bukti di `lapisid-work/round18/repro_wz/`.
+- **Privasi.** Semua test memakai data sintetis dan kunci test publik. Agen tidak menjalankan alat pada data nyata dan tidak membaca `lab-output/`.
+
+### Review adversarial dan perbaikannya (2026-12-18)
+
+Review pertama memakai tiga reviewer (kode; test dan mutasi; dokumen), masing-masing dengan verifikator. Hasilnya 46 temuan: 1 sedang, 19 rendah, 26 info. Satu dibantah, dan tidak ada yang berat. Rinciannya di `docs/18` §26.6. Yang terpenting:
+
+- Ringkasan untuk pemilik menyatakan pesan error tidak lagi mencetak path lengkap. Itu keliru: OSError, penolakan bundle alat lab dan baris galat compiler masih memuatnya. Kini baris `[FAIL]` ketiga alat hanya menyebut nama file.
+- Di filesystem POSIX tanpa hard link, Ctrl+C pada saat yang tepat meninggalkan file kosong dengan nama akhir. Kini fallback itu menghapus file akhirnya sendiri.
+- Ctrl+C saat file sementara dihapus keluar tanpa catatan file sisa. Nama sementara yang kebetulan sudah dipakai dilaporkan sebagai output yang sudah ada, lalu file orang lain itu dihapus. Keduanya diperbaiki.
+- Di Windows, nama perangkat seperti `NUL`, nama berakhiran titik atau spasi, dan karakter terlarang lolos pemeriksaan output. Kini ditolak sebelum apa pun dibuat.
+- Pemuat kunci membaca file tanpa batas. Kini file lebih dari 4096 byte ditolak.
+- Test kini memaku `--force` dengan mode lama, errno tanpa hard link, urutan flush di fallback, dan folder bertingkat. Dokumen diperbaiki sesuai temuan DOC-01 sampai DOC-20, kecuali DOC-10 yang dibantah.
+
+### Review ulang dan perbaikannya (2026-12-18)
+
+Review ulang atas ronde perbaikan memakai dua reviewer (kode; test dan mutasi), masing-masing dengan verifikator. Hasilnya 15 temuan: 7 rendah dan 8 info, tidak ada yang dibantah dan tidak ada yang berat. Rinciannya di `docs/18` §26.6. Yang terpenting:
+
+- Ctrl+C pada alat CPU dan alat platform masih berakhir dengan traceback, yang memuat lokasi lengkap file program (RW-1). Kini satu baris `[FAIL]`, termasuk nama file sisa bila ada.
+- Build collector alat lab membaca keluaran compiler dengan code page Windows. Huruf seperti `Ł` di nama akun menghentikan pembacanya dengan traceback, dan `é` lolos dari penyamaran path (RW-2). Kini UTF-8 dengan penggantian, dan folder home disamarkan.
+- `--output lab-output/` menulis bundle sebagai file `lab-output` di akar repo bila folder itu belum ada, dan file itu tidak diabaikan Git (RW-4). Kini nama seperti itu ditolak, dan pola `.gitignore` juga mencakup file.
+- Prediksi run 33d menyebut F-N4 ekuivalen. Itu salah: nama seperti `x:out.json` lolos `ntpath.isreserved` di Python 3.14, sehingga hanya pemeriksaan karakter modul yang menolaknya (RR-T1). Celahnya ditutup test baru dan dibuktikan di run 33f.
+- Test tambahan menutup `FileExistsError` dari pemeriksaan, `--force` ke file read-only, batas kunci dengan BOM, dan jendela keluar blok `with` (RR-T2 sampai RR-T5).
+
+### Review akhir dan perbaikannya (2026-12-18)
+
+Review akhir atas ronde review ulang memakai tiga reviewer (kode; test dan mutasi; dokumen), masing-masing dengan verifikator. Hasilnya 31 temuan: 15 rendah dan 16 info. Tidak ada yang dibantah dan tidak ada yang berat. Rinciannya di `docs/18` §26.6. Yang terpenting:
+
+- Ctrl+C di luar bagian utama alat CPU dan alat platform, yaitu saat alat dimuat, saat argumen dibaca, atau tepat sesudah baris `[PASS]`, masih berakhir dengan traceback yang menyebut folder akun (FC-1). Pada run `sign` biasa bagian itu lebih lama daripada bagian yang sudah ditangani. Kini ketiga alat memasang penangan Ctrl+C sebagai kode pertamanya (WR22), dan dokumen yang menjanjikan sebaliknya diperbaiki (FD-1).
+- Di filesystem POSIX tanpa hard link, Ctrl+C pada saat tertentu menyembunyikan catatan file parsial, dan baris `[FAIL]` menyatakan output selalu ditulis utuh (FC-2). Kini baris `[FAIL]` membawa catatan dari rantai error, dan tidak menjanjikan penulisan utuh bila file parsial disebut (WR23).
+- `lapisid_diff` mencetak path profil seperti diketik (FC-3), dan folder kerja `.` disebut akar drive (FC-4). Keduanya diperbaiki.
+- Enam celah test ditutup (FT-1 sampai FT-6): test akar share yang gagal di POSIX, escape pola folder home, pemeriksaan "file sudah hilang" di fallback, cakupan pesan folder sementara, urutan redaksi lalu pemotongan, dan catatan bukti mutasi.
+- Sembilan belas temuan dokumen diperbaiki (FD-1 sampai FD-19), di antaranya jumlah penolakan pembaca JSON yang salah, klaim tentang run 33g, dan README bukti yang belum diperbarui.
+- Repro dan mutasi: lihat "Bukti" di atas (run 33i dan 33j).
+
+### Review perbaikan review akhir dan perbaikannya (2026-12-18)
+
+Review atas ronde review akhir memakai dua reviewer (kode; test dan mutasi), masing-masing dengan verifikator. Hasilnya 18 temuan: 1 sedang, 7 rendah dan 10 info. Tidak ada yang dibantah, dan FX-T-3 hanya dikonfirmasi sebagian. Rinciannya di `docs/18` §26.6. Yang terpenting:
+
+- `exception_notes` membaca konteks yang disembunyikan `raise ... from None`. Akibatnya baris `[FAIL]` `migrate-v1` atas payload bersarang dalam membawa catatan encoder json, sampai 9.303 nama field JSON dalam satu baris 333 KB (FX-C-1). Kini catatan mengikuti rantai seperti traceback, dan konteks tersembunyi tetap tersembunyi (WR23).
+- Hook Ctrl+C gagal sendiri bila stdout tidak ada (`None`) atau bila Ctrl+C kedua jatuh di flush-nya, dan berakhir dengan "Error in sys.excepthook" serta traceback yang menyebut folder (FX-C-2, FX-C-3). Pipe stdout tanpa pembaca berakhir dengan exit 120 (FX-C-7). Kini flush dan pencetakan dijaga terpisah, dan stdout yang gagal di-flush diarahkan ke null device (WR24). Penjagaan itu semula hanya ada di hook dan `_fail` alat lab; baris `[FAIL]` `main` alat CPU dan platform baru mendapatkannya di ronde perbaikan kedua (FY-C-1). Baris hook juga membawa catatan file sisa dari rantai, sehingga Ctrl+C saat handler mencetak baris `[FAIL]` tidak menghilangkannya (FX-T-6).
+- `from __future__ import annotations` berjalan sebelum hook; import itu dibuang (FX-C-4).
+- Celah test: letak hook sebelum import pustaka standar (FX-T-1, sedang), `__name__ == "__main__"` (FX-T-5), urutan catatan file parsial (FX-T-4), dan test yang dapat menggantung gate (FX-T-7). Semuanya kini diuji, termasuk struktur hook lewat AST, dan probe tidak lagi gagal palsu pada path non-ASCII atau `FORCE_COLOR` (FX-T-2).
+- Yang tidak diubah dan dicatat: `lapisid_diff` dan `lapisid_profiles` tanpa hook (FX-C-5, sudah ada sebelumnya), `PYTHONINSPECT` dan callback `atexit` (FX-C-6), pembaca stderr yang pergi (FX-C-7), dan bentuk nama kosong atau `C:` di `describe` (FX-C-8).
+- Repro dan mutasi: lihat "Bukti" di atas (run 33k dan 33l).
+
+### Review perbaikan kedua dan perbaikannya (2026-12-18)
+
+Review atas ronde perbaikan review akhir memakai tiga reviewer (kode; test dan mutasi; dokumen), masing-masing dengan verifikator. Hasilnya 28 temuan: 6 rendah dan 22 info. Tidak ada yang dibantah dan tidak ada yang berat; FY-D-11 dan FY-D-15 hanya dikonfirmasi sebagian. Rinciannya di `docs/18` §26.6. Yang terpenting:
+
+- Ringkasan untuk pemilik menyatakan Ctrl+C tetap berakhir dengan satu baris `[FAIL]` saat jendela atau program penerima output sudah ditutup. Itu keliru: menutup jendela menghentikan alat seketika tanpa penangannya, dan pembaca stderr yang pergi membuat baris itu tidak dapat ditulis (FY-D-1). Ringkasan itu juga tidak menyebut bahwa celah nama field JSON hanya ada di versi perantara yang belum pernah dijalankan pemilik (FY-D-2). Keduanya diperbaiki.
+- Penjagaan stdout WR24 hanya ada di hook dan `_fail` alat lab. Ctrl+C yang ditangkap `main` alat CPU atau platform sesudah baris stdout, dengan pembaca stdout yang sudah pergi, masih berakhir dengan exit 120 (FY-C-1). Kini ketiga alat memakai satu fungsi, `print_fail`.
+- Ctrl+C kedua saat hook membentuk barisnya menelan baris itu (FY-C-2). Kini baris dibentuk lebih dulu, dengan baris tetap sebagai cadangan.
+- Celah test: Ctrl+C kedua saat hook mencetak barisnya atau saat descriptor stdout diminta (FY-T-1), gangguan probe yang dapat diam-diam tidak terjadi (FY-T-2), penutupan descriptor null device (FY-T-3), rantai berputar yang tidak kembali ke exception awal (FY-T-4), test import yang gagal palsu bila Python memasang hook sendiri (FY-T-5), dan run CLI tanpa batas waktu (FY-T-6). Semuanya ditutup, dan oracle sweep kini membaca rantai seperti baris `[FAIL]` (FY-D-19).
+- Sembilan belas temuan dokumen diperbaiki (FY-D-1 sampai FY-D-19), di antaranya pencatatan run ulang 33i, lokasi hasil run 33k dan 33l, dan waktu N13 yang belum tersimpan.
+- Repro dan mutasi: lihat "Bukti" di atas (run 33m, 33n dan eksperimen oracle).
+
+### Review perbaikan ketiga dan perbaikannya (2026-12-18)
+
+Review atas ronde perbaikan kedua memakai dua reviewer (kode dan test; klaim dokumen), masing-masing dengan verifikator. Hasilnya 10 temuan: 4 rendah dan 6 info. Tidak ada yang dibantah dan tidak ada yang berat. Rinciannya di `docs/18` §26.6, dengan nomor WZ-…. Yang terpenting:
+
+- Ctrl+C kedua yang tiba saat hook mengalihkan stdout yang pembacanya sudah pergi masih berakhir dengan exit 120 dan pesan Python, padahal dokumen menjanjikan exit 2 (WZ-C-1). Kini hook membuang stdout itu, sehingga run berakhir dengan exit 2.
+- Test gangguan itu menjalankan keadaan yang tidak dapat terjadi, karena flush tanpa isi tidak pernah gagal (WZ-T-1). Kini test juga menjalankan keadaan nyatanya, dengan baris di buffer.
+- Dua run collector sintetis dapat menggantung gate bila collector macet (WZ-T-2); kini keduanya punya stdin null device dan batas waktu.
+- Enam temuan dokumen diperbaiki (WZ-D-1 sampai WZ-D-6), di antaranya FY-T-5 yang disebut tanpa mutan padahal H7B ada, dan kalimat "setiap baris `[FAIL]`" yang tidak mencakup baris hook.
+- Repro dan mutasi: lihat "Bukti" di atas (run 33o).
+
+### Risiko dan belum diimplementasikan
+
+- Tidak ada fsync folder sesudah rename di POSIX, dan tidak ada write-through di Windows (WR9). Sesudah mati listrik nama baru dapat hilang, tetapi file setengah jadi tidak pernah muncul dengan nama akhir, kecuali di fallback POSIX tanpa hard link.
+- Di fallback POSIX tanpa hard link (FAT, exFAT, sebagian share jaringan), penghentian paksa atau mati listrik di tengah penulisan dapat meninggalkan file setengah jadi dengan nama akhir; `verify` menolaknya.
+- Gate hanya menjalankan Python 3.14. Cabang Python 3.11 dan 3.12 pemeriksaan nama Windows tidak pernah dijalankan, dan mutan S13 (`bytes.fromhex` atas bytes) hanya terlihat di 3.11 sampai 3.13 (T16).
+- `tools/lapisid_profiles.py validate` mencetak path seperti diketik (WR10).
+- Ctrl+C kedua dalam mikrodetik sesudah yang pertama dapat meninggalkan file sementara, atau di fallback POSIX file parsial, tanpa catatan (WR18). Sweep interupsi hanya menyuntikkan satu interupsi per run.
+- Ctrl+C saat Python sendiri baru mulai, sebelum alat memasang penangannya, dapat berakhir dengan traceback (WR22). Saat itu belum ada yang dibaca atau ditulis. Ctrl+C kedua di luar blok `try` hook, `PYTHONINSPECT=1` tanpa `-I`, dan Ctrl+C saat callback `atexit` juga masih dapat berakhir dengan traceback (FX-C-3, FX-C-6). Ctrl+C kedua saat hook mencetak barisnya berakhir dengan exit 2, tetapi baris itu dapat hilang. Ctrl+C kedua yang memotong flush hook itu sendiri membiarkan output tertunda untuk Python; bila pembacanya pergi sesudahnya, exit 120.
+- Bila pembaca stderr sudah pergi, baris `[FAIL]` tidak dapat ditulis dan Python keluar dengan exit 120 (FX-C-7). Menutup jendela alat menghentikannya seketika, tanpa baris `[FAIL]`, dan file sementara dapat tertinggal (FY-D-1).
+- Hook `_interrupted` memegang salinan penjagaan stdout `print_fail`, karena ia berjalan sebelum modul bersama dimuat; kedua salinan sengaja berbeda, dan menyamakannya akan mengembalikan celah yang sudah ditutup.
+- `lapisid_diff.py` dan `lapisid_profiles.py` belum memasang penangan Ctrl+C (FX-C-5).
+- `--output` di bawah folder bernama perangkat di Windows (misalnya `x/NUL/out.json`) berakhir dengan pesan yang menyebut file sementara yang tidak pernah ada. Tidak ada yang dibuat.
+- Baris sukses `lapisid_diff.py fixture` menyebut output seperti diketik; alat itu hanya dipakai untuk fixture repo.
+- Penyamaran folder home di baris galat compiler tidak mengenali nama pendek 8.3 (WR15).
+- Di alat lab, pesan penolakan output yang tidak menamai file menyebut `--output`, walau alat lab tidak punya opsi itu. Pesan itu hanya muncul bila folder dibuat dengan nama output di tengah run.
+- Klaim tentang interupsi berlaku untuk CPython, yang menjalankan `open()` dan `os.open` sebagai kode C.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja potongan ini (salinan live `6a3cf86` ditambah perubahan ini; commit stage terakhir `4611c62`), pada pohon akhir, dengan clang di PATH:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` | 311 test, OK, tidak ada yang dilewati (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+| `python tools/lapisid_platform_records.py verify tests/fixtures/platform-record.lab.json --key-file tests/fixtures/cpu-reference-signing.lab.hex --key-id lab-platform-signer-v1` | PASS: 6 Signature XSDT, 4 fungsi PCI, validasi x2APIC 4 LP (exit 0) |
+
+REQUIRE native tetap 4257, karena potongan ini tidak mengubah `test_native.c`. Python 3.14.3. Scan privasi atas 4156 baris yang ditambahkan ke repo: nol UUID, MAC, alamat email dan hostname; tidak ada hex 24 digit atau lebih.
+
+Di repo live, sesudah penyalinan (ke-14 file identik byte demi byte dengan pohon akhir), kedelapan perintah yang sama diulang dengan hasil identik: 311 test OK tanpa yang dilewati, `PASS_NEGATIVE_CONTROLS`, native Clang, GCC dan target MSVC PASS, `compile-check` tanpa output, serta kedua fixture PASS. Cadangan file live lama ada di `lapisid-work/live_backup_44`, dengan `SHA256SUMS`.
