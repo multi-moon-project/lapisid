@@ -129,6 +129,8 @@ build() {
         "$ROOT/src/cpu/msr_policy/msr_policy.c" \
         "$ROOT/src/cpu/reference_profile/reference_profile.c" \
         "$ROOT/src/firmware/smbios/smbios_table_builder.c" \
+        "$ROOT/src/firmware/smbios/firmware_identity.c" \
+        "$ROOT/src/crypto/sha256/sha256.c" \
         "$ROOT/src/firmware/acpi/madt.c" \
         "$ROOT/src/firmware/acpi/acpi_tables.c" \
         "$ROOT/src/firmware/platform_record/platform_record.c" \

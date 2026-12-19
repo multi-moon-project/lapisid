@@ -12,9 +12,10 @@ record, which is host-private, and signs it locally with a key outside Git.
 
 HMAC is symmetric: whoever can read the key can sign any record. A verified
 MAC says that the key holder signed the payload, and nothing about how the
-runtime receives a record (docs/18 section 24, Q15). C judges two parts of a
-record (src/firmware/platform_record/platform_record.h); this tool checks the
-whole format.
+runtime receives a record (docs/18 section 24, Q15). C judges the XSDT
+Signatures, the rule (g) LP count and its coverage, and the firmware digest
+of a record (src/firmware/platform_record/platform_record.h, docs/18 sections
+24 and 27); this tool checks the whole format.
 
 firmware.firmware_sha256 is the SMBIOS type 0 digest of docs/16 section 1:
 SHA-256 over b"LAPISID-FIRMWARE-SMBIOS0-V1\x00" and the Vendor, BIOS Version
@@ -122,13 +123,16 @@ CONFIG_KEYS = ("firmware", "acpi", "root_bridges", "pnp0c02", "non_ram",
                "pci_functions", "hotplug_ports", "tunnel_hosts")
 # What a rule (g) attestation stands for: the configuration the digest
 # covers and the CPU the validation ran on (docs/18 section 24, Q18 and
-# Q21). lapisid_vmcb_check_launch compares only the acpi part with the
-# evidence, and format v1 binds no CPU. A host-private record carries no
-# attestation until C compares every part, so that a changed platform cannot
-# inherit one; the commit that lands the last comparison updates
-# C_COMPARED_PARTS.
+# Q21). lapisid_vmcb_check_launch compares the acpi part (the XSDT
+# Signatures, docs/18 section 24) and the firmware part (the firmware
+# digest, section 27) with the evidence, and format v1 binds no CPU. A
+# host-private record carries no attestation until C compares every part,
+# so that a changed platform cannot inherit one. C_COMPARED_PARTS mirrors
+# LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED in
+# src/firmware/platform_record/platform_record.h: each commit that lands a
+# comparison adds its part to both.
 ATTESTED_PARTS = frozenset(CONFIG_KEYS) | {"cpu"}
-C_COMPARED_PARTS = frozenset({"acpi"})
+C_COMPARED_PARTS = frozenset({"acpi", "firmware"})
 # The IOMMU descriptions the step-10 denylist refuses (acpi_tables.c
 # iommu_signatures). Rule (g) is the validation of x2APIC mode without one.
 IOMMU_SIGNATURES = frozenset({"IVRS", "DMAR", "IORT", "RIMT", "IOVT", "VIOT"})

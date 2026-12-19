@@ -4,12 +4,15 @@
 /* lapisid_acpi_snapshot and LAPISID_ACPI_TABLE_MAX; lapisid_status and
  * LAPISID_LP_MAX_COUNT come through vmm/core/lp_state.h. */
 #include "../acpi/acpi_tables.h"
+/* LAPISID_SHA256_DIGEST_SIZE. */
+#include "../../crypto/sha256/sha256.h"
 
-/* The owner-signed platform record (docs/18 R2, R13 and section 24), the
- * part of it that C judges: the Signatures of the tables the firmware's
- * XSDT names, in XSDT order, and the LP count that a native validation of
- * x2APIC mode without an IOMMU description covered (rule (g), docs/18
- * section 16.3).
+/* The owner-signed platform record (docs/18 R2, R13 and sections 24 and
+ * 27), the part of it that C judges: the Signatures of the tables the
+ * firmware's XSDT names, in XSDT order; the LP count that a native
+ * validation of x2APIC mode without an IOMMU description covered (rule
+ * (g), docs/18 section 16.3); the firmware digest of docs/16 section 1; and
+ * the parts of the record that the (g) attestation covers.
  *
  * The owner collects the whole record (firmware identity, the _CRS windows
  * of each root bridge, the PNP0C02 resources, the non-RAM ranges of the
@@ -17,7 +20,8 @@
  * hot-plug ports and USB4/Thunderbolt hosts allowed, and the (g)
  * attestation) and signs it locally (tools/lapisid_platform_records.py,
  * schemas/platform-record.schema.json). C compares none of that yet but
- * the two values below (docs/18 section 24).
+ * the XSDT Signatures, the (g) LP count and the firmware digest (docs/18
+ * sections 24 and 27).
  *
  * The platform layer (not built yet; docs/18 section 24.6) must
  * authenticate the record and decode this part of it before
@@ -37,17 +41,51 @@
 #define LAPISID_PLATFORM_RECORD_XSDT_MAX LAPISID_ACPI_TABLE_MAX
 #define LAPISID_PLATFORM_RECORD_INDEX_NONE UINT32_MAX
 
+/* The parts of a record that a rule (g) attestation can cover, one bit
+ * each: the payload members the configuration digest covers, in the order
+ * of CONFIG_KEYS in tools/lapisid_platform_records.py, then the CPU the
+ * validation ran on (ATTESTED_PARTS there). */
+#define LAPISID_PLATFORM_RECORD_PART_FIRMWARE 0x001u
+#define LAPISID_PLATFORM_RECORD_PART_ACPI 0x002u
+#define LAPISID_PLATFORM_RECORD_PART_ROOT_BRIDGES 0x004u
+#define LAPISID_PLATFORM_RECORD_PART_PNP0C02 0x008u
+#define LAPISID_PLATFORM_RECORD_PART_NON_RAM 0x010u
+#define LAPISID_PLATFORM_RECORD_PART_PCI_FUNCTIONS 0x020u
+#define LAPISID_PLATFORM_RECORD_PART_HOTPLUG_PORTS 0x040u
+#define LAPISID_PLATFORM_RECORD_PART_TUNNEL_HOSTS 0x080u
+#define LAPISID_PLATFORM_RECORD_PART_CPU 0x100u
+#define LAPISID_PLATFORM_RECORD_PARTS_ALL 0x1ffu
+/* The parts lapisid_vmcb_check_launch compares with the evidence: the XSDT
+ * Signatures (docs/18 section 24) and the firmware digest (section 27). Its
+ * step 11 refuses an attestation that covers any other part, so that a
+ * changed platform cannot inherit one; each commit that lands a comparison
+ * adds its part here and to C_COMPARED_PARTS in
+ * tools/lapisid_platform_records.py. */
+#define LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED \
+    (LAPISID_PLATFORM_RECORD_PART_FIRMWARE | LAPISID_PLATFORM_RECORD_PART_ACPI)
+
 /* xsdt_signatures[k] holds the Signature of the table the (k + 1)-th
  * nonzero XSDT entry names, which is snapshot table k + 1 (acpi_tables.h),
  * for k below xsdt_signature_count, 1..LAPISID_PLATFORM_RECORD_XSDT_MAX;
  * every byte of the slots from xsdt_signature_count on is 0, so that a
  * record has one form in memory. x2apic_validated_lp_count is 0 when no
  * rule (g) validation is recorded, and otherwise the LP count the
- * validation covered, 1..LAPISID_LP_MAX_COUNT. 1032 bytes, no padding. */
+ * validation covered, 1..LAPISID_LP_MAX_COUNT. firmware_sha256 is the
+ * payload's firmware.firmware_sha256 as 32 bytes in order, which
+ * lapisid_vmcb_check_launch step 8 compares with the digest of the SMBIOS
+ * snapshot (firmware_identity.h). attested_parts holds the PART bits of
+ * what the (g) attestation covers: 0 exactly when x2apic_validated_lp_count
+ * is 0. Format v1 signs no coverage list, and its attestation covers every
+ * part, so its decoder writes LAPISID_PLATFORM_RECORD_PARTS_ALL for a
+ * record with an x2apic_validation and 0 for one without (docs/18 section
+ * 27.6). 1068 bytes, no padding: xsdt_signatures at 8, firmware_sha256 at
+ * 1032 and attested_parts at 1064. */
 typedef struct {
     uint32_t xsdt_signature_count;
     uint32_t x2apic_validated_lp_count;
     uint8_t xsdt_signatures[LAPISID_PLATFORM_RECORD_XSDT_MAX][4];
+    uint8_t firmware_sha256[LAPISID_SHA256_DIGEST_SIZE];
+    uint32_t attested_parts;
 } lapisid_platform_record;
 
 typedef enum {
@@ -77,11 +115,16 @@ typedef struct {
  * first of: record is NULL; xsdt_signature_count is 0 or above
  * LAPISID_PLATFORM_RECORD_XSDT_MAX; x2apic_validated_lp_count is above
  * LAPISID_LP_MAX_COUNT; a byte of a slot from xsdt_signature_count on is
- * not 0 (slots in order, then bytes). The names in the used slots are not
- * judged: a name that is no valid Signature, "FACS", "S3PT" or four zero
- * bytes never equals a table that lapisid_acpi_snapshot_check accepts, so
+ * not 0 (slots in order, then bytes); attested_parts has a bit outside
+ * LAPISID_PLATFORM_RECORD_PARTS_ALL; attested_parts is 0 while
+ * x2apic_validated_lp_count is not, or not 0 while it is. The names in the
+ * used slots are not judged: a name that is no valid Signature, "FACS",
+ * "S3PT" or four zero bytes never equals a table that
+ * lapisid_acpi_snapshot_check accepts, so
  * lapisid_platform_record_check_xsdt never returns OK for a record that
- * holds one (XSDT_SIGNATURE when the snapshot and the count pass). Reads
+ * holds one (XSDT_SIGNATURE when the snapshot and the count pass). Nor is
+ * firmware_sha256: every 32 bytes are a digest, and a value no table gives
+ * (all zero, as in a synthetic record) fails the comparison itself. Reads
  * only *record and writes nothing.
  */
 lapisid_status lapisid_platform_record_validate(

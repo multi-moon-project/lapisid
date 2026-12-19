@@ -376,7 +376,9 @@ lapisid_status lapisid_vmcb_check_launch(
         evidence->acpi == (const lapisid_acpi_snapshot *)0 ||
         evidence->acpi->rsdp == (const uint8_t *)0 ||
         evidence->acpi->tables == (const lapisid_acpi_table *)0 ||
-        evidence->platform_record == (const lapisid_platform_record *)0)
+        evidence->platform_record == (const lapisid_platform_record *)0 ||
+        evidence->smbios == (const lapisid_smbios_snapshot *)0 ||
+        evidence->smbios->table == (const uint8_t *)0)
         return launch_refused(group, unknown,
                               LAPISID_STATUS_INVALID_ARGUMENT);
     if (!capability_is_usable(capability))
@@ -416,8 +418,9 @@ lapisid_status lapisid_vmcb_check_launch(
         return launch_refused(group, unknown,
                               LAPISID_STATUS_AUDIT_REQUIRED);
     /* The platform evidence, recomputed from the captures rather than
-     * trusted: the gate's capability, the ACPI tables, the firmware's LP
-     * lists, the memory type map and the memory zones. */
+     * trusted: the gate's capability, the firmware identity, the ACPI
+     * tables, the firmware's LP lists, the memory type map and the memory
+     * zones. */
     status = lapisid_svm_capability_evaluate(evidence->profile,
         evidence->svm_captures, logical_processor_count, &derived,
         &gate_report);
@@ -427,6 +430,22 @@ lapisid_status lapisid_vmcb_check_launch(
     if (!capability_equal(&derived, capability))
         return launch_refused(group, unknown,
                               LAPISID_STATUS_AUDIT_REQUIRED);
+    /* The firmware the record and the profile were signed for: the SMBIOS
+     * type 0 strings of the snapshot give the record's digest, and the
+     * profile names the same one (docs/16 section 1, docs/18 section 27).
+     * First in step 8, as it needs no other evidence. The platform's, not
+     * one LP's. */
+    status = lapisid_firmware_identity_check(evidence->smbios,
+        evidence->platform_record->firmware_sha256,
+        (lapisid_firmware_identity_report *)0);
+    if (status != LAPISID_STATUS_OK)
+        return launch_refused(group, unknown, status);
+    for (i = 0; i < LAPISID_SHA256_DIGEST_SIZE; ++i) {
+        if (evidence->profile->firmware_sha256[i] !=
+            evidence->platform_record->firmware_sha256[i])
+            return launch_refused(group, unknown,
+                                  LAPISID_STATUS_AUDIT_REQUIRED);
+    }
     /* The ACPI tables: one RSDP- and XSDT-rooted set, whose one MADT holds
      * exactly the evidence's MADT processors. The platform's, not one
      * LP's. */
@@ -487,8 +506,11 @@ lapisid_status lapisid_vmcb_check_launch(
         return launch_refused(group, unknown, LAPISID_STATUS_UNSUPPORTED);
     /* Rule (g), docs/18 section 16.3: x2APIC without an IOMMU description
      * (step 10 refused every one) launches only with a recorded native
-     * validation of exactly this LP count. */
-    if (evidence->platform_record->x2apic_validated_lp_count !=
+     * validation of exactly this LP count, whose attestation covers no part
+     * of the record that C does not compare (docs/18 section 27). */
+    if ((evidence->platform_record->attested_parts &
+         ~LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED) != 0 ||
+        evidence->platform_record->x2apic_validated_lp_count !=
         logical_processor_count)
         return launch_refused(group, unknown, LAPISID_STATUS_AUDIT_REQUIRED);
     for (i = 0; i < logical_processor_count; ++i) {

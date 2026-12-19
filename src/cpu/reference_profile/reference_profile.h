@@ -2,6 +2,8 @@
 #define LAPISID_REFERENCE_PROFILE_H
 #include "../cpuid_policy/cpuid_policy.h"
 #include "../../vmm/core/lp_state.h"
+/* LAPISID_SHA256_DIGEST_SIZE. */
+#include "../../crypto/sha256/sha256.h"
 
 /* In-memory profile after exact-size bundle validation and authentication.
  * The leaf fields are captures for one exact processor configuration. Arrays
@@ -24,12 +26,19 @@ typedef struct {
     uint32_t address_leaf_ecx;
 } lapisid_reference_topology;
 
+/* firmware_sha256 is the v2 bundle's model.firmware_sha256 as 32 bytes in
+ * order: the docs/16 section 1 digest of the firmware the reference was
+ * captured on. Only lapisid_vmcb_check_launch reads it, in step 8, where
+ * it must equal the platform record's digest, which that step has just
+ * compared with the SMBIOS snapshot (docs/18 section 27);
+ * lapisid_reference_profile_validate does not judge it. */
 typedef struct {
     lapisid_processor_model model;
     lapisid_cpuid_result leaf0;
     lapisid_cpuid_result leaf1;
     lapisid_cpuid_result interface_responses[LAPISID_CPUID_HV_LEAF_COUNT];
     lapisid_reference_topology topology;
+    uint8_t firmware_sha256[LAPISID_SHA256_DIGEST_SIZE];
 } lapisid_cpuid_reference_profile;
 
 /* Rejects unsupported backends, incomplete or still-virtualized captures,

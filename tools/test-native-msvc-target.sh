@@ -43,6 +43,8 @@ for src in \
     cpu/msr_policy/msr_policy.c \
     cpu/reference_profile/reference_profile.c \
     firmware/smbios/smbios_table_builder.c \
+    firmware/smbios/firmware_identity.c \
+    crypto/sha256/sha256.c \
     firmware/acpi/madt.c \
     firmware/acpi/acpi_tables.c \
     firmware/platform_record/platform_record.c \

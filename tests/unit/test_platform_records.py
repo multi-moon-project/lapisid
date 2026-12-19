@@ -1754,7 +1754,7 @@ class PlatformRecordTests(unittest.TestCase):
     # Q18 and Q21: a real record carries no attestation until C compares every part.
     def test_attestation_scope(self):
         self.assertEqual(ATTESTED_PARTS, set(CONFIG_KEYS) | {"cpu"})
-        self.assertEqual(records.C_COMPARED_PARTS, {"acpi"})
+        self.assertEqual(records.C_COMPARED_PARTS, {"acpi", "firmware"})
         attested = host_private()
         attested["x2apic_validation"] = {"validation_id": "lab-x2apic-test-v1", "logical_processor_count": 4,
                                          "configuration_sha256": configuration_digest(attested)}
@@ -1782,6 +1782,24 @@ class PlatformRecordTests(unittest.TestCase):
         with mock.patch.object(records, "C_COMPARED_PARTS", ATTESTED_PARTS):
             bundle = build_signed_record(attested, OTHER_KEY, OTHER_KEY_ID)
             self.assertEqual(verify_platform_bundle(bundle, OTHER_KEY, OTHER_KEY_ID), attested)
+
+    # FW14: the tool's parts are C's, bit for bit, and C_COMPARED_PARTS names
+    # exactly the parts in LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED.
+    def test_parts_mirror_platform_record_h(self):
+        header = (ROOT / "src" / "firmware" / "platform_record" / "platform_record.h").read_text(encoding="utf-8")
+        bits = {name.lower(): int(value, 16) for name, value in
+                re.findall(r"^#define LAPISID_PLATFORM_RECORD_PART_(\w+) (0x[0-9a-f]+)u$", header, re.M)}
+        self.assertEqual(list(bits), [*CONFIG_KEYS, "cpu"])
+        self.assertEqual(list(bits.values()), [1 << index for index in range(len(bits))])
+        self.assertEqual(set(bits), ATTESTED_PARTS)
+        all_parts = re.search(r"^#define LAPISID_PLATFORM_RECORD_PARTS_ALL (0x[0-9a-f]+)u$", header, re.M)
+        self.assertEqual(int(all_parts.group(1), 16), sum(bits.values()))
+        compared = re.search(r"^#define LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED \\\n((?:.*\\\n)*.*)$", header, re.M)
+        expression = compared.group(1)
+        named = re.findall(r"LAPISID_PLATFORM_RECORD_PART_(\w+)", expression)
+        self.assertEqual(re.sub(r"LAPISID_PLATFORM_RECORD_PART_\w+|[\s()|\\]", "", expression), "")
+        self.assertEqual({name.lower() for name in named}, records.C_COMPARED_PARTS)
+        self.assertEqual(len(named), len(set(named)))
 
     def test_fixture_key_id_refused_for_host_private(self):
         payload = host_private()

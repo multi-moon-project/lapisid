@@ -2597,7 +2597,7 @@ Belum ada perbaikan yang diverifikasi gate untuk potongan ini.
 ### Langkah berikutnya
 
 1. Selesaikan potongan 2: test di tingkat alat, dokumen §26, lalu gate. Sesudah itu terapkan ke live, commit dan push ke cabang fitur. **Selesai 2026-12-18**; lihat bagian "Alat pemilik — penulis file bersama ketiga alat" di bawah.
-2. Selesaikan potongan 1 sesudahnya, karena keduanya menyunting `tools/lapisid_platform_records.py`, test-nya dan `docs/18` §24.9. Urutannya: suntingan alat Python, dokumen §27, run 35, review, gate, live, commit dan push.
+2. Selesaikan potongan 1 sesudahnya, karena keduanya menyunting `tools/lapisid_platform_records.py`, test-nya dan `docs/18` §24.9. Urutannya: suntingan alat Python, dokumen §27, run 35, review, gate, live, commit dan push. **Selesai 2026-12-18**; lihat bagian "Langkah 4 (desain B) — identitas firmware di C" di bawah.
 3. Hapus cabang `wip/p7c-2026-12-18` hanya sesudah kedua potongan masuk ke cabang fitur.
 4. Lanjutkan urutan `docs/18` §16.7: jalur fatal runtime (D3), stress test word keputusan, dan pemeriksaan urutan assembly untuk toolchain UEFI (LLVM 23.1.7).
 
@@ -2781,3 +2781,78 @@ Di salinan kerja potongan ini (salinan live `6a3cf86` ditambah perubahan ini; co
 REQUIRE native tetap 4257, karena potongan ini tidak mengubah `test_native.c`. Python 3.14.3. Scan privasi atas 4156 baris yang ditambahkan ke repo: nol UUID, MAC, alamat email dan hostname; tidak ada hex 24 digit atau lebih.
 
 Di repo live, sesudah penyalinan (ke-14 file identik byte demi byte dengan pohon akhir), kedelapan perintah yang sama diulang dengan hasil identik: 311 test OK tanpa yang dilewati, `PASS_NEGATIVE_CONTROLS`, native Clang, GCC dan target MSVC PASS, `compile-check` tanpa output, serta kedua fixture PASS. Cadangan file live lama ada di `lapisid-work/live_backup_44`, dengan `SHA256SUMS`.
+
+## Langkah 4 (desain B) — identitas firmware di C (`docs/18` §27) (2026-12-18)
+
+Potongan ini menutup butir pertama urutan host-side di `CHECKPOINT.md`, perbandingan pertama yang diwajibkan Q18 (`docs/18` §24.9). Launch kini menghitung ulang identitas firmware dari salinan SMBIOS, lalu membandingkannya dengan catatan platform dan profil CPU. Rancangan, keputusan FW1–FW19, bukti dan sisa pekerjaan ada di `docs/18` §27. Tidak ada yang menunggu pemilik.
+
+### Ringkasan untuk pemilik (bahasa awam)
+
+- Kelak, sebelum Windows dimulai, LapisID akan memeriksa bahwa BIOS komputer masih sama dengan yang tercatat di dua file bertanda tangan Anda: catatan platform dan profil CPU. Caranya: mengambil tiga teks dari tabel BIOS (pembuat, versi dan tanggal rilis), menghitung "sidik jari"-nya (SHA-256), lalu mencocokkannya. Bila BIOS di-update, sidik jarinya berubah dan peluncuran ditolak sampai catatan platform dan profil CPU dibuat dan ditandatangani ulang.
+- Ini hanya identitas BIOS, bukan pemeriksaan keamanan BIOS. Perubahan setelan, atau BIOS yang diubah tetapi teks versinya tetap, tidak terdeteksi.
+- Aturan perhitungannya sama persis dengan alat lab yang sudah Anda jalankan. Test membandingkan kedua implementasi pada lebih dari 157 ribu tabel buatan, tanpa satu pun perbedaan. Profil Anda yang sudah ada tetap berlaku bila tabel SMBIOS 32-bit firmware memuat tiga teks yang sama dengan yang dibaca Windows; itu belum diperiksa (`docs/18` §27.8).
+- Belum ada bagian program yang membaca tabel BIOS sungguhan; itu tugas "platform layer" yang belum dibuat. Tidak ada yang menyentuh BIOS, TPM, disk atau kunci Anda.
+
+### Pemeriksaan sebelum perubahan
+
+- `docs/18` §24.9: identitas firmware adalah perbandingan C pertama yang ditunda Q18, dan cara C mendapat identitas itu masih pertanyaan terbuka. Digest `firmware_sha256` bundle CPU v2 belum dibandingkan apa pun (docs/16 §1).
+- Dependensi dibaca lebih dulu: `smbios_type0_strings` dan `firmware_digest` alat lab (referensi digest pemilik), struct catatan platform dan profil CPU, `lapisid_vmcb_check_launch` langkah 2, 8 dan 11, susunan bukti launch, fixture launch di `test_native.c`, serta `C_COMPARED_PARTS` alat catatan platform.
+
+### Yang diimplementasikan
+
+- **`src/crypto/sha256/sha256.{h,c}` (baru):** SHA-256 FIPS 180-4 yang freestanding.
+- **`src/firmware/smbios/firmware_identity.{h,c}` (baru):** pemeriksaan entry point SMBIOS 32-bit, yang alamat dan panjangnya harus sama dengan salinan tabel, walk dengan aturan yang sama dengan `smbios_type0_strings`, lalu digest docs/16 §1 dibandingkan dengan nilai yang diharapkan (`lapisid_firmware_identity_check`, 18 alasan).
+- **Catatan platform** menjadi 1068 byte, dengan `firmware_sha256` dan kata `attested_parts`. **Profil CPU** mendapat `firmware_sha256`. **Bukti launch** menjadi 96 byte, dengan pointer snapshot SMBIOS.
+- **`lapisid_vmcb_check_launch`:** menolak snapshot SMBIOS NULL (langkah 2); membandingkan identitas firmware lalu digest profil di awal langkah 8; menolak atestasi (g) yang mencakup bagian yang belum dibandingkan C (langkah 11).
+- **`tools/lapisid_platform_records.py`:** `C_COMPARED_PARTS` menjadi {`acpi`, `firmware`} (FW14). Perilaku alat tidak berubah: bagian lain dan `cpu` belum dibandingkan, jadi setiap atestasi `host-private` tetap ditolak.
+- **Build:** kedua modul baru masuk `tools/test-native.sh`, `tools/test-native-msvc-target.sh`, `tools/compile-check.sh` dan `tools/test-stress.sh`.
+- **Test:** native (`test_sha256`, `test_firmware_identity_*`, `test_vmcb_check_launch_firmware`, catatan platform dan fixture launch), `tests/unit/test_firmware_identity.py` baru (12 test) dengan driver `tests/unit/firmware_identity_driver.c`, dan `test_parts_mirror_platform_record_h` di `tests/unit/test_platform_records.py`.
+- **Dokumen:** `docs/18` §27 baru, beserta penunjuk di §12.7, §16.7, §18.6, Q18, Q21, §24.5 dan §24.9; `docs/16` §1 (aturan normatif berurutan untuk kedua implementasi, FW15) dan §3; `CHECKPOINT.md`.
+- **Keputusan FW1–FW19** didelegasikan pemilik dan dicatat dengan alasannya di `docs/18` §27.3.
+
+### Bukti
+
+- **Test native:** `REQUIRE` naik dari 4257 ke 4424, dan fungsi test dari 98 ke 105.
+- **Test Python:** 12 test baru di `tests/unit/test_firmware_identity.py`, dan `test_parts_mirror_platform_record_h` di `tests/unit/test_platform_records.py`. Suite unit kini 324 test. Dengan clang di PATH semuanya berjalan dan lulus; tanpa clang, 13 dilewati (5 diferensial C–Python dan 8 test collector sintetis) dan sisanya lulus.
+- **Diferensial C–Python** di gate: setiap tabel sampai 6 byte atas tujuh simbol (137.257 tabel), 20.000 tabel acak dan 45 baris kurasi, tanpa selisih. Setiap tabel dinilai rapat di belakang dan di depan halaman yang tidak dapat dibaca, jadi pembacaan di luar tabel menggagalkan test; test native melakukan hal yang sama untuk setiap baris kurasi.
+- **Mutasi:**
+  - run 34 (Clang) dan run 34b (GCC), sisi C: 139 mutan, 129 mati, dan 10 yang bertahan semuanya sudah diprediksi bertahan beserta alasannya; 0 prediksi meleset, dan verdict kedua compiler identik. Satu di antaranya, I60, membaca satu byte sesudah tabel tanpa mengubah hasil, dan test tidak dapat melihat pembacaan itu. Prediksi ditulis sebelum run, dengan sha256 `bfcd84f046aa8193dd99f4f9edc020a4510a25673691eb261ccbf53863239841`. Empat celah test yang ditemukan analisis sebelum run (I01, I45, I77 dan L13) ditutup lebih dulu;
+  - run 35, sisi Python: 22 mutan atas referensi beku alat lab (15), `C_COMPARED_PARTS` (3) dan bit bagian `platform_record.h` yang dibaca test cermin (4). Semuanya mati oleh test yang diprediksi, tanpa prediksi yang meleset. Prediksi ditulis sebelum run, dengan sha256 `95d83098b8fd3dff2d3b7560cb12a7096a2a1bd1ae7234be63502b0b0907e286`;
+  - run 36–38, sesudah review: setiap mutan meniru celah yang ditemukan review (padding 63 byte, dua urutan launch, pembacaan satu byte sesudah tabel, perluasan tanda DWORD dan WORD, aturan walk untuk type OEM dan type 0 panjang, `expected` 33 byte, dan tiga celah test Python). Dengan test baru semuanya mati, kecuali S01 di GCC, yang perilakunya tidak terdefinisi dan diprediksi bertahan; 0 prediksi meleset. Terhadap test lama, repro run 36 dan 37 hanya menjalankan suite native: di sana semuanya bertahan, tetapi diferensial acak Python sudah mematikan W01 dan W02 bila clang ada di PATH. Di run 38, D01 bertahan terhadap test lama, sedangkan R01 dan R02 hanya memeriksa test baru. Hash prediksi di `docs/18` §27.7;
+  - run 39, sesudah review kedua: penghitung string type 0 satu byte (N1) dan varian yang mempertahankan kecocokan pertama (N2). Keduanya mati dengan test baru di Clang, GCC, target MSVC dan diferensial Python, dan bertahan terhadap test lama di suite native maupun diferensial; 0 prediksi meleset.
+- **Stack:** rantai lewat pemeriksaan identitas 3152 byte (GCC) dan 3104 byte (Clang). Frame `check_launch` dan rantai terdalam (5896 dan 5912 byte) tidak berubah.
+- **Privasi.** Semua tabel SMBIOS di test buatan sendiri; tidak ada tabel firmware yang dibaca, dan tidak ada query host.
+
+- **Review adversarial** (`docs/18` §27.7): 33 temuan, tidak ada yang tinggi (5 medium, 20 low, 8 info), semuanya terkonfirmasi, lima sebagian. Kode modul tidak berubah. Test ditambah: vektor SHA-256 63 byte, halaman penjaga, alamat bit 31 dan tabel 8000h/FFFFh yang diterima, empat baris kurasi, dua kasus urutan launch, kontras microcode, `expected` di batas laporan, jumlah baris dari C dan satu kontrol negatif baru untuk cabang `OK` driver. Teks diperbaiki di §27, Q21, `sha256.h` dan docstring alat catatan platform. Yang tidak diubah beserta alasannya dicatat di §27.7.
+- **Review kedua** (`docs/18` §27.7): 15 temuan, tidak ada yang tinggi (1 medium, 8 low, 6 info) dan tidak ada yang dibantah. Yang terpenting: tidak ada test dengan type 0 berisi 256 string atau lebih, sehingga penghitung string satu byte lolos setiap gate (FZ-T-1). Kini dua baris kurasi menutupnya, dibuktikan run 39. Ditambah dua lengan launch untuk profil CPU yang ditandatangani ulang sementara catatan platform belum (FZ-C-2), serta perbaikan teks di §27, §18.6, Q18 dan `docs/16`. Kode modul tetap tidak berubah.
+- **Review ketiga** (`docs/18` §27.7): 4 temuan dokumen (1 low, 3 info), semuanya diperbaiki; tidak ada temuan kode atau test.
+
+### Risiko dan belum diimplementasikan
+
+- Platform layer belum ada: salinan SMBIOS, pengawasan event group, dekode digest catatan dan profil, serta penolakan di `docs/18` §27.6.
+- Hanya entry point 32-bit yang dipakai (FW3). Firmware tanpa entri `SMBIOS_TABLE_GUID` akan ditolak platform layer; SMBIOS3 belum dibaca.
+- `OK` bukan verifikasi firmware: hanya tiga string type 0 yang diikat (`docs/18` §27.5).
+- C menolak setiap atestasi format v1, karena v1 tidak menandatangani cakupannya (FW13). Itu sejalan dengan Q18 dan Q21.
+- Pertanyaan terbuka di `docs/18` §27.8, misalnya entry point mana yang diterbitkan firmware lab, tidak memblokir pekerjaan host-side.
+
+### Verifikasi aktual setelah perubahan
+
+Di salinan kerja potongan ini (salinan live `85ca235` ditambah perubahan ini; stage `fw3`, commit `339069a`), pada pohon akhir:
+
+| Perintah | Hasil |
+|---|---|
+| `python -m unittest discover -s tests/unit` (clang di PATH) | 324 test, OK, 0 dilewati (exit 0) |
+| perintah yang sama tanpa clang di PATH | 324 test, OK, 13 dilewati: 5 diferensial C–Python (`FirmwareIdentityDifferentialTests`) dan 8 test collector sintetis (exit 0) |
+| `python tools/lapisid_diff.py self-test tests/fixtures/lab-profile.json` | PASS_NEGATIVE_CONTROLS (exit 0) |
+| `sh tools/test-native.sh` (Clang 16.0.6) | PASS (exit 0) |
+| `CC=gcc sh tools/test-native.sh` (GCC 13.2.0) | PASS (exit 0) |
+| `sh tools/test-native-msvc-target.sh` | PASS (exit 0) |
+| `sh tools/compile-check.sh` | exit 0, tanpa output |
+| `python tools/lapisid_reference_profiles.py verify tests/fixtures/cpu-reference.lab.json …` | PASS, format v2 (exit 0) |
+| `python tools/lapisid_platform_records.py verify tests/fixtures/platform-record.lab.json --key-file tests/fixtures/cpu-reference-signing.lab.hex --key-id lab-platform-signer-v1` | PASS: 6 Signature XSDT, 4 fungsi PCI, validasi x2APIC 4 LP (exit 0) |
+| `sh tools/test-stress.sh` (Clang; di luar gate wajib) | PASS, kontrol tertangkap di epoch 6.739 (exit 0, 61 detik) |
+| `CC=gcc sh tools/test-stress.sh` | PASS, kontrol tertangkap di epoch 3.314 (exit 0, 61 detik) |
+
+REQUIRE native naik dari 4257 ke 4424, dan fungsi test dari 98 ke 105. Python 3.14.3. Scan privasi atas 3324 baris yang ditambahkan ke repo: nol MAC, alamat email dan hostname. Satu-satunya UUID adalah `SMBIOS_TABLE_GUID` dari spesifikasi UEFI. Hex 24 digit atau lebih hanya ada di `test_native.c`, yaitu vektor SHA-256 NIST dan CAVP, digest, dan tabel SMBIOS sintetis yang string-nya teks buatan seperti "Synthetic Firmware Vendor", serta di dua hash sha256 file prediksi mutasi di bagian ini.
+
+Di repo live, sesudah penyalinan (ke-18 file identik byte demi byte dengan pohon akhir), perintah gate yang sama, dengan clang di PATH, diulang dengan hasil identik: 324 test OK tanpa yang dilewati, `PASS_NEGATIVE_CONTROLS`, native Clang, GCC dan target MSVC PASS, `compile-check` tanpa output, serta kedua fixture PASS. Stress test di repo live juga PASS: Clang dengan kontrol tertangkap di epoch 15.355 (49 detik) dan GCC di epoch 32.312 (41 detik), tanpa folder build yang tersisa. Cadangan file live lama ada di `lapisid-work/live_backup_45`, dengan `SHA256SUMS`.

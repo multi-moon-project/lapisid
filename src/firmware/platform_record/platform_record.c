@@ -79,6 +79,10 @@ lapisid_status lapisid_platform_record_validate(
                 return LAPISID_STATUS_INVALID_ARGUMENT;
         }
     }
+    if ((record->attested_parts & ~LAPISID_PLATFORM_RECORD_PARTS_ALL) != 0 ||
+        (record->attested_parts == 0) !=
+            (record->x2apic_validated_lp_count == 0))
+        return LAPISID_STATUS_INVALID_ARGUMENT;
     return LAPISID_STATUS_OK;
 }
 

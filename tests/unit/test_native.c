@@ -1,6 +1,19 @@
+#if !defined(_WIN32)
+/* MAP_ANONYMOUS for the firmware identity test's guard pages: glibc
+ * declares it under _DEFAULT_SOURCE, macOS (as MAP_ANON) under
+ * _DARWIN_C_SOURCE. Before any header. */
+#define _DEFAULT_SOURCE 1
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#if !defined(MAP_ANONYMOUS)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+#endif
 
 #include "../../src/firmware/smbios/smbios_table_builder.h"
 #include "../../src/firmware/acpi/madt.h"
@@ -5437,12 +5450,28 @@ static int test_platform_record_layout(void)
     /* The record and the report as platform_record.h states them, without
      * padding, and its constants and reasons. */
     REQUIRE(sizeof(lapisid_platform_record) ==
-            2u * sizeof(uint32_t) + 4u * LAPISID_PLATFORM_RECORD_XSDT_MAX &&
-            sizeof(lapisid_platform_record) == 1032u);
+            3u * sizeof(uint32_t) + 4u * LAPISID_PLATFORM_RECORD_XSDT_MAX +
+                LAPISID_SHA256_DIGEST_SIZE &&
+            sizeof(lapisid_platform_record) == 1068u);
     REQUIRE(offsetof(lapisid_platform_record, xsdt_signature_count) == 0u &&
             offsetof(lapisid_platform_record, x2apic_validated_lp_count) ==
                 4u &&
-            offsetof(lapisid_platform_record, xsdt_signatures) == 8u);
+            offsetof(lapisid_platform_record, xsdt_signatures) == 8u &&
+            offsetof(lapisid_platform_record, firmware_sha256) == 1032u &&
+            offsetof(lapisid_platform_record, attested_parts) == 1064u);
+    /* One bit per part, in the order of the tool's CONFIG_KEYS and then
+     * the CPU; C compares the firmware and acpi parts. */
+    REQUIRE(LAPISID_PLATFORM_RECORD_PART_FIRMWARE == 0x001u &&
+            LAPISID_PLATFORM_RECORD_PART_ACPI == 0x002u &&
+            LAPISID_PLATFORM_RECORD_PART_ROOT_BRIDGES == 0x004u &&
+            LAPISID_PLATFORM_RECORD_PART_PNP0C02 == 0x008u &&
+            LAPISID_PLATFORM_RECORD_PART_NON_RAM == 0x010u &&
+            LAPISID_PLATFORM_RECORD_PART_PCI_FUNCTIONS == 0x020u &&
+            LAPISID_PLATFORM_RECORD_PART_HOTPLUG_PORTS == 0x040u &&
+            LAPISID_PLATFORM_RECORD_PART_TUNNEL_HOSTS == 0x080u &&
+            LAPISID_PLATFORM_RECORD_PART_CPU == 0x100u &&
+            LAPISID_PLATFORM_RECORD_PARTS_ALL == 0x1ffu &&
+            LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED == 0x003u);
     REQUIRE(sizeof(lapisid_platform_record_report) == 8u &&
             offsetof(lapisid_platform_record_report, table) == 4u);
     REQUIRE(LAPISID_PLATFORM_RECORD_XSDT_MAX == 256u &&
@@ -5456,7 +5485,7 @@ static int test_platform_record_layout(void)
             LAPISID_PLATFORM_RECORD_XSDT_COUNT == 4 &&
             LAPISID_PLATFORM_RECORD_XSDT_SIGNATURE == 5);
     REQUIRE(offsetof(struct prec_test_frame, record) == 8u &&
-            offsetof(struct prec_test_frame, after) == 1040u);
+            offsetof(struct prec_test_frame, after) == 1076u);
     return 0;
 }
 
@@ -5467,6 +5496,9 @@ static int test_platform_record_validate(void)
     static const uint32_t bad_lps[2] = {
         LAPISID_LP_MAX_COUNT + 1u, UINT32_MAX
     };
+    static const uint32_t bad_parts[3] = {
+        UINT32_C(0x200), UINT32_C(0x80000000), UINT32_MAX
+    };
     const lapisid_status ok = LAPISID_STATUS_OK;
     const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
     lapisid_platform_record *const record = &prec.record;
@@ -5474,13 +5506,27 @@ static int test_platform_record_validate(void)
     uint32_t k;
 
     /* The fixture's record, with no validation, one of 1 LP and one of the
-     * most LPs. */
+     * most LPs, each covering every part. */
     prec_fixture();
     REQUIRE(prec_validate_is(ok) == 0);
     for (i = 0; i < 3u; ++i) {
         record->x2apic_validated_lp_count = good_lps[i];
+        record->attested_parts = good_lps[i] == 0 ? 0u :
+            LAPISID_PLATFORM_RECORD_PARTS_ALL;
         REQUIRE(prec_validate_is(ok) == 0);
     }
+    /* Any digest is well-formed. A validation of 2 LPs covering each part
+     * alone, and the parts C compares. */
+    prec_fixture();
+    memset(record->firmware_sha256, 0xff, sizeof(record->firmware_sha256));
+    REQUIRE(prec_validate_is(ok) == 0);
+    record->x2apic_validated_lp_count = 2;
+    for (i = 0; i < 9u; ++i) {
+        record->attested_parts = UINT32_C(1) << i;
+        REQUIRE(prec_validate_is(ok) == 0);
+    }
+    record->attested_parts = LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED;
+    REQUIRE(prec_validate_is(ok) == 0);
     /* Every slot used, each byte nonzero; one slot used and the rest 0;
      * 255 used and the last 0. */
     memset(record->xsdt_signatures, 0x41, sizeof(record->xsdt_signatures));
@@ -5510,8 +5556,24 @@ static int test_platform_record_validate(void)
     for (i = 0; i < 2u; ++i) {
         prec_fixture();
         record->x2apic_validated_lp_count = bad_lps[i];
+        record->attested_parts = LAPISID_PLATFORM_RECORD_PARTS_ALL;
         REQUIRE(prec_validate_is(invalid) == 0);
     }
+    /* The attested parts: a bit past the last part (bit 9, bit 31 and
+     * every bit) with a validation of 2 LPs; parts without a validation;
+     * a validation without parts. */
+    for (i = 0; i < 3u; ++i) {
+        prec_fixture();
+        record->x2apic_validated_lp_count = 2;
+        record->attested_parts = bad_parts[i];
+        REQUIRE(prec_validate_is(invalid) == 0);
+    }
+    prec_fixture();
+    record->attested_parts = LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED;
+    REQUIRE(prec_validate_is(invalid) == 0);
+    prec_fixture();
+    record->x2apic_validated_lp_count = 1;
+    REQUIRE(prec_validate_is(invalid) == 0);
     /* A nonzero byte past the count: each byte of slot 6, byte 3 of the
      * last slot, and, with 255 slots used, byte 0 of the last slot. */
     for (i = 0; i < 4u; ++i) {
@@ -5751,6 +5813,10 @@ static int test_platform_record_refusals(void)
     REQUIRE(prec_expect(invalid, malformed, none) == 0);
     prec_fixture();
     prec.record.x2apic_validated_lp_count = LAPISID_LP_MAX_COUNT + 1u;
+    prec.record.attested_parts = LAPISID_PLATFORM_RECORD_PARTS_ALL;
+    REQUIRE(prec_expect(invalid, malformed, none) == 0);
+    prec_fixture();
+    prec.record.attested_parts = LAPISID_PLATFORM_RECORD_PART_ACPI;
     REQUIRE(prec_expect(invalid, malformed, none) == 0);
     memset(&prec.record, 0, sizeof(prec.record));
     REQUIRE(prec_expect(invalid, malformed, none) == 0);
@@ -5852,7 +5918,7 @@ static int test_platform_record_overlaps(void)
     REQUIRE(memcmp(&acpi_layout_before, &acpi_layout,
                    sizeof(acpi_layout)) == 0);
     acpi_layout_build();
-    /* The record, as one 1032-byte input: a report running 4 bytes into it
+    /* The record, as one 1068-byte input: a report running 4 bytes into it
      * from before and from after is refused with nothing written; one
      * touching it at either end is written. */
     memcpy(&prec_before, &prec, sizeof(prec));
@@ -5861,7 +5927,7 @@ static int test_platform_record_overlaps(void)
             ((uint8_t *)(void *)&prec + 4)) == invalid);
     REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
             (lapisid_platform_record_report *)(void *)
-            ((uint8_t *)(void *)&prec + 1036)) == invalid);
+            ((uint8_t *)(void *)&prec + 1072)) == invalid);
     REQUIRE(memcmp(&prec_before, &prec, sizeof(prec)) == 0);
     REQUIRE(lapisid_platform_record_check_xsdt(&prec.record, snapshot,
             &prec.before) == ok);
@@ -5915,6 +5981,1083 @@ static int test_platform_record(void)
     REQUIRE(test_platform_record_match() == 0);
     REQUIRE(test_platform_record_refusals() == 0);
     REQUIRE(test_platform_record_overlaps() == 0);
+    return 0;
+}
+
+/* Hex text to bytes for the tables below: the number of bytes, or 0 for
+ * text that is not lowercase hex pairs or does not fit. */
+static int fwid_nibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+static size_t fwid_from_hex(const char *hex, uint8_t *out, size_t capacity)
+{
+    size_t n = 0;
+    while (hex[2u * n] != '\0') {
+        const int high = fwid_nibble(hex[2u * n]);
+        const int low = high < 0 ? -1 : fwid_nibble(hex[2u * n + 1u]);
+        if (low < 0 || n == capacity)
+            return 0;
+        out[n] = (uint8_t)(high << 4 | low);
+        ++n;
+    }
+    return n;
+}
+
+/* SHA-256 (crypto/sha256/sha256.h, docs/18 section 27) on the known
+ * answers of NIST only: the empty message and the 63-byte message of
+ * CAVP SHA256ShortMsg (Len = 0 and Len = 504), FIPS 180-4's examples
+ * "abc" and the two-block message, and NIST's additional SHA-256 examples
+ * (SHA2_Additional #1 to #11). All but #11 are fed whole and in pieces of
+ * 1, 3, 63, 64 and 65 bytes, from a context filled with A5h before init,
+ * so that every padding case (55, 56, 57, 63 and 64 bytes; at 63 the 80h
+ * byte ends the block and the length goes into a second block of zeros),
+ * a second padding block and updates split inside and across blocks are
+ * computed. #11, 2^29 bytes, is fed as 512 updates of 1 MiB from a
+ * context that was only initialised: its bit length, 2^32, needs the
+ * upper half of the padding's 64-bit length field. No test reaches the
+ * upper half of the context's byte count, at 2^32 bytes. */
+static uint8_t sha_test_message[1u << 20];
+
+static int sha_test_is(const uint8_t *data, size_t length, size_t piece,
+                       const char *hex)
+{
+    static const uint32_t initial[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    lapisid_sha256_context context;
+    uint8_t digest[LAPISID_SHA256_DIGEST_SIZE];
+    uint8_t expected[LAPISID_SHA256_DIGEST_SIZE];
+    size_t done = 0;
+    uint32_t i;
+    REQUIRE(fwid_from_hex(hex, expected, sizeof(expected)) == 32u);
+    memset(&context, 0xa5, sizeof(context));
+    lapisid_sha256_init(&context);
+    for (i = 0; i < 8u; ++i)
+        REQUIRE(context.state[i] == initial[i]);
+    REQUIRE(context.length == 0 && context.used == 0 &&
+            context.reserved == 0);
+    lapisid_sha256_update(&context, (const uint8_t *)0, 0);
+    while (done < length) {
+        const size_t step = piece == 0 || length - done < piece ?
+            length - done : piece;
+        lapisid_sha256_update(&context, data + done, step);
+        done += step;
+    }
+    memset(digest, 0xa5, sizeof(digest));
+    lapisid_sha256_final(&context, digest);
+    REQUIRE(memcmp(digest, expected, sizeof(digest)) == 0);
+    return 0;
+}
+
+static int test_sha256(void)
+{
+    static const char *const fips[3][2] = {
+        {"",
+         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        {"abc",
+         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+        {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"}
+    };
+    /* SHA2_Additional #3 to #10: length bytes of fill. */
+    static const struct {
+        uint32_t length;
+        uint8_t fill;
+        const char *hex;
+    } additional[8] = {
+        {55, 0x00, "02779466cdec163811d078815c633f21901413081449002f24aa3e80f0b88ef7"},
+        {56, 0x00, "d4817aa5497628e7c77e6b606107042bbba3130888c5f47a375e6179be789fbb"},
+        {57, 0x00, "65a16cb7861335d5ace3c60718b5052e44660726da4cd13bb745381b235a1785"},
+        {64, 0x00, "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"},
+        {1000, 0x00, "541b3e9daa09b20bf85fa273e5cbd3e80185aa4ec298e765db87742b70138a53"},
+        {1000, 0x41, "c2e686823489ced2017f6059b8b239318b6364f6dcd835d0a519105a1eadd6e4"},
+        {1005, 0x55, "f4d62ddec0f3dd90ea1380fa16a5ff8dc4c54b21740650f24afc4120903552b0"},
+        {1000000, 0x00, "d29751f2649b32ff572b5e0a9f541ea660a50f94ff0beedfb0b692b924cc8025"}
+    };
+    static const size_t pieces[6] = {0, 1, 3, 63, 64, 65};
+    static const uint8_t one_byte[1] = {0xbd};
+    static const uint8_t four_bytes[4] = {0xc9, 0x8c, 0x8e, 0x55};
+    /* CAVP SHA256ShortMsg, Len = 504. */
+    static const char cavp_504[] =
+        "e2f76e97606a872e317439f1a03fcd92e632e5bd4e7cbc4e97f1afc19a16fde9"
+        "2d77cbe546416b51640cddb92af996534dfd81edb17c4424cf1ac4d75aceeb";
+    uint8_t short_message[63];
+    lapisid_sha256_context context;
+    uint8_t digest[LAPISID_SHA256_DIGEST_SIZE];
+    uint8_t expected[LAPISID_SHA256_DIGEST_SIZE];
+    uint32_t i;
+    uint32_t p;
+    /* The context as sha256.h states it, without padding. */
+    REQUIRE(sizeof(lapisid_sha256_context) == 112u &&
+            offsetof(lapisid_sha256_context, length) == 32u &&
+            offsetof(lapisid_sha256_context, block) == 40u &&
+            offsetof(lapisid_sha256_context, used) == 104u &&
+            offsetof(lapisid_sha256_context, reserved) == 108u &&
+            LAPISID_SHA256_DIGEST_SIZE == 32u &&
+            LAPISID_SHA256_BLOCK_SIZE == 64u);
+    for (i = 0; i < 3u; ++i) {
+        for (p = 0; p < 6u; ++p)
+            REQUIRE(sha_test_is((const uint8_t *)fips[i][0],
+                    strlen(fips[i][0]), pieces[p], fips[i][1]) == 0);
+    }
+    for (p = 0; p < 6u; ++p) {
+        REQUIRE(sha_test_is(one_byte, 1, pieces[p],
+                "68325720aabd7c82f30f554b313d0570c95accbb7dc4b5aae11204c08ffe732b") == 0);
+        REQUIRE(sha_test_is(four_bytes, 4, pieces[p],
+                "7abc22c0ae5af26ce93dbb94433a0e0b2e119d014f8e7f65bd56c61ccccd9504") == 0);
+    }
+    REQUIRE(fwid_from_hex(cavp_504, short_message, sizeof(short_message)) ==
+            sizeof(short_message));
+    for (p = 0; p < 6u; ++p)
+        REQUIRE(sha_test_is(short_message, sizeof(short_message), pieces[p],
+                "18041bd4665083001fba8c5411d2d748e8abbfdcdfd9218cb02b68a78e7d4c23") == 0);
+    for (i = 0; i < 8u; ++i) {
+        memset(sha_test_message, additional[i].fill, additional[i].length);
+        for (p = 0; p < 6u; ++p)
+            REQUIRE(sha_test_is(sha_test_message, additional[i].length,
+                                pieces[p], additional[i].hex) == 0);
+    }
+    /* #11: 2^29 bytes of 5Ah, as 512 updates of 1 MiB. */
+    memset(sha_test_message, 0x5a, sizeof(sha_test_message));
+    lapisid_sha256_init(&context);
+    for (i = 0; i < 512u; ++i)
+        lapisid_sha256_update(&context, sha_test_message,
+                              sizeof(sha_test_message));
+    lapisid_sha256_final(&context, digest);
+    REQUIRE(fwid_from_hex(
+        "15a1868c12cc53951e182344277447cd0979536badcc512ad24c67e9b2d4f3dd",
+        expected, sizeof(expected)) == 32u);
+    REQUIRE(memcmp(digest, expected, sizeof(digest)) == 0);
+    return 0;
+}
+
+/* lapisid_firmware_identity_check (firmware/smbios/firmware_identity.h).
+ * Each table below is one that tests/unit/test_lab_reference.py's SMBIOS
+ * helpers build, with the reason and structure offset the walk must give,
+ * and for OK the docs/16 section 1 digest. FirmwareIdentityVectorTests
+ * there reads these rows and checks that smbios_type0_strings refuses each
+ * table with the message of that reason, or that firmware_digest gives
+ * that digest. The type 0 sets of 256 and 259 strings hold the three
+ * named strings first, so a string counter one byte wide, which wraps
+ * at 256, refuses the first and hashes strings 257-259 of the second
+ * (review FZ-T-1). No string is a real firmware's. */
+typedef struct {
+    const char *name;
+    lapisid_firmware_identity_reason reason;
+    uint32_t offset;
+    const char *digest;
+    const char *table;
+} fwid_vector;
+
+static const fwid_vector fwid_vectors[] = {
+    {"ok", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "011b0100010200030000000000000000000000000000000000000053796e7468"
+     "65746963204d616b65720053796e7468657469632050726f647563740053594e"
+     "5448455449432d534e0000001800000102000003000000000000000000000000"
+     "00000053796e746865746963204669726d776172652056656e646f720053594e"
+     "2e392e38370030332f30342f3230323600007f04ffff0000"},
+    {"ok_no_end", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "011b0100010200030000000000000000000000000000000000000053796e7468"
+     "65746963204d616b65720053796e7468657469632050726f647563740053594e"
+     "5448455449432d534e0000001800000102000003000000000000000000000000"
+     "00000053796e746865746963204669726d776172652056656e646f720053594e"
+     "2e392e38370030332f30342f323032360000"},
+    {"ok_bytes_after_end", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff0000010203"},
+    {"ok_type0_after_end", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff000000180000010200000300000000000000000000"
+     "000000000053796e746865746963204669726d776172652056656e646f720053"
+     "594e2e392e38370030332f30342f323032360000"},
+    {"ok_length_12h", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "00120000010200000300000000000000000053796e746865746963204669726d"
+     "776172652056656e646f720053594e2e392e38370030332f30342f3230323600"
+     "007f04ffff0000"},
+    {"ok_fields_reordered", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "00180000020300000100000000000000000000000000000030332f30342f3230"
+     "32360053796e746865746963204669726d776172652056656e646f720053594e"
+     "2e392e383700007f04ffff0000"},
+    {"ok_fields_1_3_5", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "00180000010300000500000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f7200780053594e2e392e383700790030"
+     "332f30342f3230323600007f04ffff0000"},
+    {"ok_same_string", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "9ca2f326ca229e61fce81f2f22f6e96157866b67e5a1f707e59600cc9565c5f9",
+     "001800000202000002000000000000000000000000000000780053594e2e392e"
+     "3837007900007f04ffff0000"},
+    {"ok_high_bytes", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "052c8b23f9a0b4be0cd7856136eb756fb6f46328ff33af9f192116aa832baf79",
+     "001800000102000003000000000000000000000000000000466162726963616e"
+     "7420c3a900ff80007f00007f04ffff0000"},
+    {"ok_long_vendor", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "b39f8e766e615ed92cb0e596ce6a612b61dc08b426d7e966d7d409a7dbff3647",
+     "0018000001020000030000000000000000000000000000005656565656565656"
+     "5656565656565656565656565656565656565656565656565656565656565656"
+     "5656565656565656565656565656565656565656565656565656565656565656"
+     "5656565656565656565656565656565656565656565656565656565656565656"
+     "5656565656565656565656565656565656565656565656565656565656565656"
+     "5656565656565656565656565656565656565656565656565656565656565656"
+     "5656565656565656565656565656565656565656565656565656565656565656"
+     "5656565656565656565656565656565656565656565656565656565656565656"
+     "5656565656565656565656565656565656565656565656565656565656565656"
+     "5656565656565656565656565656565656565656565656565656565656565656"
+     "565656560053594e2e392e38370030332f30342f3230323600007f04ffff0000"},
+    {"ok_end_with_strings", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff780000"},
+    {"ok_oem_before_type0", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "011b0100010200030000000000000000000000000000000000000053796e7468"
+     "65746963204d616b65720053796e7468657469632050726f647563740053594e"
+     "5448455449432d534e0000800880005a5a5a5a53796e746865746963204f454d"
+     "0000fe04fe000000001800000102000003000000000000000000000000000000"
+     "53796e746865746963204669726d776172652056656e646f720053594e2e392e"
+     "38370030332f30342f3230323600007f04ffff0000"},
+    {"ok_type0_1ah", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "011b0100010200030000000000000000000000000000000000000053796e7468"
+     "65746963204d616b65720053796e7468657469632050726f647563740053594e"
+     "5448455449432d534e0000001a00000102000003000000000000000000000000"
+     "000000000053796e746865746963204669726d776172652056656e646f720053"
+     "594e2e392e38370030332f30342f3230323600007f04ffff0000"},
+    {"ok_type0_20h", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "011b0100010200030000000000000000000000000000000000000053796e7468"
+     "65746963204d616b65720053796e7468657469632050726f647563740053594e"
+     "5448455449432d534e0000002000000102000003000000000000000000000000"
+     "000000000000000000000053796e746865746963204669726d77617265205665"
+     "6e646f720053594e2e392e38370030332f30342f3230323600007f04ffff0000"},
+    {"ok_type0_256_strings", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f32303236007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "007f04ffff0000"},
+    {"ok_type0_259_strings", LAPISID_FIRMWARE_ID_OK, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "f4c42ac949d593b00942e2049c0cc3f108411dc571324a5f57d516f900c7be7f",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f32303236007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "7800780078007800780078007800780078007800780078007800780078007800"
+     "4f746865722056656e646f72004f54482e312e30300030312f30312f32303230"
+     "00007f04ffff0000"},
+    {"empty_table", LAPISID_FIRMWARE_ID_TYPE0_MISSING, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "",
+     ""},
+    {"no_type0", LAPISID_FIRMWARE_ID_TYPE0_MISSING, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "",
+     "011b0100010200030000000000000000000000000000000000000053796e7468"
+     "65746963204d616b65720053796e7468657469632050726f647563740053594e"
+     "5448455449432d534e00007f04ffff0000"},
+    {"type0_after_end", LAPISID_FIRMWARE_ID_TYPE0_MISSING, LAPISID_FIRMWARE_ID_OFFSET_NONE,
+     "",
+     "011b0100010200030000000000000000000000000000000000000053796e7468"
+     "65746963204d616b65720053796e7468657469632050726f647563740053594e"
+     "5448455449432d534e00007f04ffff0000001800000102000003000000000000"
+     "00000000000000000053796e746865746963204669726d776172652056656e64"
+     "6f720053594e2e392e38370030332f30342f323032360000"},
+    {"header_3_bytes", LAPISID_FIRMWARE_ID_HEADER_TRUNCATED, 71u,
+     "",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f323032360000010400"},
+    {"length_3", LAPISID_FIRMWARE_ID_STRUCTURE_LENGTH, 71u,
+     "",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f323032360000010300000000"},
+    {"length_past_table", LAPISID_FIRMWARE_ID_STRUCTURE_LENGTH, 71u,
+     "",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f323032360000012000000000"},
+    {"end_length_3", LAPISID_FIRMWARE_ID_STRUCTURE_LENGTH, 71u,
+     "",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f03ffff0000"},
+    {"length_to_table_end", LAPISID_FIRMWARE_ID_STRINGS_UNTERMINATED, 71u,
+     "",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f323032360000010600000000"},
+    {"one_nul_at_end", LAPISID_FIRMWARE_ID_STRINGS_UNTERMINATED, 71u,
+     "",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600000104000061626300"},
+    {"end_one_nul", LAPISID_FIRMWARE_ID_STRINGS_UNTERMINATED, 71u,
+     "",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff00"},
+    {"type0_unterminated", LAPISID_FIRMWARE_ID_STRINGS_UNTERMINATED, 0u,
+     "",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600"},
+    {"leading_empty", LAPISID_FIRMWARE_ID_STRING_EMPTY, 71u,
+     "",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f32303236000001040000006162630000"},
+    {"end_leading_empty", LAPISID_FIRMWARE_ID_STRING_EMPTY, 71u,
+     "",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff00780000"},
+    {"empty_before_fields", LAPISID_FIRMWARE_ID_STRING_EMPTY, 75u,
+     "",
+     "011b0100010200030000000000000000000000000000000000000053796e7468"
+     "65746963204d616b65720053796e7468657469632050726f647563740053594e"
+     "5448455449432d534e0000001800000002000003000000000000000000000000"
+     "0000000053796e746865746963204669726d776172652056656e646f72005359"
+     "4e2e392e38370030332f30342f3230323600007f04ffff0000"},
+    {"type0_twice", LAPISID_FIRMWARE_ID_TYPE0_REPEATED, 146u,
+     "",
+     "011b0100010200030000000000000000000000000000000000000053796e7468"
+     "65746963204d616b65720053796e7468657469632050726f647563740053594e"
+     "5448455449432d534e0000001800000102000003000000000000000000000000"
+     "00000053796e746865746963204669726d776172652056656e646f720053594e"
+     "2e392e38370030332f30342f3230323600000018000001020000030000000000"
+     "0000000000000000000053796e746865746963204669726d776172652056656e"
+     "646f720053594e2e392e38370030332f30342f3230323600007f04ffff0000"},
+    {"type0_twice_short", LAPISID_FIRMWARE_ID_TYPE0_REPEATED, 71u,
+     "",
+     "00180000010200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f323032360000001100000102000003000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff0000"},
+    {"type0_twice_oem_between", LAPISID_FIRMWARE_ID_TYPE0_REPEATED, 169u,
+     "",
+     "011b0100010200030000000000000000000000000000000000000053796e7468"
+     "65746963204d616b65720053796e7468657469632050726f647563740053594e"
+     "5448455449432d534e0000001800000102000003000000000000000000000000"
+     "00000053796e746865746963204669726d776172652056656e646f720053594e"
+     "2e392e38370030332f30342f323032360000800880005a5a5a5a53796e746865"
+     "746963204f454d00000018000001020000030000000000000000000000000000"
+     "0053796e746865746963204669726d776172652056656e646f720053594e2e39"
+     "2e38370030332f30342f3230323600007f04ffff0000"},
+    {"type0_11h", LAPISID_FIRMWARE_ID_TYPE0_LENGTH, 75u,
+     "",
+     "011b0100010200030000000000000000000000000000000000000053796e7468"
+     "65746963204d616b65720053796e7468657469632050726f647563740053594e"
+     "5448455449432d534e0000001100000102000003000000000000000053796e74"
+     "6865746963204669726d776172652056656e646f720053594e2e392e38370030"
+     "332f30342f3230323600007f04ffff0000"},
+    {"type0_length_4", LAPISID_FIRMWARE_ID_TYPE0_LENGTH, 0u,
+     "",
+     "0004000000007f04ffff0000"},
+    {"vendor_0", LAPISID_FIRMWARE_ID_TYPE0_STRING_MISSING, 0u,
+     "",
+     "00180000000200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff0000"},
+    {"version_0", LAPISID_FIRMWARE_ID_TYPE0_STRING_MISSING, 0u,
+     "",
+     "00180000010000000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff0000"},
+    {"date_0", LAPISID_FIRMWARE_ID_TYPE0_STRING_MISSING, 0u,
+     "",
+     "00180000010200000000000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff0000"},
+    {"vendor_0_version_4", LAPISID_FIRMWARE_ID_TYPE0_STRING_MISSING, 0u,
+     "",
+     "00180000000400000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff0000"},
+    {"vendor_4", LAPISID_FIRMWARE_ID_TYPE0_STRING_NUMBER, 0u,
+     "",
+     "00180000040200000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff0000"},
+    {"date_4", LAPISID_FIRMWARE_ID_TYPE0_STRING_NUMBER, 75u,
+     "",
+     "011b0100010200030000000000000000000000000000000000000053796e7468"
+     "65746963204d616b65720053796e7468657469632050726f647563740053594e"
+     "5448455449432d534e0000001800000102000004000000000000000000000000"
+     "00000053796e746865746963204669726d776172652056656e646f720053594e"
+     "2e392e38370030332f30342f3230323600007f04ffff0000"},
+    {"vendor_4_version_0", LAPISID_FIRMWARE_ID_TYPE0_STRING_NUMBER, 0u,
+     "",
+     "00180000040000000300000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff0000"},
+    {"type0_no_strings", LAPISID_FIRMWARE_ID_TYPE0_STRING_NUMBER, 0u,
+     "",
+     "00180000010200000300000000000000000000000000000000007f04ffff0000"},
+    {"type0_no_strings_1_1_1", LAPISID_FIRMWARE_ID_TYPE0_STRING_NUMBER, 0u,
+     "",
+     "00180000010100000100000000000000000000000000000000007f04ffff0000"},
+    {"date_255", LAPISID_FIRMWARE_ID_TYPE0_STRING_NUMBER, 0u,
+     "",
+     "0018000001020000ff00000000000000000000000000000053796e7468657469"
+     "63204669726d776172652056656e646f720053594e2e392e38370030332f3034"
+     "2f3230323600007f04ffff0000"}
+};
+#define FWID_TEST_VECTORS (sizeof(fwid_vectors) / sizeof(fwid_vectors[0]))
+#define FWID_TEST_ADDRESS UINT64_C(0x7f6a1000)
+static uint8_t fwid_table[1024];
+static uint8_t fwid_long[0xffff];
+
+/* A room between two pages that cannot be read (docs/18 section 27.4,
+ * review FR-I2): a table copied to end at the upper guard, or to start at
+ * the lower one, faults on any read outside it, which ends the test with
+ * the fault's exit status instead of a pass. The room holds the longest
+ * table a WORD names, FFFFh bytes; guards of 64 KiB are whole pages for
+ * 4, 16 and 64 KiB pages. */
+#define FWID_GUARD_SIZE 0x10000u
+#define FWID_ROOM_SIZE 0x10000u
+#if defined(_WIN32)
+#if !defined(_WIN64)
+#error "the guard pages declare kernel32 for x64's one calling convention"
+#endif
+/* kernel32, declared by hand: windows.h, included with the headers at
+ * the top, defines near and far as empty macros (minwindef.h), which
+ * breaks the local near of test_acpi_snapshot_tables (review FZ-T-2). */
+void *VirtualAlloc(void *address, size_t size, unsigned long type,
+                   unsigned long protect);
+int VirtualProtect(void *address, size_t size, unsigned long protect,
+                   unsigned long *old);
+unsigned int SetErrorMode(unsigned int mode);
+#endif
+static uint8_t *fwid_room;
+
+/* Maps the room and its guards once; 0 on success. */
+static int fwid_guards_set_up(void)
+{
+    const size_t total = 2u * (size_t)FWID_GUARD_SIZE + FWID_ROOM_SIZE;
+    uint8_t *region;
+    if (fwid_room != (uint8_t *)0)
+        return 0;
+#if defined(_WIN32)
+    {
+        unsigned long old;
+        /* SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX: a fault ends the
+         * test without an error dialog. */
+        (void)SetErrorMode(0x0001u | 0x0002u);
+        /* MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE; PAGE_NOACCESS. */
+        region = (uint8_t *)VirtualAlloc((void *)0, total, 0x3000u, 0x04u);
+        REQUIRE(region != (uint8_t *)0);
+        REQUIRE(VirtualProtect(region, FWID_GUARD_SIZE, 0x01u, &old) != 0);
+        REQUIRE(VirtualProtect(region + FWID_GUARD_SIZE + FWID_ROOM_SIZE,
+                               FWID_GUARD_SIZE, 0x01u, &old) != 0);
+    }
+#else
+    {
+        void *mapped = mmap((void *)0, total, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(mapped != MAP_FAILED);
+        region = (uint8_t *)mapped;
+        REQUIRE(mprotect(region, FWID_GUARD_SIZE, PROT_NONE) == 0);
+        REQUIRE(mprotect(region + FWID_GUARD_SIZE + FWID_ROOM_SIZE,
+                         FWID_GUARD_SIZE, PROT_NONE) == 0);
+    }
+#endif
+    fwid_room = region + FWID_GUARD_SIZE;
+    return 0;
+}
+
+/* length bytes copied into the room: placement 0 ends them right before
+ * the upper guard, 1 starts them right after the lower one. */
+static const uint8_t *fwid_guarded(const uint8_t *bytes, uint32_t length,
+                                   uint32_t placement)
+{
+    uint8_t *place = placement == 0 ? fwid_room + FWID_ROOM_SIZE - length :
+        fwid_room;
+    memcpy(place, bytes, length);
+    return place;
+}
+
+/* Both checksums of the entry point made good again. */
+static void fwid_seal(lapisid_smbios_snapshot *snapshot)
+{
+    uint8_t sum = 0;
+    uint32_t i;
+    snapshot->entry_point[0x15] = 0;
+    for (i = 0x10; i < 0x1fu; ++i)
+        sum = (uint8_t)(sum + snapshot->entry_point[i]);
+    snapshot->entry_point[0x15] = (uint8_t)(0u - sum);
+    snapshot->entry_point[0x04] = 0;
+    sum = 0;
+    for (i = 0; i < 0x1fu; ++i)
+        sum = (uint8_t)(sum + snapshot->entry_point[i]);
+    snapshot->entry_point[0x04] = (uint8_t)(0u - sum);
+}
+
+/* A snapshot of the length bytes at table: an SMBIOS 3.4 entry point
+ * (DSP0134 Table 1) at FWID_TEST_ADDRESS naming them, Entry Point Revision
+ * 00h, three structures, maximum structure size 60h, BCD revision 34h. */
+static void fwid_snapshot(lapisid_smbios_snapshot *snapshot,
+                          const uint8_t *table, uint32_t length)
+{
+    static const uint8_t anchor[4] = {0x5f, 0x53, 0x4d, 0x5f};
+    static const uint8_t intermediate[5] = {0x5f, 0x44, 0x4d, 0x49, 0x5f};
+    uint32_t i;
+    memset(snapshot, 0, sizeof(*snapshot));
+    memcpy(snapshot->entry_point, anchor, sizeof(anchor));
+    snapshot->entry_point[0x05] = 0x1f;
+    snapshot->entry_point[0x06] = 3;
+    snapshot->entry_point[0x07] = 4;
+    snapshot->entry_point[0x08] = 0x60;
+    memcpy(&snapshot->entry_point[0x10], intermediate, sizeof(intermediate));
+    snapshot->entry_point[0x16] = (uint8_t)length;
+    snapshot->entry_point[0x17] = (uint8_t)(length >> 8);
+    for (i = 0; i < 4u; ++i)
+        snapshot->entry_point[0x18 + i] =
+            (uint8_t)(FWID_TEST_ADDRESS >> (8u * i));
+    snapshot->entry_point[0x1c] = 3;
+    snapshot->entry_point[0x1e] = 0x34;
+    fwid_seal(snapshot);
+    snapshot->table = table;
+    snapshot->table_physical_address = FWID_TEST_ADDRESS;
+    snapshot->table_length = length;
+}
+
+/* Vector v's table into out (capacity bytes) and its digest into digest,
+ * all zero for a refusal; its table length. */
+static uint32_t fwid_load(uint32_t v, uint8_t *out, size_t capacity,
+                          uint8_t digest[LAPISID_SHA256_DIGEST_SIZE])
+{
+    memset(digest, 0, LAPISID_SHA256_DIGEST_SIZE);
+    if (fwid_vectors[v].digest[0] != '\0')
+        (void)fwid_from_hex(fwid_vectors[v].digest, digest,
+                            LAPISID_SHA256_DIGEST_SIZE);
+    return (uint32_t)fwid_from_hex(fwid_vectors[v].table, out, capacity);
+}
+
+/* The status and report, prefilled with A5h, and the same status without
+ * a report; nothing else written: not the snapshot, its table or the
+ * digest. */
+static int fwid_is(const lapisid_smbios_snapshot *snapshot,
+                   const uint8_t *expected, lapisid_status status,
+                   lapisid_firmware_identity_reason reason, uint32_t offset)
+{
+    lapisid_smbios_snapshot before;
+    uint8_t table_before[sizeof(fwid_table)];
+    uint8_t expected_before[LAPISID_SHA256_DIGEST_SIZE];
+    lapisid_firmware_identity_report report;
+    memset(&before, 0, sizeof(before));
+    memset(expected_before, 0, sizeof(expected_before));
+    memset(&report, 0xa5, sizeof(report));
+    if (snapshot != (const lapisid_smbios_snapshot *)0)
+        before = *snapshot;
+    if (expected != (const uint8_t *)0)
+        memcpy(expected_before, expected, sizeof(expected_before));
+    memcpy(table_before, fwid_table, sizeof(fwid_table));
+    REQUIRE(lapisid_firmware_identity_check(snapshot, expected, &report) ==
+            status);
+    REQUIRE(report.reason == reason && report.offset == offset);
+    REQUIRE(lapisid_firmware_identity_check(snapshot, expected,
+            (lapisid_firmware_identity_report *)0) == status);
+    REQUIRE(memcmp(table_before, fwid_table, sizeof(fwid_table)) == 0);
+    if (snapshot != (const lapisid_smbios_snapshot *)0)
+        REQUIRE(memcmp(&before, snapshot, sizeof(before)) == 0);
+    if (expected != (const uint8_t *)0)
+        REQUIRE(memcmp(expected_before, expected,
+                       sizeof(expected_before)) == 0);
+    return 0;
+}
+
+static int test_firmware_identity_layout(void)
+{
+    /* The snapshot and the report as firmware_identity.h states them,
+     * without padding, and its constants and reasons. */
+    REQUIRE(sizeof(lapisid_smbios_snapshot) == 56u &&
+            offsetof(lapisid_smbios_snapshot, table) == 0u &&
+            offsetof(lapisid_smbios_snapshot, table_physical_address) == 8u &&
+            offsetof(lapisid_smbios_snapshot, table_length) == 16u &&
+            offsetof(lapisid_smbios_snapshot, entry_point) == 20u &&
+            offsetof(lapisid_smbios_snapshot, reserved) == 51u);
+    REQUIRE(sizeof(lapisid_firmware_identity_report) == 8u &&
+            offsetof(lapisid_firmware_identity_report, offset) == 4u);
+    REQUIRE(LAPISID_SMBIOS_ENTRY_POINT_SIZE == 0x1fu &&
+            LAPISID_SMBIOS_TYPE0_MIN_LENGTH == 0x12u &&
+            LAPISID_FIRMWARE_ID_OFFSET_NONE == UINT32_MAX);
+    REQUIRE(LAPISID_FIRMWARE_ID_OK == 0 &&
+            LAPISID_FIRMWARE_ID_INVALID_ARGUMENT == 1 &&
+            LAPISID_FIRMWARE_ID_ANCHOR == 2 &&
+            LAPISID_FIRMWARE_ID_ENTRY_LENGTH == 3 &&
+            LAPISID_FIRMWARE_ID_ENTRY_CHECKSUM == 4 &&
+            LAPISID_FIRMWARE_ID_ENTRY_REVISION == 5 &&
+            LAPISID_FIRMWARE_ID_TABLE_ADDRESS == 6 &&
+            LAPISID_FIRMWARE_ID_TABLE_LENGTH == 7 &&
+            LAPISID_FIRMWARE_ID_HEADER_TRUNCATED == 8 &&
+            LAPISID_FIRMWARE_ID_STRUCTURE_LENGTH == 9 &&
+            LAPISID_FIRMWARE_ID_STRINGS_UNTERMINATED == 10 &&
+            LAPISID_FIRMWARE_ID_STRING_EMPTY == 11 &&
+            LAPISID_FIRMWARE_ID_TYPE0_REPEATED == 12 &&
+            LAPISID_FIRMWARE_ID_TYPE0_LENGTH == 13 &&
+            LAPISID_FIRMWARE_ID_TYPE0_STRING_MISSING == 14 &&
+            LAPISID_FIRMWARE_ID_TYPE0_STRING_NUMBER == 15 &&
+            LAPISID_FIRMWARE_ID_TYPE0_MISSING == 16 &&
+            LAPISID_FIRMWARE_ID_DIGEST == 17);
+    return 0;
+}
+
+/* Every vector behind its own entry point: the row's status, reason and
+ * offset. A refusal is given the ok vector's digest, so that a walk that
+ * let the table through would reach the comparison. For each OK row, bit
+ * 0 of each of the 32 digest bytes flipped in turn is DIGEST. Each table
+ * is also copied to end right before a page that cannot be read, and to
+ * start right after one, and gives the same there: a read outside the
+ * table ends the test. */
+static int test_firmware_identity_vectors(void)
+{
+    const uint32_t none = LAPISID_FIRMWARE_ID_OFFSET_NONE;
+    lapisid_smbios_snapshot snapshot;
+    uint8_t ok_digest[LAPISID_SHA256_DIGEST_SIZE];
+    uint8_t digest[LAPISID_SHA256_DIGEST_SIZE];
+    uint32_t refusals = 0;
+    uint32_t v;
+    uint32_t i;
+    uint32_t p;
+    REQUIRE(FWID_TEST_VECTORS == 45u);
+    REQUIRE(fwid_guards_set_up() == 0);
+    REQUIRE(strcmp(fwid_vectors[0].name, "ok") == 0);
+    (void)fwid_load(0, fwid_table, sizeof(fwid_table), ok_digest);
+    for (v = 0; v < FWID_TEST_VECTORS; ++v) {
+        const fwid_vector *vector = &fwid_vectors[v];
+        const uint32_t length = fwid_load(v, fwid_table, sizeof(fwid_table),
+                                          digest);
+        REQUIRE(length != 0 || vector->table[0] == '\0');
+        for (p = 0; p < 2u; ++p) {
+            fwid_snapshot(&snapshot, fwid_guarded(fwid_table, length, p),
+                          length);
+            REQUIRE(fwid_is(&snapshot,
+                    vector->reason == LAPISID_FIRMWARE_ID_OK ? digest :
+                    ok_digest, vector->reason == LAPISID_FIRMWARE_ID_OK ?
+                    LAPISID_STATUS_OK : LAPISID_STATUS_AUDIT_REQUIRED,
+                    vector->reason, vector->offset) == 0);
+        }
+        fwid_snapshot(&snapshot, fwid_table, length);
+        if (vector->reason != LAPISID_FIRMWARE_ID_OK) {
+            ++refusals;
+            REQUIRE(vector->digest[0] == '\0');
+            REQUIRE(fwid_is(&snapshot, ok_digest,
+                            LAPISID_STATUS_AUDIT_REQUIRED, vector->reason,
+                            vector->offset) == 0);
+            continue;
+        }
+        REQUIRE(vector->offset == none);
+        REQUIRE(fwid_is(&snapshot, digest, LAPISID_STATUS_OK,
+                        LAPISID_FIRMWARE_ID_OK, none) == 0);
+        for (i = 0; i < LAPISID_SHA256_DIGEST_SIZE; ++i) {
+            digest[i] = (uint8_t)(digest[i] ^ 0x01u);
+            REQUIRE(fwid_is(&snapshot, digest, LAPISID_STATUS_AUDIT_REQUIRED,
+                            LAPISID_FIRMWARE_ID_DIGEST, none) == 0);
+            digest[i] = (uint8_t)(digest[i] ^ 0x01u);
+        }
+    }
+    REQUIRE(refusals == 29u);
+    return 0;
+}
+
+/* The entry point, on the ok vector's table: one field changed and both
+ * checksums made good again, unless the case is about them. */
+static int test_firmware_identity_entry_point(void)
+{
+    static const struct {
+        uint8_t at;
+        uint8_t value;
+        lapisid_firmware_identity_reason reason;
+    } fields[14] = {
+        {0x00, 0x2d, LAPISID_FIRMWARE_ID_ANCHOR},
+        {0x03, 0x33, LAPISID_FIRMWARE_ID_ANCHOR},          /* "_SM3" */
+        {0x10, 0x2d, LAPISID_FIRMWARE_ID_ANCHOR},
+        {0x14, 0x58, LAPISID_FIRMWARE_ID_ANCHOR},
+        {0x05, 0x1e, LAPISID_FIRMWARE_ID_ENTRY_LENGTH},    /* the 2.1 erratum */
+        {0x05, 0x20, LAPISID_FIRMWARE_ID_ENTRY_LENGTH},
+        {0x05, 0x18, LAPISID_FIRMWARE_ID_ENTRY_LENGTH},
+        {0x0a, 0x01, LAPISID_FIRMWARE_ID_ENTRY_REVISION},
+        {0x0a, 0xff, LAPISID_FIRMWARE_ID_ENTRY_REVISION},
+        {0x18, 0x10, LAPISID_FIRMWARE_ID_TABLE_ADDRESS},
+        {0x1b, 0xff, LAPISID_FIRMWARE_ID_TABLE_ADDRESS},   /* bit 31 */
+        {0x16, 0x00, LAPISID_FIRMWARE_ID_TABLE_LENGTH},
+        {0x16, 0x99, LAPISID_FIRMWARE_ID_TABLE_LENGTH},    /* one more */
+        {0x17, 0x01, LAPISID_FIRMWARE_ID_TABLE_LENGTH}
+    };
+    /* Read only through the checksums: the versions, the maximum
+     * structure size, the formatted area, the structure count and the BCD
+     * revision. */
+    static const uint8_t unread[12] = {
+        0x06, 0x07, 0x08, 0x09, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x1c, 0x1d, 0x1e
+    };
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const uint32_t none = LAPISID_FIRMWARE_ID_OFFSET_NONE;
+    lapisid_smbios_snapshot snapshot;
+    uint8_t digest[LAPISID_SHA256_DIGEST_SIZE];
+    uint32_t length;
+    uint32_t i;
+    length = fwid_load(0, fwid_table, sizeof(fwid_table), digest);
+    REQUIRE(length == 152u);
+    fwid_snapshot(&snapshot, fwid_table, length);
+    REQUIRE(snapshot.entry_point[0x16] == 0x98 &&
+            snapshot.entry_point[0x17] == 0);
+    for (i = 0; i < 14u; ++i) {
+        fwid_snapshot(&snapshot, fwid_table, length);
+        snapshot.entry_point[fields[i].at] = fields[i].value;
+        fwid_seal(&snapshot);
+        REQUIRE(fwid_is(&snapshot, digest, audit, fields[i].reason, none) ==
+                0);
+    }
+    for (i = 0; i < 12u; ++i) {
+        fwid_snapshot(&snapshot, fwid_table, length);
+        snapshot.entry_point[unread[i]] =
+            (uint8_t)(snapshot.entry_point[unread[i]] ^ 0xffu);
+        fwid_seal(&snapshot);
+        REQUIRE(fwid_is(&snapshot, digest, LAPISID_STATUS_OK,
+                        LAPISID_FIRMWARE_ID_OK, none) == 0);
+    }
+    /* The whole checksum, not made good; the intermediate one broken with
+     * the whole one kept good: 15h with 04h, and 1Eh, the last byte of its
+     * range, with 0Fh, the byte before the range. */
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.entry_point[0x04] = (uint8_t)(snapshot.entry_point[0x04] + 1u);
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_ENTRY_CHECKSUM, none) == 0);
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.entry_point[0x15] = (uint8_t)(snapshot.entry_point[0x15] + 1u);
+    snapshot.entry_point[0x04] = (uint8_t)(snapshot.entry_point[0x04] - 1u);
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_ENTRY_CHECKSUM, none) == 0);
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.entry_point[0x1e] = (uint8_t)(snapshot.entry_point[0x1e] + 1u);
+    snapshot.entry_point[0x0f] = (uint8_t)(snapshot.entry_point[0x0f] - 1u);
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_ENTRY_CHECKSUM, none) == 0);
+    /* The snapshot's side: a DWORD of 0 with an address of 0, an address
+     * with bit 32 set, a length 10000h more and one byte less. */
+    fwid_snapshot(&snapshot, fwid_table, length);
+    for (i = 0; i < 4u; ++i)
+        snapshot.entry_point[0x18 + i] = 0;
+    fwid_seal(&snapshot);
+    snapshot.table_physical_address = 0;
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_TABLE_ADDRESS, none) == 0);
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.table_physical_address |= UINT64_C(1) << 32;
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_TABLE_ADDRESS, none) == 0);
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.table_length = length + 0x10000u;
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_TABLE_LENGTH, none) == 0);
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.table_length = length - 1u;
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_TABLE_LENGTH, none) == 0);
+    /* The order, two checks broken at once: the anchor before the length,
+     * the length before the checksums, the checksums before the revision,
+     * the revision before the address, the address before the table
+     * length, and the entry point before the walk. */
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.entry_point[0x01] = 0x58;
+    snapshot.entry_point[0x05] = 0x1e;
+    fwid_seal(&snapshot);
+    REQUIRE(fwid_is(&snapshot, digest, audit, LAPISID_FIRMWARE_ID_ANCHOR,
+                    none) == 0);
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.entry_point[0x05] = 0x1e;
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_ENTRY_LENGTH, none) == 0);
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.entry_point[0x0a] = 0x01;
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_ENTRY_CHECKSUM, none) == 0);
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.entry_point[0x0a] = 0x01;
+    snapshot.entry_point[0x19] = 0;
+    fwid_seal(&snapshot);
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_ENTRY_REVISION, none) == 0);
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.entry_point[0x19] = 0;
+    snapshot.entry_point[0x16] = 0;
+    fwid_seal(&snapshot);
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_TABLE_ADDRESS, none) == 0);
+    fwid_snapshot(&snapshot, fwid_table, length);
+    fwid_table[1] = 3;
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_STRUCTURE_LENGTH, 0) == 0);
+    snapshot.entry_point[0x0a] = 0x01;
+    fwid_seal(&snapshot);
+    REQUIRE(fwid_is(&snapshot, digest, audit,
+                    LAPISID_FIRMWARE_ID_ENTRY_REVISION, none) == 0);
+    /* A table at an address with bit 31 set, where firmware that
+     * allocates from the top of the low 4 GiB puts it: the DWORD is
+     * zero-extended (review FR-I1). Then tables of 8000h and FFFFh bytes,
+     * the second the longest a WORD names, so the WORD is zero-extended
+     * too: the ok vector's structures but its type 127, a type 1 of four
+     * bytes whose one string fills the table, and the type 127. OK with
+     * the ok vector's digest, against either guard. */
+    (void)fwid_load(0, fwid_table, sizeof(fwid_table), digest);
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.entry_point[0x1b] = 0xda;
+    fwid_seal(&snapshot);
+    snapshot.table_physical_address = UINT64_C(0xda6a1000);
+    REQUIRE(fwid_is(&snapshot, digest, LAPISID_STATUS_OK,
+                    LAPISID_FIRMWARE_ID_OK, none) == 0);
+    REQUIRE(fwid_guards_set_up() == 0);
+    for (i = 0; i < 4u; ++i) {
+        const uint32_t big = i < 2u ? 0x8000u : 0xffffu;
+        memcpy(fwid_long, fwid_table, length - 6u);
+        fwid_long[length - 6u] = 0x01;
+        fwid_long[length - 5u] = 0x04;
+        fwid_long[length - 4u] = 0x00;
+        fwid_long[length - 3u] = 0x00;
+        memset(&fwid_long[length - 2u], 0x41, big - length - 6u);
+        fwid_long[big - 8u] = 0;
+        fwid_long[big - 7u] = 0;
+        memcpy(&fwid_long[big - 6u], &fwid_table[length - 6u], 6u);
+        fwid_snapshot(&snapshot, fwid_guarded(fwid_long, big, i & 1u), big);
+        REQUIRE(snapshot.entry_point[0x16] == (uint8_t)big &&
+                snapshot.entry_point[0x17] == (uint8_t)(big >> 8));
+        REQUIRE(fwid_is(&snapshot, digest, LAPISID_STATUS_OK,
+                        LAPISID_FIRMWARE_ID_OK, none) == 0);
+    }
+    (void)fwid_load(0, fwid_table, sizeof(fwid_table), digest);
+    return 0;
+}
+
+/* A snapshot between report slots. */
+struct fwid_test_frame {
+    lapisid_firmware_identity_report before[2];
+    lapisid_smbios_snapshot snapshot;
+    lapisid_firmware_identity_report after[2];
+};
+
+/* The arguments, the reserved bytes and the report's place: before or
+ * after an input, touching it, the report is written; running 4 bytes
+ * into it, from either end, it is refused with nothing written. All
+ * placements are 4-byte aligned, as a report must be. */
+static int test_firmware_identity_arguments(void)
+{
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_firmware_identity_reason argument =
+        LAPISID_FIRMWARE_ID_INVALID_ARGUMENT;
+    const uint32_t none = LAPISID_FIRMWARE_ID_OFFSET_NONE;
+    static struct fwid_test_frame frame;
+    static union {
+        uint8_t bytes[1024];
+        lapisid_firmware_identity_report reports[128];
+    } table;
+    static union {
+        uint8_t bytes[64];
+        lapisid_firmware_identity_report reports[8];
+    } around;
+    static const uint32_t inside[4] = {16, 24, 40, 64};
+    lapisid_smbios_snapshot snapshot;
+    lapisid_smbios_snapshot before;
+    lapisid_firmware_identity_report written;
+    uint8_t digest[LAPISID_SHA256_DIGEST_SIZE];
+    uint8_t *frame_bytes = (uint8_t *)(void *)&frame;
+    uint32_t length;
+    uint32_t i;
+    length = fwid_load(0, fwid_table, sizeof(fwid_table), digest);
+    REQUIRE(length == 152u);
+    /* NULL snapshot, table or expected; each reserved byte 1. */
+    fwid_snapshot(&snapshot, fwid_table, length);
+    REQUIRE(fwid_is((const lapisid_smbios_snapshot *)0, digest, invalid,
+                    argument, none) == 0);
+    REQUIRE(fwid_is(&snapshot, (const uint8_t *)0, invalid, argument,
+                    none) == 0);
+    snapshot.table = (const uint8_t *)0;
+    REQUIRE(fwid_is(&snapshot, digest, invalid, argument, none) == 0);
+    for (i = 0; i < sizeof(snapshot.reserved); ++i) {
+        fwid_snapshot(&snapshot, fwid_table, length);
+        snapshot.reserved[i] = 1;
+        REQUIRE(fwid_is(&snapshot, digest, invalid, argument, none) == 0);
+        snapshot.reserved[i] = 0x80;
+        REQUIRE(fwid_is(&snapshot, digest, invalid, argument, none) == 0);
+    }
+    /* The arguments before a broken entry point: a NULL table, a NULL
+     * expected and a reserved byte, each with the anchor broken. A table
+     * of 0 bytes (WORD 0) holds no type 0. */
+    fwid_snapshot(&snapshot, fwid_table, length);
+    snapshot.entry_point[0] = 0;
+    snapshot.table = (const uint8_t *)0;
+    REQUIRE(fwid_is(&snapshot, digest, invalid, argument, none) == 0);
+    snapshot.table = fwid_table;
+    REQUIRE(fwid_is(&snapshot, (const uint8_t *)0, invalid, argument,
+                    none) == 0);
+    snapshot.reserved[4] = 1;
+    REQUIRE(fwid_is(&snapshot, digest, invalid, argument, none) == 0);
+    fwid_snapshot(&snapshot, fwid_table, 0);
+    REQUIRE(fwid_is(&snapshot, digest, LAPISID_STATUS_AUDIT_REQUIRED,
+                    LAPISID_FIRMWARE_ID_TYPE0_MISSING, none) == 0);
+
+    /* *snapshot, 56 bytes at frame offset 16: a report at 12 or at 68
+     * runs 4 bytes into it, and so does one at its start, in its middle
+     * or at its reserved bytes; one at 8 or at 72 touches it. */
+    REQUIRE(offsetof(struct fwid_test_frame, snapshot) == 16u &&
+            offsetof(struct fwid_test_frame, after) == 72u);
+    for (i = 0; i < 6u; ++i) {
+        const uint32_t at = i < 4u ? inside[i] : (i == 4u ? 12u : 68u);
+        memset(&frame, 0x5a, sizeof(frame));
+        fwid_snapshot(&frame.snapshot, fwid_table, length);
+        before = frame.snapshot;
+        REQUIRE(lapisid_firmware_identity_check(&frame.snapshot, digest,
+                (lapisid_firmware_identity_report *)(void *)
+                (frame_bytes + at)) == invalid);
+        REQUIRE(memcmp(&before, &frame.snapshot, sizeof(before)) == 0);
+    }
+    memset(&frame, 0x5a, sizeof(frame));
+    fwid_snapshot(&frame.snapshot, fwid_table, length);
+    REQUIRE(lapisid_firmware_identity_check(&frame.snapshot, digest,
+            &frame.before[1]) == ok &&
+            frame.before[1].reason == LAPISID_FIRMWARE_ID_OK &&
+            frame.before[1].offset == none);
+    REQUIRE(lapisid_firmware_identity_check(&frame.snapshot, digest,
+            &frame.after[0]) == ok &&
+            frame.after[0].reason == LAPISID_FIRMWARE_ID_OK &&
+            frame.after[0].offset == none);
+
+    /* The table, 152 bytes at table.bytes[8], counted byte by byte: a
+     * report at 4 or at 156 runs 4 bytes into it and is refused; one at 0
+     * or at 160 touches it and is written. */
+    memset(&table, 0x5a, sizeof(table));
+    REQUIRE(fwid_load(0, &table.bytes[8], sizeof(table.bytes) - 8u,
+                      digest) == length);
+    fwid_snapshot(&snapshot, &table.bytes[8], length);
+    REQUIRE(lapisid_firmware_identity_check(&snapshot, digest,
+            (lapisid_firmware_identity_report *)(void *)&table.bytes[4]) ==
+            invalid);
+    REQUIRE(lapisid_firmware_identity_check(&snapshot, digest,
+            (lapisid_firmware_identity_report *)(void *)
+            &table.bytes[8u + length - 4u]) == invalid);
+    REQUIRE(table.bytes[4] == 0x5a && table.bytes[7] == 0x5a &&
+            fwid_load(0, fwid_table, sizeof(fwid_table), digest) == length &&
+            memcmp(&table.bytes[8], fwid_table, length) == 0);
+    REQUIRE(lapisid_firmware_identity_check(&snapshot, digest,
+            &table.reports[0]) == ok &&
+            table.reports[0].reason == LAPISID_FIRMWARE_ID_OK);
+    REQUIRE(lapisid_firmware_identity_check(&snapshot, digest,
+            (lapisid_firmware_identity_report *)(void *)
+            &table.bytes[8u + length]) == ok &&
+            table.bytes[8u + length] == 0);
+    /* An empty table at table.bytes[8] has no byte for a report to run
+     * into: one at 4, across its start, is written (TYPE0_MISSING). */
+    memset(&table, 0x5a, sizeof(table));
+    fwid_snapshot(&snapshot, &table.bytes[8], 0);
+    REQUIRE(lapisid_firmware_identity_check(&snapshot, digest,
+            (lapisid_firmware_identity_report *)(void *)&table.bytes[4]) ==
+            LAPISID_STATUS_AUDIT_REQUIRED);
+    memcpy(&written, &table.bytes[4], sizeof(written));
+    REQUIRE(written.reason == LAPISID_FIRMWARE_ID_TYPE0_MISSING &&
+            written.offset == none);
+
+    /* expected at around.bytes[1 .. 33): reports 0 to 4 overlap it, 4 by
+     * its last byte alone; 5 to 7 are written. An overlapping report is
+     * refused before the NULL snapshot or table it comes with, which
+     * would be reported in it. */
+    fwid_snapshot(&snapshot, fwid_table, length);
+    for (i = 0; i < 8u; ++i) {
+        memset(around.bytes, 0, sizeof(around.bytes));
+        memcpy(&around.bytes[1], digest, sizeof(digest));
+        REQUIRE(lapisid_firmware_identity_check(&snapshot, &around.bytes[1],
+                &around.reports[i]) == (i <= 4u ? invalid : ok));
+        if (i <= 4u)
+            REQUIRE(memcmp(&around.bytes[1], digest, sizeof(digest)) == 0);
+        else
+            REQUIRE(around.reports[i].reason == LAPISID_FIRMWARE_ID_OK);
+        if (i > 4u)
+            continue;
+        REQUIRE(lapisid_firmware_identity_check(
+                (const lapisid_smbios_snapshot *)0, &around.bytes[1],
+                &around.reports[i]) == invalid);
+        REQUIRE(memcmp(&around.bytes[1], digest, sizeof(digest)) == 0);
+        snapshot.table = (const uint8_t *)0;
+        REQUIRE(lapisid_firmware_identity_check(&snapshot, &around.bytes[1],
+                &around.reports[i]) == invalid);
+        REQUIRE(memcmp(&around.bytes[1], digest, sizeof(digest)) == 0);
+        snapshot.table = fwid_table;
+    }
+    /* expected at around.bytes[8 .. 40): a report at 0 or at 40 touches
+     * it and is written; one at 4 or at 36 runs 4 bytes into it, from
+     * either end, and is refused with nothing written. */
+    fwid_snapshot(&snapshot, fwid_table, length);
+    for (i = 0; i < 4u; ++i) {
+        static const uint32_t at[4] = {0, 40, 4, 36};
+        uint8_t saved[sizeof(around.bytes)];
+        memset(around.bytes, 0x5a, sizeof(around.bytes));
+        memcpy(&around.bytes[8], digest, sizeof(digest));
+        memcpy(saved, around.bytes, sizeof(saved));
+        REQUIRE(lapisid_firmware_identity_check(&snapshot, &around.bytes[8],
+                (lapisid_firmware_identity_report *)(void *)
+                &around.bytes[at[i]]) == (i < 2u ? ok : invalid));
+        REQUIRE(memcmp(&around.bytes[8], digest, sizeof(digest)) == 0);
+        if (i < 2u) {
+            memcpy(&written, &around.bytes[at[i]], sizeof(written));
+            REQUIRE(written.reason == LAPISID_FIRMWARE_ID_OK &&
+                    written.offset == none);
+        } else {
+            REQUIRE(memcmp(saved, around.bytes, sizeof(saved)) == 0);
+        }
+    }
+    return 0;
+}
+
+static int test_firmware_identity(void)
+{
+    REQUIRE(test_sha256() == 0);
+    REQUIRE(test_firmware_identity_layout() == 0);
+    REQUIRE(test_firmware_identity_vectors() == 0);
+    REQUIRE(test_firmware_identity_entry_point() == 0);
+    REQUIRE(test_firmware_identity_arguments() == 0);
     return 0;
 }
 
@@ -10623,12 +11766,13 @@ static const uint64_t launch_pat = LAPISID_NPT_HOST_PAT_EXAMPLE;
  * one entry more, the memory map with room to spare, room for one device
  * cut more than npt_sources.h takes, and the ACPI snapshot: the RSDP, the
  * XSDT with room for 257 entries, four table slots, the records of the
- * XSDT and of four tables, and the snapshot record; last, the platform
- * record that names the snapshot's tables. The MADT is table
- * LAUNCH_ACPI_MADT. */
+ * XSDT and of four tables, and the snapshot record; the platform record
+ * that names the snapshot's tables; last, the SMBIOS table, with room to
+ * spare, and its snapshot. The MADT is table LAUNCH_ACPI_MADT. */
 #define LAUNCH_ACPI_TABLES 5u
 #define LAUNCH_ACPI_SLOT 128u
 #define LAUNCH_ACPI_MADT 2u
+#define LAUNCH_SMBIOS_SLOT 256u
 typedef struct {
     lapisid_cpuid_reference_profile profile;
     lapisid_svm_lp_capture svm[2];
@@ -10644,6 +11788,8 @@ typedef struct {
     lapisid_acpi_table tables[LAUNCH_ACPI_TABLES];
     lapisid_acpi_snapshot acpi;
     lapisid_platform_record record;
+    uint8_t smbios_table[LAUNCH_SMBIOS_SLOT];
+    lapisid_smbios_snapshot smbios;
 } launch_platform;
 static launch_platform launch_data;
 static launch_platform launch_data_good;
@@ -10656,12 +11802,13 @@ static lapisid_svm_launch_evidence launch_evidences_before[2];
 static lapisid_mtrr_map launch_map;
 static lapisid_memory_zones launch_zones;
 
-/* The snapshot's pointers into launch_data, where a copy of
+/* The snapshots' pointers into launch_data, where a copy of
  * launch_data_good leaves them pointing into that copy: the RSDP, the XSDT
- * as table 0 and slot j - 1 as table j. */
+ * as table 0 and slot j - 1 as table j, and the SMBIOS table. */
 static void launch_acpi_point(void)
 {
     uint32_t j;
+    launch_data.smbios.table = launch_data.smbios_table;
     launch_data.acpi.rsdp = launch_data.rsdp;
     launch_data.acpi.tables = launch_data.tables;
     launch_data.tables[0].bytes = launch_data.xsdt;
@@ -10683,6 +11830,7 @@ static void launch_evidence_reset(void)
     launch_evidence.device_cuts = launch_data.cuts;
     launch_evidence.acpi = &launch_data.acpi;
     launch_evidence.platform_record = &launch_data.record;
+    launch_evidence.smbios = &launch_data.smbios;
     launch_evidence.processor_count = 2;
     launch_evidence.madt_processor_count = 2;
     launch_evidence.descriptor_count = LAUNCH_TEST_DESCRIPTORS;
@@ -10716,12 +11864,37 @@ static int launch_acpi_madt(uint32_t wakeup)
     return 0;
 }
 
+/* The record's rule (g) validation of lps LPs, none for 0, whose
+ * attestation covers the parts C compares (docs/18 section 27). */
+static void launch_record_validation(uint32_t lps)
+{
+    launch_data.record.x2apic_validated_lp_count = lps;
+    launch_data.record.attested_parts = lps == 0 ? 0u :
+        LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED;
+}
+
+/* Vector v of fwid_vectors as the launch evidence's SMBIOS table, behind
+ * its own entry point. */
+static int launch_smbios_table(uint32_t v)
+{
+    uint8_t digest[LAPISID_SHA256_DIGEST_SIZE];
+    uint32_t length;
+    memset(launch_data.smbios_table, 0, sizeof(launch_data.smbios_table));
+    length = fwid_load(v, launch_data.smbios_table,
+                       sizeof(launch_data.smbios_table), digest);
+    REQUIRE(length != 0);
+    fwid_snapshot(&launch_data.smbios, launch_data.smbios_table, length);
+    return 0;
+}
+
 /* The launch evidence's ACPI snapshot, in launch_data: the RSDP and the
  * XSDT at ACPI_TEST_XSDT_PA naming "FACP" (40 bytes), the MADT of the
  * evidence's MADT list and "HPET" (56 bytes), table j at acpi_test_pa(j);
- * and the platform record that names those three tables, in that order,
- * with a rule (g) validation of the two LPs. The fixture's values, none
- * from a real table. */
+ * the platform record that names those three tables, in that order, with
+ * a rule (g) validation of the two LPs that covers the parts C compares;
+ * and the SMBIOS snapshot of the ok vector, whose digest the record and
+ * the profile carry. The fixture's values, none from a real table or
+ * firmware. */
 static int launch_acpi_fixture(void)
 {
     uint64_t entries[3];
@@ -10749,10 +11922,16 @@ static int launch_acpi_fixture(void)
     launch_data.acpi.table_count = 4;
     memset(&launch_data.record, 0, sizeof(launch_data.record));
     launch_data.record.xsdt_signature_count = 3;
-    launch_data.record.x2apic_validated_lp_count = 2;
+    launch_record_validation(2);
     memcpy(launch_data.record.xsdt_signatures[0], "FACP", 4);
     memcpy(launch_data.record.xsdt_signatures[1], "APIC", 4);
     memcpy(launch_data.record.xsdt_signatures[2], "HPET", 4);
+    REQUIRE(launch_smbios_table(0) == 0);
+    REQUIRE(fwid_from_hex(fwid_vectors[0].digest,
+            launch_data.record.firmware_sha256, LAPISID_SHA256_DIGEST_SIZE) ==
+            32u);
+    memcpy(launch_data.profile.firmware_sha256,
+           launch_data.record.firmware_sha256, LAPISID_SHA256_DIGEST_SIZE);
     return 0;
 }
 
@@ -11008,6 +12187,7 @@ static int test_vmcb_check_launch(void)
     lapisid_svm_capability sme;
     lapisid_svm_launch_evidence holes;
     lapisid_acpi_snapshot hole_acpi;
+    lapisid_smbios_snapshot hole_smbios;
     lapisid_vmcb_control_layout layouts[2];
     const lapisid_vmcb *vmcbs[2];
     lapisid_lp_group group;
@@ -11018,13 +12198,16 @@ static int test_vmcb_check_launch(void)
     uint64_t saved;
     uint32_t lp;
     uint32_t i;
-    /* The evidence record as vmcb.h states it: nine pointers, the platform
-     * record's last, and four counts, no padding. */
+    /* The evidence record as vmcb.h states it: ten pointers, the platform
+     * record's and then the SMBIOS snapshot's last, and four counts, no
+     * padding. */
     REQUIRE(sizeof(lapisid_svm_launch_evidence) ==
-            9u * sizeof(void *) + 4u * sizeof(uint32_t) &&
-            sizeof(lapisid_svm_launch_evidence) == 88 &&
+            10u * sizeof(void *) + 4u * sizeof(uint32_t) &&
+            sizeof(lapisid_svm_launch_evidence) == 96 &&
             offsetof(lapisid_svm_launch_evidence, platform_record) ==
-                8u * sizeof(void *));
+                8u * sizeof(void *) &&
+            offsetof(lapisid_svm_launch_evidence, smbios) ==
+                9u * sizeof(void *));
     /* The evidence of two LPs, both in x2APIC mode, with the memory map
      * fixture and no device cut; the space of the regions that map gives;
      * the example host PAT (PA0 WB, PA1 WC). */
@@ -11112,13 +12295,14 @@ static int test_vmcb_check_launch(void)
     }
     /* NULL evidence, and each NULL array in it, the memory map with a
      * count of 0 and device cuts with a count of 1 included, a NULL ACPI
-     * snapshot or snapshot array, and a NULL platform record, is refused
-     * with the other arguments, before the group: here a VMX group, which
-     * step 4 would refuse with AUDIT_REQUIRED. With an SVM group the gate,
-     * the snapshot check, the record check, the firmware match, the map
-     * build or the memory map check would refuse the array with the same
+     * snapshot or snapshot array, a NULL platform record, and a NULL SMBIOS
+     * snapshot or snapshot table, is refused with the other arguments,
+     * before the group: here a VMX group, which step 4 would refuse with
+     * AUDIT_REQUIRED. With an SVM group the gate, the identity check, the
+     * snapshot check, the record check, the firmware match, the map build
+     * or the memory map check would refuse the array with the same
      * status. */
-    for (i = 0; i < 13u; ++i) {
+    for (i = 0; i < 15u; ++i) {
         memcpy(&holes, &launch_evidence, sizeof(holes));
         switch (i) {
         case 0: break;
@@ -11149,8 +12333,14 @@ static int test_vmcb_check_launch(void)
             hole_acpi.tables = (const lapisid_acpi_table *)0;
             holes.acpi = &hole_acpi;
             break;
-        default:
+        case 12:
             holes.platform_record = (const lapisid_platform_record *)0;
+            break;
+        case 13: holes.smbios = (const lapisid_smbios_snapshot *)0; break;
+        default:
+            hole_smbios = launch_data.smbios;
+            hole_smbios.table = (const uint8_t *)0;
+            holes.smbios = &hole_smbios;
             break;
         }
         REQUIRE(launch_group(&group, LAPISID_BACKEND_VMX,
@@ -11163,7 +12353,7 @@ static int test_vmcb_check_launch(void)
     }
     /* Each array NULL with an SVM group: the same refusal. NULL device
      * cuts with a count of 0 are no array, and launch. */
-    for (i = 1; i < 13u; ++i) {
+    for (i = 1; i < 15u; ++i) {
         memcpy(&holes, &launch_evidence, sizeof(holes));
         switch (i) {
         case 1: holes.profile = (const lapisid_cpuid_reference_profile *)0; break;
@@ -11193,8 +12383,14 @@ static int test_vmcb_check_launch(void)
             hole_acpi.tables = (const lapisid_acpi_table *)0;
             holes.acpi = &hole_acpi;
             break;
-        default:
+        case 12:
             holes.platform_record = (const lapisid_platform_record *)0;
+            break;
+        case 13: holes.smbios = (const lapisid_smbios_snapshot *)0; break;
+        default:
+            hole_smbios = launch_data.smbios;
+            hole_smbios.table = (const uint8_t *)0;
+            holes.smbios = &hole_smbios;
             break;
         }
         REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
@@ -12166,7 +13362,7 @@ static int test_vmcb_check_launch_acpi(void)
      * record may hold: the record check's INVALID_ARGUMENT at step 8. */
     for (i = 0; i < 5u; ++i) {
         REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
-        launch_data.record.x2apic_validated_lp_count = validated[i];
+        launch_record_validation(validated[i]);
         REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
                 layouts, vmcbs, 2, &group, i < 4u ? audit : invalid,
                 unknown) == 0);
@@ -12187,7 +13383,7 @@ static int test_vmcb_check_launch_acpi(void)
         launch_data.madt[2].flags = 0;
         launch_evidence.madt_processor_count = 3;
         REQUIRE(launch_acpi_madt(0) == 0);
-        launch_data.record.x2apic_validated_lp_count = 2u + i;
+        launch_record_validation(2u + i);
         REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
                 layouts, vmcbs, 2, &group, i == 0u ? ok : audit,
                 i == 0u ? 0u : unknown) == 0);
@@ -12490,7 +13686,7 @@ static int test_vmcb_check_launch_acpi(void)
         uint32_t failed = unknown;
         REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
         if (i < 3u)
-            launch_data.record.x2apic_validated_lp_count = 0;
+            launch_record_validation(0);
         switch (i) {
         case 0:
             launch_acpi_add("TPM2");
@@ -12543,17 +13739,366 @@ static int test_vmcb_check_launch_acpi(void)
     REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
             vmcbs, 2, &group, unsupported, unknown) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
-    /* Rule (g) after the x2APIC check: both LPs in xAPIC mode and no
-     * validation recorded, UNSUPPORTED for no LP. */
+    /* Rule (g), both halves, after the x2APIC check: both LPs in xAPIC
+     * mode, first with no validation recorded, then with a validation of
+     * 2 LPs whose coverage holds every part, those C does not compare
+     * too. UNSUPPORTED for no LP each time, the x2APIC check's: neither
+     * the count's refusal nor the coverage's AUDIT_REQUIRED comes first. */
     launch_evidence_reset();
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
-    launch_data.record.x2apic_validated_lp_count = 0;
+    launch_record_validation(0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, unsupported, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_evidence_reset();
+    REQUIRE(launch_map.x2apic_mode == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    launch_data.record.attested_parts = LAPISID_PLATFORM_RECORD_PARTS_ALL;
+    REQUIRE(launch_data.record.x2apic_validated_lp_count == 2u);
     REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
             vmcbs, 2, &group, unsupported, unknown) == 0);
     REQUIRE(launch_rolls_back(&group, 3u) == 0);
 
     /* Back to the fixture: the unchanged setup launches. */
     REQUIRE(launch_space_fixture(0, 1, &capability, &legacy) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, ok, 0) == 0);
+    return 0;
+}
+
+/* The firmware identity at the launch (docs/18 section 27): the SMBIOS
+ * snapshot's type 0 strings give the record's digest, the profile carries
+ * the record's digest, and rule (g)'s attestation covers only the parts C
+ * compares. Each refusal is recorded for no LP and rolls every LP back. */
+static int test_vmcb_check_launch_firmware(void)
+{
+    static const uint32_t uncompared[7] = {
+        LAPISID_PLATFORM_RECORD_PART_ROOT_BRIDGES,
+        LAPISID_PLATFORM_RECORD_PART_PNP0C02,
+        LAPISID_PLATFORM_RECORD_PART_NON_RAM,
+        LAPISID_PLATFORM_RECORD_PART_PCI_FUNCTIONS,
+        LAPISID_PLATFORM_RECORD_PART_HOTPLUG_PORTS,
+        LAPISID_PLATFORM_RECORD_PART_TUNNEL_HOSTS,
+        LAPISID_PLATFORM_RECORD_PART_CPU
+    };
+    const lapisid_status ok = LAPISID_STATUS_OK;
+    const lapisid_status invalid = LAPISID_STATUS_INVALID_ARGUMENT;
+    const lapisid_status audit = LAPISID_STATUS_AUDIT_REQUIRED;
+    const lapisid_status unsupported = LAPISID_STATUS_UNSUPPORTED;
+    const uint32_t unknown = LAPISID_LP_INDEX_UNKNOWN;
+    lapisid_svm_capability capability;
+    lapisid_svm_capability legacy;
+    lapisid_svm_capability bad;
+    lapisid_svm_launch_evidence holes;
+    lapisid_smbios_snapshot hole_smbios;
+    lapisid_vmcb_control_layout layouts[2];
+    const lapisid_vmcb *vmcbs[2];
+    lapisid_lp_group group;
+    uint32_t i;
+
+    /* The fixture: the ok vector's snapshot, whose digest the record and
+     * the profile carry, and a validation that covers the XSDT Signatures
+     * and the firmware identity. It launches. */
+    REQUIRE(launch_space_fixture(0, 1, &capability, &legacy) == 0);
+    REQUIRE(launch_data.record.attested_parts ==
+            LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED &&
+            launch_data.record.x2apic_validated_lp_count == 2u);
+    REQUIRE(memcmp(launch_data.record.firmware_sha256,
+                   launch_data.profile.firmware_sha256, 32) == 0 &&
+            launch_data.record.firmware_sha256[0] == 0xf4 &&
+            launch_data.record.firmware_sha256[31] == 0x7f);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, ok, 0) == 0);
+
+    /* Another firmware: the record's digest, its last or its first byte;
+     * the profile's, its last or its first byte; and both changed alike,
+     * so that only the snapshot tells them apart. */
+    for (i = 0; i < 5u; ++i) {
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        switch (i) {
+        case 0: launch_data.record.firmware_sha256[31] = (uint8_t)(launch_data.record.firmware_sha256[31] ^ 0x01u); break;
+        case 1: launch_data.record.firmware_sha256[0] = (uint8_t)(launch_data.record.firmware_sha256[0] ^ 0x80u); break;
+        case 2: launch_data.profile.firmware_sha256[31] = (uint8_t)(launch_data.profile.firmware_sha256[31] ^ 0x01u); break;
+        case 3: launch_data.profile.firmware_sha256[0] = (uint8_t)(launch_data.profile.firmware_sha256[0] ^ 0x80u); break;
+        default:
+            launch_data.record.firmware_sha256[7] = (uint8_t)(launch_data.record.firmware_sha256[7] ^ 0x10u);
+            launch_data.profile.firmware_sha256[7] = (uint8_t)(launch_data.profile.firmware_sha256[7] ^ 0x10u);
+            break;
+        }
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, audit, unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
+
+    /* The order: the record's digest changed together with another fault.
+     * The gate still comes first (LP 1 with EFER.SVME: LP 1). The digest
+     * comes before every other check of step 8 and every later step, each
+     * of which would give another status or LP: an ACPI 1.0 RSDP
+     * (UNSUPPORTED), a record that names no table and a nonzero reserved
+     * field of table record 1 (INVALID_ARGUMENT), a MADT Multiprocessor
+     * Wakeup structure (UNSUPPORTED), a MADT list longer than
+     * LAPISID_MADT_PROCESSOR_MAX (INVALID_ARGUMENT), MP entry 1 disabled
+     * (UNSUPPORTED), LP 1's TOP_MEM (LP 1), "TPM2" named by the snapshot
+     * and the record (UNSUPPORTED) and LP 0's TLB_CONTROL 00h (LP 0). The
+     * profile's digest comes before them too: an ACPI 1.0 RSDP with the
+     * profile's digest changed. */
+    for (i = 0; i < 11u; ++i) {
+        uint32_t failed = unknown;
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        if (i < 10u)
+            launch_data.record.firmware_sha256[31] = (uint8_t)(launch_data.record.firmware_sha256[31] ^ 0x01u);
+        else
+            launch_data.profile.firmware_sha256[31] = (uint8_t)(launch_data.profile.firmware_sha256[31] ^ 0x01u);
+        switch (i) {
+        case 0:
+            launch_data.svm[1].efer |= LAPISID_EFER_SVME;
+            failed = 1;
+            break;
+        case 1:
+        case 10:
+            launch_data.rsdp[15] = 0;
+            acpi_rsdp_seal(launch_data.rsdp);
+            break;
+        case 2: launch_data.record.xsdt_signature_count = 0; break;
+        case 3: launch_data.tables[1].reserved = 1; break;
+        case 4: REQUIRE(launch_acpi_madt(1) == 0); break;
+        case 5:
+            launch_evidence.madt_processor_count =
+                LAPISID_MADT_PROCESSOR_MAX + 1u;
+            break;
+        case 6: launch_data.mp[1].status_flag = 0; break;
+        case 7: launch_data.mtrr[1].top_mem = UINT64_C(0xc0000000); break;
+        case 8: launch_acpi_add("TPM2"); break;
+        default: launch_vmcbs[0].bytes[0x05c] = 0x00; break;
+        }
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, audit, failed) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
+
+    /* The snapshot judged with the record's digest unchanged: the entry
+     * point's checksum, its revision 01h, a table one byte shorter than
+     * the WORD and the Vendor's first byte (AUDIT_REQUIRED); a reserved
+     * byte (INVALID_ARGUMENT), also with an ACPI 1.0 RSDP, which it comes
+     * before, with LP 1's gate failure, which comes before it, and with
+     * the profile's digest changed, which is compared after it. */
+    for (i = 0; i < 8u; ++i) {
+        lapisid_status status = audit;
+        uint32_t failed = unknown;
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        switch (i) {
+        case 0:
+            launch_data.smbios.entry_point[0x04] = (uint8_t)(launch_data.smbios.entry_point[0x04] ^ 0x01u);
+            break;
+        case 1:
+            launch_data.smbios.entry_point[0x0a] = 0x01;
+            fwid_seal(&launch_data.smbios);
+            break;
+        case 2: launch_data.smbios.table_length -= 1u; break;
+        case 3:
+            REQUIRE(launch_data.smbios_table[0x4b + 0x18] == 0x53);
+            launch_data.smbios_table[0x4b + 0x18] = 0x54;
+            break;
+        case 4:
+            launch_data.smbios.reserved[4] = 1;
+            status = invalid;
+            break;
+        case 5:
+            launch_data.smbios.reserved[0] = 1;
+            launch_data.rsdp[15] = 0;
+            acpi_rsdp_seal(launch_data.rsdp);
+            status = invalid;
+            break;
+        case 6:
+            launch_data.smbios.reserved[0] = 1;
+            launch_data.svm[1].efer |= LAPISID_EFER_SVME;
+            failed = 1;
+            break;
+        default:
+            launch_data.smbios.reserved[2] = 1;
+            launch_data.profile.firmware_sha256[31] = (uint8_t)(launch_data.profile.firmware_sha256[31] ^ 0x01u);
+            status = invalid;
+            break;
+        }
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, status, failed) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
+    /* Another firmware that also loads another microcode: the record's and
+     * the profile's digests changed alike, which step 8 alone refuses with
+     * AUDIT_REQUIRED for no LP, and both LPs' microcode revision one
+     * higher. While the CPU profile still names the old microcode, step
+     * 7's gate refuses first, with MODEL_MISMATCH: UNSUPPORTED for LP 0
+     * (section 27.5). The digests alone: AUDIT_REQUIRED for no LP. */
+    {
+        lapisid_svm_capability gate_capability;
+        lapisid_svm_gate_report gate_report;
+        uint32_t microcode;
+        for (microcode = 0; microcode < 2u; ++microcode) {
+            launch_evidence_reset();
+            REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+            launch_data.record.firmware_sha256[7] =
+                (uint8_t)(launch_data.record.firmware_sha256[7] ^ 0x10u);
+            launch_data.profile.firmware_sha256[7] =
+                (uint8_t)(launch_data.profile.firmware_sha256[7] ^ 0x10u);
+            if (microcode == 0u) {
+                launch_data.svm[0].microcode_revision += 1u;
+                launch_data.svm[1].microcode_revision += 1u;
+                REQUIRE(lapisid_svm_capability_evaluate(&launch_data.profile,
+                        launch_data.svm, 2, &gate_capability, &gate_report) ==
+                        unsupported);
+                REQUIRE(gate_report.reason ==
+                        LAPISID_SVM_GATE_MODEL_MISMATCH &&
+                        gate_report.logical_processor_index == 0u);
+            }
+            REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                    layouts, vmcbs, 2, &group,
+                    microcode == 0u ? unsupported : audit,
+                    microcode == 0u ? 0u : unknown) == 0);
+            REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        }
+        launch_evidence_reset();
+    }
+    /* The same update once the CPU profile is signed again for it, but
+     * not the platform record (section 27.5): both LPs' microcode
+     * revision and the profile's one higher. The gate passes, so with the
+     * record unchanged it launches, and with the record's digest changed
+     * the identity check is the first to refuse: AUDIT_REQUIRED for no LP,
+     * which the check gives with DIGEST for the record's digest while the
+     * profile's is OK. Step 7's capability check, which gives the same
+     * status for no LP, is not what refuses it (review FZ-C-2). */
+    {
+        lapisid_firmware_identity_report identity;
+        uint32_t stale;
+        for (stale = 0; stale < 2u; ++stale) {
+            launch_evidence_reset();
+            REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+            launch_data.svm[0].microcode_revision += 1u;
+            launch_data.svm[1].microcode_revision += 1u;
+            launch_data.profile.model.microcode_revision += 1u;
+            if (stale == 1u)
+                launch_data.record.firmware_sha256[7] =
+                    (uint8_t)(launch_data.record.firmware_sha256[7] ^ 0x10u);
+            REQUIRE(lapisid_firmware_identity_check(&launch_data.smbios,
+                    launch_data.profile.firmware_sha256, &identity) == ok);
+            REQUIRE(lapisid_firmware_identity_check(&launch_data.smbios,
+                    launch_data.record.firmware_sha256, &identity) ==
+                    (stale == 1u ? audit : ok));
+            REQUIRE(identity.reason == (stale == 1u ?
+                    LAPISID_FIRMWARE_ID_DIGEST : LAPISID_FIRMWARE_ID_OK));
+            REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                    layouts, vmcbs, 2, &group, stale == 1u ? audit : ok,
+                    stale == 1u ? unknown : 0u) == 0);
+            if (stale == 1u)
+                REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        }
+        launch_evidence_reset();
+    }
+    /* Another table with the same three strings, as ok_fields_reordered
+     * holds them, under the unchanged record and profile: it launches. */
+    REQUIRE(strcmp(fwid_vectors[5].name, "ok_fields_reordered") == 0);
+    REQUIRE(launch_smbios_table(5) == 0);
+    REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+    REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, ok, 0) == 0);
+    launch_evidence_reset();
+
+    /* A NULL snapshot and a NULL snapshot table are step 2's to refuse,
+     * which the identity check's own refusal at step 8 would hide: with a
+     * capability step 3 refuses, they are still INVALID_ARGUMENT. */
+    bad = capability;
+    bad.asid_count = 1;
+    for (i = 0; i < 2u; ++i) {
+        memcpy(&holes, &launch_evidence, sizeof(holes));
+        if (i == 0) {
+            holes.smbios = (const lapisid_smbios_snapshot *)0;
+        } else {
+            hole_smbios = launch_data.smbios;
+            hole_smbios.table = (const uint8_t *)0;
+            holes.smbios = &hole_smbios;
+        }
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        REQUIRE(launch_expect_with(&bad, &npt_ledger, &npt_test_space,
+                &holes, launch_pat, layouts, vmcbs, 2, &group, invalid,
+                unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    }
+
+    /* Step 7's equality before step 8's identity check: a capability
+     * that differs from the gate's in its SVM revision only, which the
+     * capability check still accepts, and a snapshot whose reserved byte
+     * is nonzero. Step 7's AUDIT_REQUIRED for no LP, not the identity
+     * check's INVALID_ARGUMENT. */
+    launch_evidence_reset();
+    bad = capability;
+    bad.svm_revision = capability.svm_revision ^ 1u;
+    REQUIRE(lapisid_svm_capability_check(&bad) == ok);
+    REQUIRE(launch_setup(&bad, layouts, vmcbs, &group) == 0);
+    launch_data.smbios.reserved[0] = 1;
+    REQUIRE(launch_expect(&bad, &npt_ledger, &npt_test_space, layouts,
+            vmcbs, 2, &group, audit, unknown) == 0);
+    REQUIRE(launch_rolls_back(&group, 3u) == 0);
+    launch_evidence_reset();
+    /* Rule (g)'s coverage, at step 11. Every part, as a format v1 decoder
+     * writes it, and each part C does not compare added to the two it
+     * does: AUDIT_REQUIRED for no LP. Either compared part alone, or both:
+     * it launches. */
+    for (i = 0; i < 8u; ++i) {
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        launch_data.record.attested_parts = i == 7u ?
+            LAPISID_PLATFORM_RECORD_PARTS_ALL :
+            (LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED | uncompared[i]);
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, audit, unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
+    for (i = 0; i < 3u; ++i) {
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        launch_data.record.attested_parts = i == 0u ?
+            LAPISID_PLATFORM_RECORD_PART_FIRMWARE :
+            (i == 1u ? LAPISID_PLATFORM_RECORD_PART_ACPI :
+             LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED);
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, ok, 0) == 0);
+        launch_evidence_reset();
+    }
+    /* A word that the record check refuses at step 8 (INVALID_ARGUMENT): a
+     * bit past the last part, and no word with a validation. Step 11's
+     * place: after "TPM2" (UNSUPPORTED), before LP 0's TLB_CONTROL 00h
+     * (no LP). */
+    for (i = 0; i < 4u; ++i) {
+        lapisid_status status = invalid;
+        REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
+        launch_data.record.attested_parts =
+            LAPISID_PLATFORM_RECORD_PARTS_ALL;
+        switch (i) {
+        case 0:
+            launch_data.record.attested_parts =
+                LAPISID_PLATFORM_RECORD_PARTS_C_COMPARED | UINT32_C(0x200);
+            break;
+        case 1: launch_data.record.attested_parts = 0; break;
+        case 2:
+            launch_acpi_add("TPM2");
+            status = unsupported;
+            break;
+        default:
+            launch_vmcbs[0].bytes[0x05c] = 0x00;
+            status = audit;
+            break;
+        }
+        REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space,
+                layouts, vmcbs, 2, &group, status, unknown) == 0);
+        REQUIRE(launch_rolls_back(&group, 3u) == 0);
+        launch_evidence_reset();
+    }
+
+    /* Back to the fixture: the unchanged setup launches. */
     REQUIRE(launch_setup(&capability, layouts, vmcbs, &group) == 0);
     REQUIRE(launch_expect(&capability, &npt_ledger, &npt_test_space, layouts,
             vmcbs, 2, &group, ok, 0) == 0);
@@ -20050,6 +21595,7 @@ int main(void)
     REQUIRE(test_madt_check() == 0);
     REQUIRE(test_acpi_snapshot() == 0);
     REQUIRE(test_platform_record() == 0);
+    REQUIRE(test_firmware_identity() == 0);
     REQUIRE(test_vmcb_control_initialize() == 0);
     REQUIRE(test_vmcb_control_check() == 0);
     REQUIRE(test_svm_permission_map_layout() == 0);
@@ -20072,6 +21618,7 @@ int main(void)
     REQUIRE(test_npt_space_binding() == 0);
     REQUIRE(test_vmcb_check_launch() == 0);
     REQUIRE(test_vmcb_check_launch_acpi() == 0);
+    REQUIRE(test_vmcb_check_launch_firmware() == 0);
     REQUIRE(test_mtrr_map_build() == 0);
     REQUIRE(test_mtrr_map_failures() == 0);
     REQUIRE(test_mtrr_map_check_and_type() == 0);
@@ -20082,6 +21629,6 @@ int main(void)
     REQUIRE(test_svm_launch_rendezvous() == 0);
     REQUIRE(test_latency_policy() == 0);
     REQUIRE(test_uefi_exit_status() == 0);
-    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser and binding check, ACPI snapshot check (synthetic tables), platform record XSDT match and rule (g) LP count (synthetic record; no MAC checked) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published; TPM and IOMMU tables refused), all-LP launch rendezvous (sealed slots, decision word, probe image, entry and exit checks, commit and abort; host-side protocol only, no VMRUN), MTRR memory-type map, NPT region list, DRAM/MMIO zones and UEFI memory-map classes (synthetic MTRR, TOP_MEM, IORR, memory-map and device-range values; no MSR or firmware access), latency statistics/budget and UEFI exit status (not hardware activation)");
+    puts("[PASS] SMBIOS, fail-closed gates, CPU reference profiles, MSR fault policy, unpublished EPT/NPT builders, per-LP state/rollback, SVM capability gate with profile v2 topology, MADT parser and binding check, ACPI snapshot check (synthetic tables), SHA-256 (NIST known answers) and SMBIOS firmware identity (synthetic tables), platform record XSDT match, firmware digest and rule (g) LP count and coverage (synthetic record; no MAC checked) and firmware LP-list match, VMCB control baseline, SVM MSR/IO permission maps (all bits set), protected-page ledger, design-B NPT space and all-LP launch check (built, audited, ledger-bound and checked host-side only; never published; TPM and IOMMU tables refused), all-LP launch rendezvous (sealed slots, decision word, probe image, entry and exit checks, commit and abort; host-side protocol only, no VMRUN), MTRR memory-type map, NPT region list, DRAM/MMIO zones and UEFI memory-map classes (synthetic MTRR, TOP_MEM, IORR, memory-map and device-range values; no MSR or firmware access), latency statistics/budget and UEFI exit status (not hardware activation)");
     return 0;
 }
